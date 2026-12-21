@@ -1,7 +1,7 @@
 # Formal Verification & Fail-Closed CI/CD Evidence
 
 This document describes Cobordum's two complementary assurance layers:
-1. **Formal Verification**: **55 machine-checked Z3 SMT-LIB2 theorems** across **8 proof files** (`formal/proof_01`–`proof_08`), proving safety, isolation, non-interference, and termination invariants mathematically over Cobordum's core state machines and policies.
+1. **Formal Verification**: **67 machine-checked Z3 SMT-LIB2 theorems** across **9 proof files** (`formal/proof_01`–`proof_09`), proving safety, isolation, non-interference, and termination invariants mathematically over Cobordum's core state machines, multi-agent swarms, Open Factory Spec v0.2.0 compiler/runtime, and policies.
 2. **Fail-Closed CI/CD & Tamper-Evident Evidence**: A Python-stdlib-only verification harness (`scripts/ci/*`) and least-privilege GitHub Actions pipeline (`.github/workflows/*`) that aggregates SHA-256-fingerprinted JSON evidence suites across code quality, formal proofs, Kubernetes/OpenAPI contracts, PostgreSQL 17 integration, multi-OS binaries, native multi-arch distroless containers, SBOMs, and SLSA attestations.
 
 Related documentation:
@@ -11,18 +11,18 @@ Related documentation:
 
 ---
 
-## 1. Z3 Formal Verification Suite (8 Files, 55 Theorems)
+## 1. Z3 Formal Verification Suite (9 Files, 67 Theorems)
 
-Every proof file under `formal/` uses SMT-LIB2 `(set-logic ALL)` and encodes negated safety/liveness properties: Z3 returning **`unsat`** proves that **zero counterexamples exist** across the entire modeled domain. To prevent vacuous axiom systems, `formal/proof_08_swarm_multiagent.smt2` also includes an explicit non-vacuity and reachability sanity check (`8h_swarm_axioms_nontrivial_reachability`) refuting denial of concrete valid coordinator/peer/ancestor operations.
+Every proof file under `formal/` uses SMT-LIB2 `(set-logic ALL)` and encodes negated safety/liveness properties: Z3 returning **`unsat`** proves that **zero counterexamples exist** across the entire modeled domain. To prevent vacuous axiom systems, both `formal/proof_08_swarm_multiagent.smt2` (`8h_swarm_axioms_nontrivial_reachability`) and `formal/proof_09_open_factory.smt2` (`9l_ofs_axioms_nontrivial_reachability`) include explicit non-vacuity and reachability sanity checks refuting denial of concrete valid configurations.
 
 ### Execution & Integrity Harness (`./formal/run_proofs.sh` & `formal/evidence.json`)
 
-Running `./formal/run_proofs.sh` (or `make proofs`) executes Z3 against all 8 proof files and emits `formal/evidence.json` (`schema_version: "1.0.0"`):
+Running `./formal/run_proofs.sh` (or `make proofs`) executes Z3 against all 9 proof files and emits `formal/evidence.json` (`schema_version: "1.0.0"`):
 - Computes the exact SHA-256 digest of each `.smt2` source file.
 - Counts every non-comment `(check-sat)` invocation in the SMT-LIB2 source and asserts `unsat_count == expected_check_sats > 0`, `sat_count == 0`, `unknown_count == 0`, `error_count == 0`, empty `stderr`, and zero unexpected output lines.
-- Verified with Z3 (`55/55 unsat` in ~62 ms total; see `formal/evidence.json` and CI check `formal-proofs`).
+- Verified with Z3 (`67/67 unsat` in ~86 ms total; see `formal/evidence.json` and CI check `formal-proofs`).
 
-### Complete Breakdown of All 8 Proof Files & 55 Theorems
+### Complete Breakdown of All 9 Proof Files & 67 Theorems
 
 #### Proof 1 — Agent Execution State Machine (`formal/proof_01_state_machine.smt2`, 8 theorems)
 
@@ -135,6 +135,25 @@ Models `crates/cobordum-domain/src/swarm.rs`, `sandbox_contract.rs`, and `crates
 | `8k_archived_irreversible_under_inflight_turn` | Once reloaded storage state is `StArchived`, no in-flight turn completion or tool attempt can resurrect `StActive` or permit `spawn_agent`. |
 | `8l_sandbox_mode_upgrade_only` | Across CLI, manifest, and agent layers, any `SmDualSandbox` forces effective mode `SmDualSandbox` (never downgraded). |
 
+#### Proof 9 — Open Factory Spec v0.2.0 Compiler & Runtime (`formal/proof_09_open_factory.smt2`, 12 theorems)
+
+Models `crates/cobordum-domain/src/open_factory.rs` and `crates/cobordum-app/src/open_factory_service.rs`:
+
+| Theorem ID | Verified Invariant (`unsat`) |
+|---|---|
+| `9a_single_effective_foreman_and_root_exclusivity` | Executable `foreman_and_root_valid` enforces a unique effective foreman, foreman-owned root blueprint scope, and zero foreman nesting. |
+| `9b_blueprint_worker_containment_acyclic` | Kahn topological rank forbids 1-cycle, 2-cycle, 3-cycle, and 4-cycle worker containment across nested blueprint scopes. |
+| `9c_blueprint_start_never_end_and_end_reachable` | Finite-hop `dist_to_end` enforces `start.to != end` and forbids edgeless or non-terminating scopes. |
+| `9d_blueprint_bounded_transition_termination` | Blueprint stage transitions strictly respect default budget `32`, hard cap `128`, and reject zero budgets. |
+| `9e_scorer_isolation_from_worker_defaults` | Scorer `model`, `runner`, `secrets`, and `mcpServers` never inherit from `workerDefaults` under tri-state overrides. |
+| `9f_factory_hooks_non_removable_and_deny_dominance` | Symmetric worker + factory hook safety, capability failure, `onAsk: fail_run => !allowed`, and non-strict diagnostic semantics. |
+| `9g_human_gate_pause_necessity` | `evaluate_gate_pause` satisfies all 3 exact branches (`Paused`, `Skipped`, `Satisfied`). |
+| `9h_webhook_credential_header_and_secret_safety` | Webhook schema forbids all 14 credential headers and runtime auth fails closed on disabled, missing secret, invalid token, or invalid HMAC. |
+| `9i_scorer_label_pass_fail_partition` | Valid scorer labels in `[0, 1]` enforce `passingScore > 0` and strictly partition passing vs failing verdicts. |
+| `9j_benchmark_task_bijection_and_sha_pin` | `suite.tasks` and `tasks/<slug>.yaml` form a strict 1:1 bijection and shorthand/structured refs require 40-hex SHAs. |
+| `9k_shared_component_no_privilege_escalation` | Shared settings forbid all 5 factory-identity fields; shared workers cannot escalate repos, drop factory hooks, or inherit Warp base hooks. |
+| `9l_ofs_axioms_nontrivial_reachability` | **Non-vacuity check**: concrete valid Open Factory satisfies all shared validators (`9a`..`9k`) across all branches simultaneously. |
+
 ---
 
 ## 2. Fail-Closed CI/CD & Tamper-Evident Evidence Architecture
@@ -146,7 +165,7 @@ flowchart LR
     subgraph Verify["Reusable Core Verification (_reusable-verify.yml)"]
         SELF["evidence-selftest<br/>(test_*.py + check_workflows.py)"]
         RQ["rust-quality<br/>(fmt, clippy, purity,<br/>unsafe=forbid, tests)"]
-        FP["formal-proofs<br/>(Z3 8 files, 55/55 unsat)"]
+        FP["formal-proofs<br/>(Z3 9 files, 67/67 unsat)"]
         IC["infra-contracts<br/>(K8s overlays, zero-Nginx,<br/>OpenAPI, examples)"]
         PG["postgres-integration<br/>(Postgres 17 E2E +<br/>audit-verify fail-closed)"]
         SEC["security<br/>(cargo-audit, cargo-deny,<br/>rsa absent, CycloneDX)"]
@@ -212,8 +231,8 @@ All scripts under `scripts/ci/` depend **solely on Python 3 stdlib** (zero `pip`
 |---|---|
 | `evidence_lib.py` | Shared schema `v1.0.0` envelope builder, SHA-256 hashing, secret redaction, canonical `compute_manifest_fingerprint`, and CycloneDX SBOM generator. |
 | `collect_rust_quality.py` | Runs `rustfmt`, `clippy -D warnings`, `hexagonal_domain_purity` (verifying zero forbidden deps in `cobordum-domain`), `unsafe_code_forbid` across all 7 crates, and per-crate `cargo test`. |
-| `collect_formal_proofs.py` | Executes `./formal/run_proofs.sh` and checks `formal/evidence.json` integrity (`>= 8` files, `>= 55` theorems, 100% `unsat`, valid SHA-256 digests). |
-| `collect_infra_contracts.py` | Validates all 4 Kustomize overlays (`base`, `local-kind`, `production` dual-sandbox, `gateway-api`), zero Nginx coupling, hardened security contexts, metrics route isolation, OpenAPI duplicate/ref checks, and `cobordum validate --json` on all `examples/*.yaml`. |
+| `collect_formal_proofs.py` | Executes `./formal/run_proofs.sh` and checks `formal/evidence.json` integrity (`>= 9` files including `proof_09_open_factory.smt2`, `>= 67` theorems, per-file sum equality, 100% `unsat`, valid SHA-256 digests). |
+| `collect_infra_contracts.py` | Validates all 4 Kustomize overlays (`base`, `local-kind`, `production` dual-sandbox, `gateway-api`), zero Nginx coupling, hardened security contexts, metrics route isolation, OpenAPI duplicate/ref checks, and `cobordum validate --json` on all `examples/*.yaml` plus `examples/open-factory`. |
 | `collect_postgres_integration.py` | Tests idempotent `cobordum migrate`, fail-closed `audit-verify` without key, live `:8000` API + `:9090` isolated metrics (`404` on `:8000/metrics`), `/readyz` PQC signer `Ed25519+ML-DSA-65`, and read-only `audit-verify --pqc-public-key-file`. |
 | `collect_security.py` | Enforces `verify_rsa_uncompiled`, `.cargo/audit.toml` / `deny.toml` ignore allowlists, `cargo-audit`, `cargo-deny`, and CycloneDX SBOM output. |
 | `collect_binary_smoke.py` | Verifies archive/binary SHA-256 digests, static ELF linking on musl targets, `--version`, offline manifest validation, and smoke tests. |
@@ -231,5 +250,5 @@ All scripts under `scripts/ci/` depend **solely on Python 3 stdlib** (zero `pip`
 ```sh
 make evidence-test   # Run Python stdlib unit self-tests (scripts/ci/test_evidence_tools.py)
 make evidence        # Run self-tests + local fail-closed evidence bundle -> target/evidence/
-make verify          # Fast local gate: fmt, clippy, tests, 55 Z3 proofs, K8s overlays
+make verify          # Fast local gate: fmt, clippy, tests, 67 Z3 proofs, K8s overlays
 ```

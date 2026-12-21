@@ -217,6 +217,7 @@ def main() -> int:
         ("examples/swarm-research-review.yaml", "swarm"),
         ("examples/swarm-software-factory.yaml", "swarm"),
         ("examples/swarm-modular-factory.yaml", "swarm"),
+        ("examples/open-factory", "factory"),
     ]
     for rel_file, expected_kind in example_expectations:
         fpath = root / rel_file
@@ -245,7 +246,10 @@ def main() -> int:
                 "duration_ms": dur,
             }
         )
-        artifacts.append(make_artifact_record(root, fpath))
+        if fpath.is_file():
+            artifacts.append(make_artifact_record(root, fpath))
+        elif (fpath / "factory.yaml").is_file():
+            artifacts.append(make_artifact_record(root, fpath / "factory.yaml"))
 
     checks.append(
         {

@@ -2,7 +2,7 @@
 
 > [Documentation Index](./README.md) · [Getting Started](./getting-started.md) · [Creating & Running Agents](./agents.md) · [Multi-Agent Swarms](./swarms.md) · [Multiple Installations & Machines](./multi-installation.md) · [Building Software Factories](./software-factories.md) · [Evals & Self-Recursive Learning](./evals-and-learning.md)
 
-Authoritative quick reference for the `cobordum` CLI (12 subcommands), the `cobordum-daemon` machine daemon (7 subcommands), environment variables, bearer token and session authentication, HTTP API route groups (211 OpenAPI routes), SSE streaming, the `/mcp` JSON-RPC 2.0 server (75 tools), and internal observability on `:9090`.
+Authoritative quick reference for the `cobordum` CLI (13 subcommands), the `cobordum-daemon` machine daemon (7 subcommands), environment variables, bearer token and session authentication, HTTP API route groups (211 OpenAPI routes + extension endpoints), SSE streaming, the `/mcp` JSON-RPC 2.0 server (75 tools), and internal observability on `:9090`.
 
 > **Complete machine-readable OpenAPI 3.1.2 contract:** [`api/openapi/openapi.yaml`](../api/openapi/openapi.yaml) (also served live at `GET /api/openapi.yaml`).
 
@@ -24,9 +24,9 @@ All flags below apply globally to every `cobordum` subcommand:
 | `--log-json` | `COBORDUM_LOG_JSON` | `false` | Emit structured JSON logs instead of pretty terminal output. |
 | `--log-level <LEVEL>` | `COBORDUM_LOG_LEVEL` | `info` | Tracing filter level (e.g., `debug`, `info`, `warn`, `error`). |
 
-### Remote Server Flags (for `run`, `swarm run`, `eval run`)
+### Remote Server Flags (for `run`, `swarm run`, `eval run`, `factory run|benchmark|trigger`)
 
-When `--url` (or `COBORDUM_URL`) is omitted, `cobordum run`, `cobordum swarm run`, and `cobordum eval run` execute locally. When `--url` is provided, `--token`, `--org`, and `--project` are all required:
+When `--url` (or `COBORDUM_URL`) is omitted, `cobordum run`, `cobordum swarm run`, `cobordum eval run`, and `cobordum factory run|benchmark|trigger` execute locally. When `--url` is provided, `--token`, `--org`, and `--project` are all required:
 
 | Flag | Environment Variable | Description |
 |---|---|---|
@@ -35,7 +35,7 @@ When `--url` (or `COBORDUM_URL`) is omitted, `cobordum run`, `cobordum swarm run
 | `--org <ORG_ID>` | `COBORDUM_ORG` | Target organization ID (`org_...`). |
 | `--project <PROJECT_ID>` | `COBORDUM_PROJECT` | Target project ID (`proj_...`). |
 
-### All 12 `cobordum` Subcommands
+### All 13 `cobordum` Subcommands
 
 | # | Subcommand | Synopsis & Key Flags | Purpose |
 |---|---|---|---|
@@ -47,10 +47,11 @@ When `--url` (or `COBORDUM_URL`) is omitted, `cobordum run`, `cobordum swarm run
 | 6 | `maintenance` | `cobordum maintenance [--interval-secs 5]` | Leader-elected maintenance loop using the `maintenance_leases` SQL table (30-second TTL atomic upsert in both SQLite and PostgreSQL), executing all 30 background jobs (`COBORDUM_MAINTENANCE_INTERVAL_SECS`). |
 | 7 | `migrate` | `cobordum migrate` | One-shot idempotent SQL schema migration job, then exits `0`. |
 | 8 | `audit-verify` | `cobordum audit-verify [--pqc-public-key-file <PATH>]` | Verifies the SHA3-256 tamper-evident audit chain and `Ed25519+ML-DSA-65` checkpoints, printing JSON evidence. Supports read-only verification via `--pqc-public-key-file` (`COBORDUM_PQC_PUBLIC_KEY_FILE`) without holding the signing seed. |
-| 9 | `validate` | `cobordum validate <FILE> [--kind auto\|agent\|swarm] [--json]` | Validates and compiles an Agent or Swarm YAML/JSON manifest offline. |
+| 9 | `validate` | `cobordum validate <FILE_OR_DIR> [--kind auto\|agent\|swarm\|factory] [--json]` | Validates and compiles an Agent, Swarm, or Open Factory (`factory.yaml`) manifest offline. |
 | 10 | `run` | `cobordum run <AGENT_YAML> -m <MESSAGE> [--name <NAME>] [--provider-url <URL>] [--api-format <FMT>] [--api-key-env <VAR>] [--memory-store <NAME>]... [--allow-local-exec] [--ephemeral] [--json] [REMOTE FLAGS]` | Runs a single declarative agent YAML locally or remotely. `--api-format` accepts `ollama-native`, `openai-chat-completions`, `openai-responses`, `anthropic-messages`. |
 | 11 | `swarm` | `cobordum swarm validate <SWARM_YAML> [--json]`<br>`cobordum swarm run <SWARM_YAML> [-m <MESSAGE>] [--allow-local-exec] [--ephemeral] [--json] [REMOTE FLAGS]` | Validates or executes a declarative multi-agent swarm manifest (resolving `config_file:` references automatically). |
 | 12 | `eval` | `cobordum eval run <AGENT_YAML> --suite <SUITE_YAML> [--provider-url <URL>] [--api-format <FMT>] [--api-key-env <VAR>] [--allow-local-exec] [--ephemeral] [--json] [REMOTE FLAGS]` | Runs a YAML behavior evaluation suite against an agent YAML locally or remotely. |
+| 13 | `factory` | `cobordum factory validate <DIR> [--import <ALIAS>=<DIR>]... [--json]`<br>`cobordum factory run <DIR> [-m <MSG>] [--stage <NAME>] [--automation <NAME>] [--worker <NAME>] [--gate-answer <STAGE:GATE=VAL>]... [--run-scorers] [--max-transitions <N>] [--import <ALIAS>=<DIR>]... [--provider-url <URL>] [--api-format <FMT>] [--api-key-env <VAR>] [--allow-local-exec] [--ephemeral] [--json] [REMOTE FLAGS]`<br>`cobordum factory benchmark <DIR> --suite <SLUG> [--import <ALIAS>=<DIR>]... [--provider-url <URL>] [--api-format <FMT>] [--api-key-env <VAR>] [--allow-local-exec] [--ephemeral] [--json] [REMOTE FLAGS]`<br>`cobordum factory trigger <DIR> --provider <PROV> --event <EVT> [--payload <JSON>] [--webhook <NAME>] [--signature <SIG>] [--auth-token <TOK>] [--webhook-secret-env <VAR>] [--import <ALIAS>=<DIR>]... [--provider-url <URL>] [--api-format <FMT>] [--api-key-env <VAR>] [--allow-local-exec] [--ephemeral] [--json] [REMOTE FLAGS]` | Validates, runs, benchmarks, or triggers Open Factory Spec (OFS v0.2.0) directories locally or remotely (see [Open Factory Spec](./open-factory-spec.md)). |
 
 > **No `cobordum learn` CLI subcommand:** Self-recursive learning cycles are triggered exclusively through the HTTP API (`POST /api/v1/orgs/{orgID}/projects/{projectID}/learning-cycles`). See [Evals & Self-Recursive Learning](./evals-and-learning.md).
 
@@ -165,6 +166,7 @@ All versioned endpoints live under `/api/v1`; public auth, OIDC, MCP, and inboun
 | **Cron Triggers, Webhooks & OTel** | `/api/v1/orgs/{orgID}/projects/{projectID}/cron-triggers`, `/event-webhooks`, `/otel-exporters` | 5-field IANA cron schedules + manual `/run`, signed event webhooks (5 event types), OTel exporters (`otel`, `langfuse`, `braintrust`, `langsmith`). |
 | **Integrations & Inbound Webhooks** | `/api/v1/orgs/{orgID}/projects/{projectID}/integrations`, `/api/integrations/{slack,discord,github}/*` | `slack_thread`, `discord_thread`, `github_pr` setup/subscriptions/repo listing + cryptographically verified inbound webhooks. |
 | **Multi-Agent Swarms** | `/api/v1/orgs/{orgID}/projects/{projectID}/swarms/validate`, `/swarms/run` | Remote compilation/validation and execution of declarative multi-agent swarms (with optional `external_configs` map for `config_file:` modules). |
+| **Open Factory Spec (OFS v0.2.0)** | `/api/v1/orgs/{orgID}/projects/{projectID}/open-factory/validate`, `/open-factory/run`, `/open-factory/benchmark`, `/open-factory/trigger` | Remote OFS v0.2.0 bundle validation, blueprint/stage/automation/worker execution with human gates and scorers, comparative benchmark suites, and authenticated webhook automation triggers. |
 | **Evals & Self-Recursive Learning** | `/api/v1/orgs/{orgID}/projects/{projectID}/eval-suites`, `/eval-runs/{runID}`, `/learning-cycles` | Eval suite creation and execution plus bounded, eval-gated self-recursive learning cycles (`1..=5` generations). |
 
 ---

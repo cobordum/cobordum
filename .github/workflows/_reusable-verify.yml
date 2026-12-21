@@ -63,7 +63,7 @@ jobs:
           retention-days: 30
 
   formal-proofs:
-    name: "Z3 Formal Proofs (8 files, 55/55 unsat)"
+    name: "Z3 Formal Proofs (9 files, 67/67 unsat)"
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

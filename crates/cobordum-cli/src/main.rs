@@ -21,6 +21,7 @@ use cobordum_adapters::crypto_pqc::{
     Aes256GcmEnvelopeCrypto, Argon2idPasswordHasher, HybridPqcKem, HybridPqcSigner,
 };
 use cobordum_adapters::event_bus::{InMemoryEventBus, PostgresNotifyEventBus};
+use cobordum_adapters::factory_tree::LocalFsFactoryTreeAdapter;
 use cobordum_adapters::machine_providers::{TokioLocalExecAdapter, UnifiedMachinePoolProvider};
 use cobordum_adapters::mcp_client::{InMemoryMcpRegistry, StreamableHttpMcpClient};
 use cobordum_adapters::model_providers::ReqwestModelProvider;
@@ -35,6 +36,10 @@ use cobordum_app::Application;
 use cobordum_app::agent_runtime_service::{KIND_EXEC_GRANT, KIND_MODEL_PROVIDER};
 use cobordum_app::auth_org_service::{KIND_PROJECT, KIND_USER};
 use cobordum_app::context::{AppConfig, AppDeps};
+use cobordum_app::open_factory_service::{
+    AutomationTriggerReport, AutomationTriggerRequest, BenchmarkRunReport, BenchmarkRunRequest,
+    OpenFactoryRunReport, OpenFactoryRunRequest, OpenFactoryRunStatus,
+};
 use cobordum_app::swarm_service::{SwarmRunReport, parse_provider_api_format};
 use cobordum_domain::agent_config::{ConfigSourceFormat, MemoryStoreAccess, compile_agent_config};
 use cobordum_domain::audit::{AuditCategory, AuditOutcome};
@@ -42,6 +47,7 @@ use cobordum_domain::error::{DomainError, DomainResult, ErrorCode};
 use cobordum_domain::eval::{EvalCase, EvalRun};
 use cobordum_domain::events::{AgentEvent, AgentEventPayload, ContentBlock};
 use cobordum_domain::machine::SandboxProviderKind;
+use cobordum_domain::open_factory::{CompiledOpenFactory, OpenFactoryBundle, compile_open_factory};
 use cobordum_domain::public_id::{IdKind, PublicId};
 use cobordum_domain::rbac::{AuthContext, PrincipalKind};
 use cobordum_domain::sandbox_contract::SandboxIsolationMode;
@@ -52,6 +58,7 @@ use cobordum_domain::ssrf::SsrfPolicy;
 use cobordum_domain::swarm::{CompiledSwarmManifest, compile_swarm_manifest, parse_swarm_manifest};
 use cobordum_ports::crypto::{PqcSignerPort, SecretEnvelopePort};
 use cobordum_ports::event_bus::{EventBusPort, WorkerControlSignal};
+use cobordum_ports::factory_tree::FactoryTreeLoaderPort as _;
 use cobordum_ports::machine_provider::{
     LocalExecPort, MachinePoolProviderPort, ProviderRuntimeState, ProvisionOutcome,
     ProvisionRequest,
@@ -97,6 +104,7 @@ enum ManifestKindArg {
     Auto,
     Agent,
     Swarm,
+    Factory,
 }
 
 #[derive(Debug, Args, Clone, Default)]
@@ -268,6 +276,11 @@ enum Commands {
         #[command(subcommand)]
         subcommand: EvalCommands,
     },
+    /// Validate, run, benchmark, and trigger Open Factory Spec (OFS v0.2.0) factories.
+    Factory {
+        #[command(subcommand)]
+        command: FactoryCommands,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -319,6 +332,150 @@ enum EvalCommands {
         /// Optional environment variable name holding the provider API key.
         #[arg(long)]
         api_key_env: Option<String>,
+        /// Enable local host `run_command` execution in dev mode.
+        #[arg(long, default_value_t = false)]
+        allow_local_exec: bool,
+        /// Run against an ephemeral in-memory SQLite database instead of `--database-url`.
+        #[arg(long, default_value_t = false)]
+        ephemeral: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        #[command(flatten)]
+        remote: RemoteServerArgs,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum FactoryCommands {
+    /// Validate and compile an Open Factory Spec (OFS v0.2.0) directory tree.
+    Validate {
+        /// Path to the Open Factory root directory (or `factory.yaml`).
+        factory_dir: PathBuf,
+        /// Optional imported shared-source directories (`<alias>=<dir>`, repeatable).
+        #[arg(long = "import")]
+        imports: Vec<String>,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Execute an Open Factory Spec blueprint, stage, automation, or worker locally or remotely.
+    Run {
+        /// Path to the Open Factory root directory (or `factory.yaml`).
+        factory_dir: PathBuf,
+        /// Optional task input message.
+        #[arg(short = 'm', long = "message")]
+        message: Option<String>,
+        /// Optional blueprint stage to enter directly (including disconnected stages).
+        #[arg(long)]
+        stage: Option<String>,
+        /// Optional automation name to execute.
+        #[arg(long)]
+        automation: Option<String>,
+        /// Optional worker name to execute directly.
+        #[arg(long)]
+        worker: Option<String>,
+        /// Human gate answer(s) (`<stage>:<gate>=<value>` or `<gate>=<value>`, repeatable).
+        #[arg(long = "gate-answer")]
+        gate_answers: Vec<String>,
+        /// Run matching LLM-as-a-judge scorers after completion.
+        #[arg(long, default_value_t = false)]
+        run_scorers: bool,
+        /// Optional maximum blueprint stage transition budget.
+        #[arg(long)]
+        max_transitions: Option<u32>,
+        /// Model provider base URL (defaults to OLLAMA_BASE_URL or http://127.0.0.1:11434).
+        #[arg(long)]
+        provider_url: Option<String>,
+        /// Model provider API format (`ollama-native`, `openai-chat-completions`, `openai-responses`, `anthropic-messages`).
+        #[arg(long)]
+        api_format: Option<String>,
+        /// Optional environment variable name holding the provider API key.
+        #[arg(long)]
+        api_key_env: Option<String>,
+        /// Optional imported shared-source directories (`<alias>=<dir>`, repeatable).
+        #[arg(long = "import")]
+        imports: Vec<String>,
+        /// Enable local host `run_command` execution in dev mode.
+        #[arg(long, default_value_t = false)]
+        allow_local_exec: bool,
+        /// Run against an ephemeral in-memory SQLite database instead of `--database-url`.
+        #[arg(long, default_value_t = false)]
+        ephemeral: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        #[command(flatten)]
+        remote: RemoteServerArgs,
+    },
+    /// Run a comparative Open Factory benchmark suite across all configured variants.
+    Benchmark {
+        /// Path to the Open Factory root directory (or `factory.yaml`).
+        factory_dir: PathBuf,
+        /// Benchmark suite slug or name to execute.
+        #[arg(long)]
+        suite: String,
+        /// Model provider base URL (defaults to OLLAMA_BASE_URL or http://127.0.0.1:11434).
+        #[arg(long)]
+        provider_url: Option<String>,
+        /// Model provider API format.
+        #[arg(long)]
+        api_format: Option<String>,
+        /// Optional environment variable name holding the provider API key.
+        #[arg(long)]
+        api_key_env: Option<String>,
+        /// Optional imported shared-source directories (`<alias>=<dir>`, repeatable).
+        #[arg(long = "import")]
+        imports: Vec<String>,
+        /// Enable local host `run_command` execution in dev mode.
+        #[arg(long, default_value_t = false)]
+        allow_local_exec: bool,
+        /// Run against an ephemeral in-memory SQLite database instead of `--database-url`.
+        #[arg(long, default_value_t = false)]
+        ephemeral: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        #[command(flatten)]
+        remote: RemoteServerArgs,
+    },
+    /// Trigger matching Open Factory automations for a provider/event payload.
+    Trigger {
+        /// Path to the Open Factory root directory (or `factory.yaml`).
+        factory_dir: PathBuf,
+        /// Event provider name (e.g. `github`).
+        #[arg(long)]
+        provider: String,
+        /// Event name (e.g. `pull_request_opened`).
+        #[arg(long)]
+        event: String,
+        /// Optional JSON object payload string (defaults to `{}`).
+        #[arg(long)]
+        payload: Option<String>,
+        /// Optional declared webhook name to authenticate against.
+        #[arg(long)]
+        webhook: Option<String>,
+        /// Optional HMAC-SHA256 signature header value for signature-mode webhooks.
+        #[arg(long)]
+        signature: Option<String>,
+        /// Optional token for token/url-token webhooks.
+        #[arg(long)]
+        auth_token: Option<String>,
+        /// Optional env var holding a local webhook secret in ephemeral CLI mode.
+        #[arg(long)]
+        webhook_secret_env: Option<String>,
+        /// Model provider base URL (defaults to OLLAMA_BASE_URL or http://127.0.0.1:11434).
+        #[arg(long)]
+        provider_url: Option<String>,
+        /// Model provider API format.
+        #[arg(long)]
+        api_format: Option<String>,
+        /// Optional environment variable name holding the provider API key.
+        #[arg(long)]
+        api_key_env: Option<String>,
+        /// Optional imported shared-source directories (`<alias>=<dir>`, repeatable).
+        #[arg(long = "import")]
+        imports: Vec<String>,
         /// Enable local host `run_command` execution in dev mode.
         #[arg(long, default_value_t = false)]
         allow_local_exec: bool,
@@ -1482,6 +1639,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             | Commands::Run { .. }
             | Commands::Swarm { .. }
             | Commands::Eval { .. }
+            | Commands::Factory { .. }
     );
     if !is_one_shot_cli || std::env::var("RUST_LOG").is_ok() {
         init_tracing(cli.log_json, &cli.log_level);
@@ -1722,6 +1880,135 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             },
         },
+        Commands::Factory { command } => match command {
+            FactoryCommands::Validate {
+                factory_dir,
+                imports,
+                json,
+            } => {
+                if let Err(err) = cmd_factory_validate(factory_dir, imports, *json) {
+                    eprintln!("Factory validation failed: {err}");
+                    std::process::exit(1);
+                }
+            }
+            FactoryCommands::Run {
+                factory_dir,
+                message,
+                stage,
+                automation,
+                worker,
+                gate_answers,
+                run_scorers,
+                max_transitions,
+                provider_url,
+                api_format,
+                api_key_env,
+                imports,
+                allow_local_exec,
+                ephemeral,
+                json,
+                remote,
+            } => {
+                if let Err(err) = cmd_factory_run(
+                    &cli,
+                    factory_dir,
+                    message.as_deref(),
+                    stage.as_deref(),
+                    automation.as_deref(),
+                    worker.as_deref(),
+                    gate_answers,
+                    *run_scorers,
+                    *max_transitions,
+                    provider_url.as_deref(),
+                    api_format.as_deref(),
+                    api_key_env.as_deref(),
+                    imports,
+                    *allow_local_exec,
+                    *ephemeral,
+                    *json,
+                    remote,
+                )
+                .await
+                {
+                    eprintln!("Factory run failed: {err}");
+                    std::process::exit(1);
+                }
+            }
+            FactoryCommands::Benchmark {
+                factory_dir,
+                suite,
+                provider_url,
+                api_format,
+                api_key_env,
+                imports,
+                allow_local_exec,
+                ephemeral,
+                json,
+                remote,
+            } => {
+                if let Err(err) = cmd_factory_benchmark(
+                    &cli,
+                    factory_dir,
+                    suite,
+                    provider_url.as_deref(),
+                    api_format.as_deref(),
+                    api_key_env.as_deref(),
+                    imports,
+                    *allow_local_exec,
+                    *ephemeral,
+                    *json,
+                    remote,
+                )
+                .await
+                {
+                    eprintln!("Factory benchmark failed: {err}");
+                    std::process::exit(1);
+                }
+            }
+            FactoryCommands::Trigger {
+                factory_dir,
+                provider,
+                event,
+                payload,
+                webhook,
+                signature,
+                auth_token,
+                webhook_secret_env,
+                provider_url,
+                api_format,
+                api_key_env,
+                imports,
+                allow_local_exec,
+                ephemeral,
+                json,
+                remote,
+            } => {
+                if let Err(err) = cmd_factory_trigger(
+                    &cli,
+                    factory_dir,
+                    provider,
+                    event,
+                    payload.as_deref(),
+                    webhook.as_deref(),
+                    signature.as_deref(),
+                    auth_token.as_deref(),
+                    webhook_secret_env.as_deref(),
+                    provider_url.as_deref(),
+                    api_format.as_deref(),
+                    api_key_env.as_deref(),
+                    imports,
+                    *allow_local_exec,
+                    *ephemeral,
+                    *json,
+                    remote,
+                )
+                .await
+                {
+                    eprintln!("Factory trigger failed: {err}");
+                    std::process::exit(1);
+                }
+            }
+        },
     }
     Ok(())
 }
@@ -1823,6 +2110,16 @@ fn load_and_compile_swarm_file(
 }
 
 fn cmd_validate(file: &Path, kind: ManifestKindArg, json_out: bool) -> DomainResult<()> {
+    // Auto-detect Open Factory directory (containing `factory.yaml`) or `factory.yaml` file (OFS SPEC §2).
+    let looks_like_factory = (file.is_dir() && file.join("factory.yaml").is_file())
+        || file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "factory.yaml");
+    if kind == ManifestKindArg::Factory || (kind == ManifestKindArg::Auto && looks_like_factory) {
+        return cmd_factory_validate(file, &[], json_out);
+    }
+
     let (raw, fmt) = read_manifest_file(file)?;
     let effective_kind = if kind == ManifestKindArg::Auto {
         detect_manifest_kind(&raw)?
@@ -1830,6 +2127,7 @@ fn cmd_validate(file: &Path, kind: ManifestKindArg, json_out: bool) -> DomainRes
         kind
     };
     match effective_kind {
+        ManifestKindArg::Factory => cmd_factory_validate(file, &[], json_out),
         ManifestKindArg::Swarm => cmd_validate_swarm(file, json_out),
         ManifestKindArg::Agent | ManifestKindArg::Auto => {
             let compiled = compile_agent_config(&raw, fmt)?;
@@ -3261,6 +3559,665 @@ async fn process_single_exec_grant(app: &Application, zone: &'static str, rec: S
                 )
                 .await;
         }
+    }
+}
+
+// ==================== OPEN FACTORY SPEC (OFS v0.2.0) CLI HANDLERS ====================
+
+fn resolve_factory_root(path: &Path) -> PathBuf {
+    if path.is_file()
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "factory.yaml")
+    {
+        return path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+    }
+    path.to_path_buf()
+}
+
+fn parse_key_value_pairs(
+    entries: &[String],
+    flag_name: &str,
+) -> DomainResult<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    for entry in entries {
+        let Some((k, v)) = entry.split_once('=') else {
+            return Err(DomainError::validation(format!(
+                "{flag_name} entry '{entry}' must be formatted as KEY=VALUE"
+            )));
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty() || val.is_empty() {
+            return Err(DomainError::validation(format!(
+                "{flag_name} entry '{entry}' must have non-empty key and value"
+            )));
+        }
+        map.insert(key.to_owned(), val.to_owned());
+    }
+    Ok(map)
+}
+
+fn load_and_compile_factory(
+    factory_dir: &Path,
+    imports: &[String],
+) -> DomainResult<(OpenFactoryBundle, CompiledOpenFactory)> {
+    let root = resolve_factory_root(factory_dir);
+    let import_map = parse_key_value_pairs(imports, "--import")?;
+    let loader = LocalFsFactoryTreeAdapter::new();
+    let root_str = root.to_str().ok_or_else(|| {
+        DomainError::validation(format!(
+            "factory path '{}' is not valid UTF-8",
+            root.display()
+        ))
+    })?;
+    let bundle = loader.load_factory_tree(root_str, &import_map)?;
+    let compiled = compile_open_factory(&bundle)?;
+    Ok((bundle, compiled))
+}
+
+fn default_factory_provider_name(compiled: &CompiledOpenFactory) -> String {
+    compiled
+        .manifest
+        .extensions
+        .get("x-cobordum")
+        .and_then(|v| v.get("defaultProvider"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local-ollama")
+        .to_owned()
+}
+
+fn cmd_factory_validate(
+    factory_dir: &Path,
+    imports: &[String],
+    json_out: bool,
+) -> DomainResult<()> {
+    let (_, compiled) = load_and_compile_factory(factory_dir, imports)?;
+    let stages: Vec<&str> = compiled
+        .blueprint
+        .as_ref()
+        .map(|b| b.all_stage_names.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let workers: Vec<&str> = compiled.workers.keys().map(String::as_str).collect();
+    let scorers: Vec<&str> = compiled.scorers.keys().map(String::as_str).collect();
+    let benchmarks: Vec<&str> = compiled.benchmarks.keys().map(String::as_str).collect();
+    let automations: Vec<&str> = compiled.automations.keys().map(String::as_str).collect();
+    let webhooks: Vec<&str> = compiled.webhooks.keys().map(String::as_str).collect();
+
+    if json_out {
+        let out = serde_json::json!({
+            "valid": true,
+            "kind": "factory",
+            "schema_version": compiled.schema_version,
+            "factory_name": compiled.manifest.name,
+            "effective_hash": compiled.effective_hash,
+            "foreman_worker": compiled.foreman_worker,
+            "has_blueprint": compiled.blueprint.is_some(),
+            "workers": workers,
+            "stages": stages,
+            "automations": automations,
+            "scorers": scorers,
+            "benchmarks": benchmarks,
+            "webhooks": webhooks,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| DomainError::internal(e.to_string()))?
+        );
+    } else {
+        println!(
+            "VALID Open Factory (OFS v{}): {} ({})",
+            compiled.schema_version,
+            compiled.manifest.name,
+            factory_dir.display()
+        );
+        println!("  hash:        {}", compiled.effective_hash);
+        println!("  foreman:     {}", compiled.foreman_worker);
+        println!("  workers ({}): {}", workers.len(), workers.join(", "));
+        if !stages.is_empty() {
+            println!("  stages ({}):  {}", stages.len(), stages.join(", "));
+        }
+        if !automations.is_empty() {
+            println!("  automations: {}", automations.join(", "));
+        }
+        if !scorers.is_empty() {
+            println!("  scorers:     {}", scorers.join(", "));
+        }
+        if !benchmarks.is_empty() {
+            println!("  benchmarks:  {}", benchmarks.join(", "));
+        }
+        if !webhooks.is_empty() {
+            println!("  webhooks:    {}", webhooks.join(", "));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_factory_run(
+    cli: &Cli,
+    factory_dir: &Path,
+    message: Option<&str>,
+    stage: Option<&str>,
+    automation: Option<&str>,
+    worker: Option<&str>,
+    gate_answer_args: &[String],
+    run_scorers: bool,
+    max_transitions: Option<u32>,
+    provider_url: Option<&str>,
+    api_format: Option<&str>,
+    api_key_env: Option<&str>,
+    imports: &[String],
+    allow_local_exec: bool,
+    ephemeral: bool,
+    json_out: bool,
+    remote: &RemoteServerArgs,
+) -> DomainResult<()> {
+    let (bundle, compiled) = load_and_compile_factory(factory_dir, imports)?;
+    let gate_answers = parse_key_value_pairs(gate_answer_args, "--gate-answer")?;
+    let sandbox_mode: Option<SandboxIsolationMode> = cli.sandbox_mode.map(Into::into);
+
+    if remote.url.is_some() {
+        reject_local_only_flags_in_remote_mode(
+            ephemeral,
+            allow_local_exec,
+            provider_url,
+            api_format,
+            api_key_env,
+            &[],
+        )?;
+        let (base_url, token, org, project) = require_remote_coords(remote)?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(300))
+            .build()
+            .map_err(|e| DomainError::internal(e.to_string()))?;
+        let resp = client
+            .post(format!(
+                "{base_url}/api/v1/orgs/{org}/projects/{project}/open-factory/run"
+            ))
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "bundle": bundle,
+                "message": message,
+                "stage": stage,
+                "automation": automation,
+                "worker": worker,
+                "gate_answers": gate_answers,
+                "run_scorers": run_scorers,
+                "max_transitions": max_transitions,
+                "sandbox_mode": sandbox_mode,
+            }))
+            .send()
+            .await
+            .map_err(|e| DomainError::internal(format!("remote factory run failed: {e}")))?;
+        let body = parse_remote_json_response(resp, "remote factory run").await?;
+        let report_val = body.get("report").unwrap_or(&body);
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(report_val)
+                    .map_err(|e| DomainError::internal(e.to_string()))?
+            );
+        } else if let Ok(report) =
+            serde_json::from_value::<OpenFactoryRunReport>(report_val.clone())
+        {
+            print_factory_run_report(&report);
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(report_val)
+                    .map_err(|e| DomainError::internal(e.to_string()))?
+            );
+        }
+        return Ok(());
+    }
+
+    let overrides = LocalComposeOverrides {
+        ephemeral,
+        allow_local_exec,
+        ..LocalComposeOverrides::default()
+    };
+    let app = compose_application(cli, RuntimeRole::DevAllInOne, &overrides).await?;
+    let (ctx, org_id, project_id) = bootstrap_local_cli_workspace(&app).await?;
+    let provider_name = default_factory_provider_name(&compiled);
+    ensure_local_provider(
+        &app,
+        &ctx,
+        org_id,
+        &provider_name,
+        provider_url,
+        api_format,
+        api_key_env,
+    )
+    .await?;
+
+    let report = app
+        .open_factory
+        .run_factory(
+            &ctx,
+            org_id,
+            project_id,
+            &compiled,
+            &bundle,
+            OpenFactoryRunRequest {
+                message: message.map(ToOwned::to_owned),
+                stage: stage.map(ToOwned::to_owned),
+                automation: automation.map(ToOwned::to_owned),
+                worker: worker.map(ToOwned::to_owned),
+                gate_answers,
+                run_scorers,
+                max_transitions,
+                provider_config: Some(provider_name),
+                sandbox_mode,
+                hook_context_commands: Vec::new(),
+                initial_taint: None,
+            },
+        )
+        .await?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .map_err(|e| DomainError::internal(e.to_string()))?
+        );
+    } else {
+        print_factory_run_report(&report);
+    }
+    Ok(())
+}
+
+fn print_factory_run_report(report: &OpenFactoryRunReport) {
+    if !report.final_output.is_empty() {
+        println!("{}", report.final_output);
+    }
+    if let Some(gate) = &report.pending_gate {
+        eprintln!(
+            "\n[PAUSED ON HUMAN GATE] stage='{}' gate='{}' interaction='{}'",
+            gate.stage,
+            gate.gate,
+            gate.interaction_id.encode()
+        );
+        eprintln!("  prompt:  {}", gate.prompt);
+        eprintln!("  outputs: {}", gate.outputs);
+        eprintln!(
+            "  resume with: --gate-answer {}:{}=<value>",
+            gate.stage, gate.gate
+        );
+    }
+    if let Some(inter_id) = &report.paused_tool_interaction {
+        eprintln!(
+            "\n[PAUSED ON TOOL APPROVAL] interaction='{}' (resolve via API to resume)",
+            inter_id.encode()
+        );
+    }
+    let status_label = match report.status {
+        OpenFactoryRunStatus::Completed => "completed",
+        OpenFactoryRunStatus::PausedOnGate => "paused_on_gate",
+        OpenFactoryRunStatus::PausedOnToolApproval => "paused_on_tool_approval",
+    };
+    eprintln!(
+        "\n--- factory '{}' (status={}, sandbox={:?}, stages={}, transitions={}, scorers={}, tokens={}in/{}out, latency={}ms) ---",
+        report.factory_name,
+        status_label,
+        report.sandbox_mode,
+        report.stages.len(),
+        report.transitions_taken,
+        report.scorers.len(),
+        report.total_input_tokens,
+        report.total_output_tokens,
+        report.total_latency_ms,
+    );
+    for st in &report.stages {
+        eprintln!(
+            "  [stage={}] worker={} mode={} agent={} tokens={}in/{}out latency={}ms",
+            st.stage,
+            st.worker,
+            st.execution_mode,
+            st.agent_id.encode(),
+            st.input_tokens,
+            st.output_tokens,
+            st.latency_ms,
+        );
+    }
+    for sc in &report.scorers {
+        eprintln!(
+            "  [scorer={}] model={} label='{}' score={:.2}/{:.2} passed={}",
+            sc.scorer_name,
+            sc.model,
+            sc.verdict.label,
+            sc.verdict.score,
+            sc.verdict.passing_score,
+            sc.verdict.passed,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_factory_benchmark(
+    cli: &Cli,
+    factory_dir: &Path,
+    suite: &str,
+    provider_url: Option<&str>,
+    api_format: Option<&str>,
+    api_key_env: Option<&str>,
+    imports: &[String],
+    allow_local_exec: bool,
+    ephemeral: bool,
+    json_out: bool,
+    remote: &RemoteServerArgs,
+) -> DomainResult<()> {
+    let (bundle, compiled) = load_and_compile_factory(factory_dir, imports)?;
+    let sandbox_mode: Option<SandboxIsolationMode> = cli.sandbox_mode.map(Into::into);
+
+    if remote.url.is_some() {
+        reject_local_only_flags_in_remote_mode(
+            ephemeral,
+            allow_local_exec,
+            provider_url,
+            api_format,
+            api_key_env,
+            &[],
+        )?;
+        let (base_url, token, org, project) = require_remote_coords(remote)?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(600))
+            .build()
+            .map_err(|e| DomainError::internal(e.to_string()))?;
+        let resp = client
+            .post(format!(
+                "{base_url}/api/v1/orgs/{org}/projects/{project}/open-factory/benchmark"
+            ))
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "bundle": bundle,
+                "suite": suite,
+                "sandbox_mode": sandbox_mode,
+            }))
+            .send()
+            .await
+            .map_err(|e| DomainError::internal(format!("remote factory benchmark failed: {e}")))?;
+        let body = parse_remote_json_response(resp, "remote factory benchmark").await?;
+        let report_val = body.get("report").unwrap_or(&body);
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(report_val)
+                    .map_err(|e| DomainError::internal(e.to_string()))?
+            );
+        } else if let Ok(report) = serde_json::from_value::<BenchmarkRunReport>(report_val.clone())
+        {
+            print_factory_benchmark_report(&report);
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(report_val)
+                    .map_err(|e| DomainError::internal(e.to_string()))?
+            );
+        }
+        return Ok(());
+    }
+
+    let overrides = LocalComposeOverrides {
+        ephemeral,
+        allow_local_exec,
+        ..LocalComposeOverrides::default()
+    };
+    let app = compose_application(cli, RuntimeRole::DevAllInOne, &overrides).await?;
+    let (ctx, org_id, project_id) = bootstrap_local_cli_workspace(&app).await?;
+    let provider_name = default_factory_provider_name(&compiled);
+    ensure_local_provider(
+        &app,
+        &ctx,
+        org_id,
+        &provider_name,
+        provider_url,
+        api_format,
+        api_key_env,
+    )
+    .await?;
+
+    let report = app
+        .open_factory
+        .run_benchmark(
+            &ctx,
+            org_id,
+            project_id,
+            &compiled,
+            &bundle,
+            BenchmarkRunRequest {
+                suite: suite.to_owned(),
+                provider_config: Some(provider_name),
+                sandbox_mode,
+                max_transitions: None,
+                gate_answers: BTreeMap::new(),
+            },
+        )
+        .await?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .map_err(|e| DomainError::internal(e.to_string()))?
+        );
+    } else {
+        print_factory_benchmark_report(&report);
+    }
+    Ok(())
+}
+
+fn print_factory_benchmark_report(report: &BenchmarkRunReport) {
+    println!(
+        "BENCHMARK '{}' ({}) on factory '{}' ({}ms):",
+        report.suite_name, report.suite_slug, report.factory_name, report.total_latency_ms
+    );
+    for cfg in &report.configurations {
+        println!(
+            "  [config={}] passed={}/{} pass_rate={:.1}% mean_score={:.2} tokens={}in/{}out latency={}ms",
+            cfg.configuration_name,
+            cfg.passed_tasks,
+            cfg.total_tasks,
+            cfg.pass_rate * 100.0,
+            cfg.mean_score,
+            cfg.total_input_tokens,
+            cfg.total_output_tokens,
+            cfg.total_latency_ms,
+        );
+        for t in &cfg.tasks {
+            println!(
+                "    - [{}] {} (score={:.2}): {}",
+                if t.passed { "PASS" } else { "FAIL" },
+                t.task_slug,
+                t.score,
+                t.correctness_rationale,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_factory_trigger(
+    cli: &Cli,
+    factory_dir: &Path,
+    provider: &str,
+    event: &str,
+    payload_str: Option<&str>,
+    webhook: Option<&str>,
+    signature: Option<&str>,
+    auth_token: Option<&str>,
+    webhook_secret_env: Option<&str>,
+    provider_url: Option<&str>,
+    api_format: Option<&str>,
+    api_key_env: Option<&str>,
+    imports: &[String],
+    allow_local_exec: bool,
+    ephemeral: bool,
+    json_out: bool,
+    remote: &RemoteServerArgs,
+) -> DomainResult<()> {
+    let (bundle, compiled) = load_and_compile_factory(factory_dir, imports)?;
+    let raw_body_str = payload_str.unwrap_or("{}").to_owned();
+    let payload_val: serde_json::Value = serde_json::from_str(&raw_body_str)
+        .map_err(|e| DomainError::validation(format!("--payload must be valid JSON: {e}")))?;
+    let payload_map = payload_val
+        .as_object()
+        .cloned()
+        .ok_or_else(|| DomainError::validation("--payload must be a JSON object"))?;
+    let sandbox_mode: Option<SandboxIsolationMode> = cli.sandbox_mode.map(Into::into);
+
+    if remote.url.is_some() {
+        reject_local_only_flags_in_remote_mode(
+            ephemeral,
+            allow_local_exec,
+            provider_url,
+            api_format,
+            api_key_env,
+            &[],
+        )?;
+        if webhook_secret_env.is_some() {
+            return Err(DomainError::validation(
+                "local-only flag --webhook-secret-env cannot be combined with remote mode (--url)",
+            ));
+        }
+        let (base_url, token, org, project) = require_remote_coords(remote)?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(300))
+            .build()
+            .map_err(|e| DomainError::internal(e.to_string()))?;
+        let resp = client
+            .post(format!(
+                "{base_url}/api/v1/orgs/{org}/projects/{project}/open-factory/trigger"
+            ))
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "bundle": bundle,
+                "provider": provider,
+                "event": event,
+                "payload": payload_map,
+                "webhook_name": webhook,
+                "auth_token": auth_token,
+                "signature_header": signature,
+                "raw_body": raw_body_str,
+                "sandbox_mode": sandbox_mode,
+            }))
+            .send()
+            .await
+            .map_err(|e| DomainError::internal(format!("remote factory trigger failed: {e}")))?;
+        let body = parse_remote_json_response(resp, "remote factory trigger").await?;
+        let report_val = body.get("report").unwrap_or(&body);
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(report_val)
+                    .map_err(|e| DomainError::internal(e.to_string()))?
+            );
+        } else if let Ok(report) =
+            serde_json::from_value::<AutomationTriggerReport>(report_val.clone())
+        {
+            print_factory_trigger_report(&report);
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(report_val)
+                    .map_err(|e| DomainError::internal(e.to_string()))?
+            );
+        }
+        return Ok(());
+    }
+
+    let webhook_secret_override = if let Some(env_var) = webhook_secret_env {
+        let val = std::env::var(env_var).map_err(|_| {
+            DomainError::validation(format!(
+                "environment variable '{env_var}' specified by --webhook-secret-env is not set"
+            ))
+        })?;
+        if val.trim().is_empty() {
+            return Err(DomainError::validation(format!(
+                "environment variable '{env_var}' specified by --webhook-secret-env is empty"
+            )));
+        }
+        Some(val)
+    } else {
+        None
+    };
+
+    let overrides = LocalComposeOverrides {
+        ephemeral,
+        allow_local_exec,
+        ..LocalComposeOverrides::default()
+    };
+    let app = compose_application(cli, RuntimeRole::DevAllInOne, &overrides).await?;
+    let (ctx, org_id, project_id) = bootstrap_local_cli_workspace(&app).await?;
+    let provider_name = default_factory_provider_name(&compiled);
+    ensure_local_provider(
+        &app,
+        &ctx,
+        org_id,
+        &provider_name,
+        provider_url,
+        api_format,
+        api_key_env,
+    )
+    .await?;
+
+    let report = app
+        .open_factory
+        .trigger_automations(
+            &ctx,
+            org_id,
+            project_id,
+            &compiled,
+            &bundle,
+            AutomationTriggerRequest {
+                provider: provider.to_owned(),
+                event: event.to_owned(),
+                payload: payload_map,
+                webhook_name: webhook.map(ToOwned::to_owned),
+                auth_token: auth_token.map(ToOwned::to_owned),
+                signature_header: signature.map(ToOwned::to_owned),
+                raw_body: Some(raw_body_str),
+                webhook_secret_override,
+                provider_config: Some(provider_name),
+                sandbox_mode,
+                run_scorers: false,
+                max_transitions: None,
+                gate_answers: BTreeMap::new(),
+            },
+        )
+        .await?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .map_err(|e| DomainError::internal(e.to_string()))?
+        );
+    } else {
+        print_factory_trigger_report(&report);
+    }
+    Ok(())
+}
+
+fn print_factory_trigger_report(report: &AutomationTriggerReport) {
+    println!(
+        "TRIGGER {}/{} on factory '{}' (webhook_verified={}, matched={})",
+        report.provider,
+        report.event,
+        report.factory_name,
+        report.webhook_verified,
+        report.matched_automations.len(),
+    );
+    for r in &report.runs {
+        println!("  automation '{}':", r.automation_name);
+        print_factory_run_report(&r.report);
     }
 }
 

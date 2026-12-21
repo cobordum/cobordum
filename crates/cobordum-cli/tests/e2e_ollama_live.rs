@@ -13,6 +13,7 @@ use cobordum_adapters::crypto_pqc::{
     Aes256GcmEnvelopeCrypto, Argon2idPasswordHasher, HybridPqcKem, HybridPqcSigner,
 };
 use cobordum_adapters::event_bus::InMemoryEventBus;
+use cobordum_adapters::factory_tree::LocalFsFactoryTreeAdapter;
 use cobordum_adapters::machine_providers::{TokioLocalExecAdapter, UnifiedMachinePoolProvider};
 use cobordum_adapters::mcp_client::{InMemoryMcpRegistry, StreamableHttpMcpClient};
 use cobordum_adapters::model_providers::ReqwestModelProvider;
@@ -25,14 +26,20 @@ use cobordum_adapters::web_access::HttpWebAccessAdapter;
 use cobordum_app::Application;
 use cobordum_app::auth_org_service::KIND_USER;
 use cobordum_app::context::{AppConfig, AppDeps};
+use cobordum_app::open_factory_service::{
+    BenchmarkRunRequest, OpenFactoryRunRequest, OpenFactoryRunStatus,
+};
 use cobordum_domain::agent_config::ConfigSourceFormat;
 use cobordum_domain::eval::{EvalAssertion, EvalCase};
 use cobordum_domain::learning::RecursiveLearningPolicy;
+use cobordum_domain::open_factory::{OpenFactoryBundle, compile_open_factory};
 use cobordum_domain::public_id::{IdKind, PublicId};
 use cobordum_domain::rbac::PrincipalKind;
 use cobordum_domain::sandbox_contract::SandboxIsolationMode;
 use cobordum_domain::ssrf::SsrfPolicy;
 use cobordum_domain::swarm::{compile_swarm_manifest, parse_swarm_manifest};
+use cobordum_ports::factory_tree::FactoryTreeLoaderPort as _;
+use cobordum_ports::model_provider::{ModelApiFormat, ModelApiVariant};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -771,5 +778,330 @@ agents:
     assert!(
         final_verify.valid,
         "audit chain must remain valid after live Ollama swarm + eval"
+    );
+}
+
+fn load_live_open_factory_bundle(model_name: &str) -> OpenFactoryBundle {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("examples/open-factory");
+    let mut bundle = LocalFsFactoryTreeAdapter::new()
+        .load_factory_tree(&root.to_string_lossy(), &BTreeMap::new())
+        .unwrap();
+    for content in bundle.files.values_mut() {
+        *content = content.replace("inkling-2-mini:latest", model_name);
+    }
+    bundle
+}
+
+#[tokio::test]
+async fn e2e_ollama_open_factory_blueprint_gate_and_scorers() {
+    let Some((ollama_url, model_name)) = discover_local_ollama_model().await else {
+        eprintln!(
+            "SKIPPING live Ollama Open Factory blueprint E2E: local Ollama not reachable at 127.0.0.1:11434"
+        );
+        return;
+    };
+    eprintln!(
+        "Running live Ollama Open Factory Blueprint + Gate + Scorers E2E against {ollama_url} with model '{model_name}'"
+    );
+
+    let (_addr, _metrics_addr, app, _pat, org_id_str, project_id_str) =
+        boot_live_server(SandboxIsolationMode::DualSandbox).await;
+    let org_id = PublicId::parse(IdKind::Organization, &org_id_str).unwrap();
+    let project_id = PublicId::parse(IdKind::Project, &project_id_str).unwrap();
+    let user_rec = app
+        .deps
+        .resources
+        .find_by_name(KIND_USER, None, None, "e2e@cobordum.local")
+        .await
+        .unwrap()
+        .unwrap();
+    let user_id = PublicId::parse(IdKind::User, &user_rec.id).unwrap();
+    let ctx = app
+        .auth_org
+        .build_auth_context(PrincipalKind::User, user_id, true)
+        .await
+        .unwrap();
+
+    app.platform
+        .create_model_provider_config(
+            &ctx,
+            org_id,
+            "local-ollama",
+            ModelApiFormat::OllamaNative,
+            ModelApiVariant::Default,
+            &ollama_url,
+            "none",
+            None,
+        )
+        .await
+        .unwrap();
+
+    let bundle = load_live_open_factory_bundle(&model_name);
+    let compiled = compile_open_factory(&bundle).unwrap();
+
+    // Phase 1: Start directly at `spec` to deterministically exercise the `plan_approval` human gate pause!
+    let paused = app
+        .open_factory
+        .run_factory(
+            &ctx,
+            org_id,
+            project_id,
+            &compiled,
+            &bundle,
+            OpenFactoryRunRequest {
+                message: Some(
+                    "Design a concise readiness summary endpoint exposing DB status without leaking secrets."
+                        .to_owned(),
+                ),
+                stage: Some("spec".to_owned()),
+                run_scorers: false,
+                ..OpenFactoryRunRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    eprintln!(
+        "=== Live Ollama Open Factory Phase 1: status={:?} pending_gate={:?} ===",
+        paused.status, paused.pending_gate
+    );
+    assert_eq!(paused.status, OpenFactoryRunStatus::PausedOnGate);
+    let gate = paused
+        .pending_gate
+        .as_ref()
+        .expect("expected plan_approval gate");
+    assert_eq!(gate.stage, "spec");
+    assert_eq!(gate.gate, "plan_approval");
+    assert!(gate.interaction_id.encode().starts_with("int_"));
+
+    // Phase 2: Resume with `spec:plan_approval = approved` -> executes `delivery_loop` -> `verify` + live scorers!
+    let mut gate_answers = BTreeMap::new();
+    gate_answers.insert("spec:plan_approval".to_owned(), "approved".to_owned());
+
+    let completed_res = app
+        .open_factory
+        .run_factory(
+            &ctx,
+            org_id,
+            project_id,
+            &compiled,
+            &bundle,
+            OpenFactoryRunRequest {
+                message: Some(
+                    "Design, implement, review, and verify a concise readiness summary endpoint exposing DB status without leaking secrets. Return 'pass' on review if solid."
+                        .to_owned(),
+                ),
+                stage: Some("spec".to_owned()),
+                gate_answers,
+                run_scorers: true,
+                max_transitions: Some(12),
+                ..OpenFactoryRunRequest::default()
+            },
+        )
+        .await;
+    let completed = match completed_res {
+        Ok(r) => r,
+        Err(err) => {
+            let agents = app
+                .agent_runtime
+                .list_project_agents_internal(org_id, project_id)
+                .await
+                .unwrap_or_default();
+            for a in agents {
+                let latest = app
+                    .agent_runtime
+                    .get_agent_latest_response(a.id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                eprintln!(
+                    "  [DIAG agent name='{}' id={} turns={}] latest_resp (len={}): {:?}",
+                    a.name,
+                    a.id.encode(),
+                    a.turn_counter,
+                    latest.len(),
+                    latest.chars().take(400).collect::<String>()
+                );
+            }
+            panic!("Phase 2 failed: {err:?}");
+        }
+    };
+
+    eprintln!(
+        "=== Live Ollama Open Factory Phase 2: status={:?} stages={} scorers={} tokens={}in/{}out latency={}ms ===",
+        completed.status,
+        completed.stages.len(),
+        completed.scorers.len(),
+        completed.total_input_tokens,
+        completed.total_output_tokens,
+        completed.total_latency_ms
+    );
+    assert_eq!(completed.status, OpenFactoryRunStatus::Completed);
+    assert_eq!(completed.sandbox_mode, SandboxIsolationMode::DualSandbox);
+    assert!(completed.total_input_tokens > 0);
+    assert!(completed.total_output_tokens > 0);
+    let executed_stage_names: Vec<&str> =
+        completed.stages.iter().map(|s| s.stage.as_str()).collect();
+    assert!(
+        executed_stage_names.contains(&"implement")
+            && executed_stage_names.contains(&"review")
+            && executed_stage_names.contains(&"verify"),
+        "expected implement, review, and verify stages to execute, got: {executed_stage_names:?}"
+    );
+    assert!(completed.stages.len() >= 4);
+    assert_eq!(completed.scorers.len(), 2);
+    assert!(!completed.final_output.trim().is_empty());
+
+    let (verify, _) = app.audit.verify_and_checkpoint(false).await.unwrap();
+    assert!(
+        verify.valid,
+        "audit chain must remain valid after live Ollama Open Factory run"
+    );
+}
+
+#[tokio::test]
+async fn e2e_ollama_open_factory_benchmark_suite() {
+    let Some((ollama_url, model_name)) = discover_local_ollama_model().await else {
+        eprintln!(
+            "SKIPPING live Ollama Open Factory benchmark E2E: local Ollama not reachable at 127.0.0.1:11434"
+        );
+        return;
+    };
+    eprintln!(
+        "Running live Ollama Open Factory Benchmark Suite E2E against {ollama_url} with model '{model_name}'"
+    );
+
+    let (_addr, _metrics_addr, app, _pat, org_id_str, project_id_str) =
+        boot_live_server(SandboxIsolationMode::DualSandbox).await;
+    let org_id = PublicId::parse(IdKind::Organization, &org_id_str).unwrap();
+    let project_id = PublicId::parse(IdKind::Project, &project_id_str).unwrap();
+    let user_rec = app
+        .deps
+        .resources
+        .find_by_name(KIND_USER, None, None, "e2e@cobordum.local")
+        .await
+        .unwrap()
+        .unwrap();
+    let user_id = PublicId::parse(IdKind::User, &user_rec.id).unwrap();
+    let ctx = app
+        .auth_org
+        .build_auth_context(PrincipalKind::User, user_id, true)
+        .await
+        .unwrap();
+
+    app.platform
+        .create_model_provider_config(
+            &ctx,
+            org_id,
+            "local-ollama",
+            ModelApiFormat::OllamaNative,
+            ModelApiVariant::Default,
+            &ollama_url,
+            "none",
+            None,
+        )
+        .await
+        .unwrap();
+
+    let bundle = load_live_open_factory_bundle(&model_name);
+    let compiled = compile_open_factory(&bundle).unwrap();
+
+    let report_res = app
+        .open_factory
+        .run_benchmark(
+            &ctx,
+            org_id,
+            project_id,
+            &compiled,
+            &bundle,
+            BenchmarkRunRequest {
+                suite: "core-delivery".to_owned(),
+                max_transitions: Some(12),
+                ..BenchmarkRunRequest::default()
+            },
+        )
+        .await;
+    let report = match report_res {
+        Ok(r) => r,
+        Err(err) => {
+            let agents = app
+                .agent_runtime
+                .list_project_agents_internal(org_id, project_id)
+                .await
+                .unwrap_or_default();
+            for a in agents {
+                let latest = app
+                    .agent_runtime
+                    .get_agent_latest_response(a.id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                eprintln!(
+                    "  [BENCH DIAG agent name='{}' turns={}] latest (len={}): {:?}",
+                    a.name,
+                    a.turn_counter,
+                    latest.len(),
+                    latest.chars().take(400).collect::<String>()
+                );
+            }
+            panic!("benchmark failed: {err:?}");
+        }
+    };
+
+    eprintln!(
+        "=== Live Ollama Open Factory Benchmark '{}': configs={} latency={}ms ===",
+        report.suite_name,
+        report.configurations.len(),
+        report.total_latency_ms
+    );
+    for cfg in &report.configurations {
+        eprintln!(
+            "  [config={}] passed={}/{} pass_rate={:.1}% mean_score={:.2} tokens={}in/{}out",
+            cfg.configuration_name,
+            cfg.passed_tasks,
+            cfg.total_tasks,
+            cfg.pass_rate * 100.0,
+            cfg.mean_score,
+            cfg.total_input_tokens,
+            cfg.total_output_tokens
+        );
+    }
+
+    assert_eq!(report.suite_slug, "core-delivery");
+    assert_eq!(report.configurations.len(), 2);
+    for cfg in &report.configurations {
+        assert_eq!(cfg.total_tasks, 1);
+        assert!(
+            cfg.total_input_tokens > 0,
+            "expected >0 input tokens for config '{}'",
+            cfg.configuration_name
+        );
+        assert!(
+            cfg.total_output_tokens > 0,
+            "expected >0 output tokens for config '{}'",
+            cfg.configuration_name
+        );
+        assert_eq!(cfg.tasks[0].task_slug, "add-health-check");
+        assert_eq!(cfg.tasks[0].run_status, OpenFactoryRunStatus::Completed);
+        assert_eq!(
+            cfg.tasks[0].scorers.len(),
+            2,
+            "expected both spec and task scorers to execute for config '{}'",
+            cfg.configuration_name
+        );
+        assert!(!cfg.tasks[0].final_output.trim().is_empty());
+    }
+
+    let (verify, _) = app.audit.verify_and_checkpoint(false).await.unwrap();
+    assert!(
+        verify.valid,
+        "audit chain must remain valid after live Ollama Open Factory benchmark"
     );
 }

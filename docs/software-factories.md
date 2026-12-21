@@ -14,7 +14,7 @@ A **Software Factory** in Cobordum is not a rigid, hard-coded workflow plugin 鈥
 - **Behavior Eval Suites (`cobordum eval run`) and Bounded Self-Recursive Learning (`POST .../learning-cycles`)**
 - **Dual-Sandbox Isolation (`dual_sandbox`) and Tamper-Evident PQC Audit Verification (`cobordum audit-verify`)**
 
-> **Related guides:** [Creating & Running Agents](./agents.md) 路 [Multi-Agent Swarms](./swarms.md) 路 [Evals & Self-Recursive Learning](./evals-and-learning.md) 路 [Multiple Installations & Machines](./multi-installation.md) 路 [Security & Dual-Sandbox Design](./design/security-and-dual-sandbox.md)
+> **Related guides:** [Creating & Running Agents](./agents.md) 路 [Multi-Agent Swarms](./swarms.md) 路 [Open Factory Spec (OFS v0.2.0)](./open-factory-spec.md) 路 [Evals & Self-Recursive Learning](./evals-and-learning.md) 路 [Multiple Installations & Machines](./multi-installation.md) 路 [Security & Dual-Sandbox Design](./design/security-and-dual-sandbox.md)
 
 ## Table of Contents
 
@@ -478,6 +478,7 @@ curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/audit-logs/verify"
 
 ## Next Steps
 
-- Inspect the full runnable factory manifests in [`examples/swarm-software-factory.yaml`](../examples/swarm-software-factory.yaml), [`examples/swarm-modular-factory.yaml`](../examples/swarm-modular-factory.yaml), [`examples/agent-factory-worker.yaml`](../examples/agent-factory-worker.yaml), and [`examples/eval-software-factory.yaml`](../examples/eval-software-factory.yaml).
+- Inspect the full runnable factory manifests in [`examples/swarm-software-factory.yaml`](../examples/swarm-software-factory.yaml), [`examples/swarm-modular-factory.yaml`](../examples/swarm-modular-factory.yaml), [`examples/agent-factory-worker.yaml`](../examples/agent-factory-worker.yaml), [`examples/eval-software-factory.yaml`](../examples/eval-software-factory.yaml), and the portable Open Factory Spec v0.2.0 directory in [`examples/open-factory/`](../examples/open-factory/).
+- Read [Open Factory Spec (OFS v0.2.0)](./open-factory-spec.md) to run directory-based OFS blueprints, human gates, scorers, webhooks, and comparative benchmarks with `cobordum factory`.
 - Read [Evals & Self-Recursive Learning](./evals-and-learning.md) for all eval assertion kinds and rubric scoring.
-- Review Cobordum's 55 Z3 formal safety proofs in [Formal Verification & CI/CD Evidence](./design/formal-verification-and-evidence.md).
+- Review Cobordum's 67 Z3 formal safety proofs in [Formal Verification & CI/CD Evidence](./design/formal-verification-and-evidence.md).
