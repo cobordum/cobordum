@@ -1,71 +1,178 @@
-# Cobordum — Hexagonal Rust Managed AI Agent Platform
+# Cobordum
 
-**Cobordum** is a production-grade Rust managed AI agent platform designed with **Hexagonal Architecture (Ports & Adapters)**, **CLEAN & SOLID principles**, **NIST Post-Quantum Cryptography**, **Policies & Guardrails**, an **optional Dual-Sandbox Contract Architecture**, **Tamper-Evident Audit Logging**, **Agent Behavior Evals**, **Self-Recursive Learning**, **Z3 SMT Formal Proofs**, and **minimal-infrastructure local & Kubernetes deployments**.
+**Cobordum** is a self-hosted platform for running declarative AI agents, multi-agent swarms, and automated software factories — with built-in tool approvals, guardrails, behavior evals, and tamper-evident audit logs.
 
-## Minimal-Infrastructure Architecture
+Run everything locally in a **single binary with embedded SQLite** (zero external infrastructure), or scale to Kubernetes with **PostgreSQL as your only stateful dependency**.
 
-| Concern | Traditional Multi-Service Stack | Cobordum (Rust) |
-|---|---|---|
-| **Local Dev** | Multi-container Docker Compose (Postgres + Redis + S3 + reverse proxy) | **Zero external infra**: `cargo run --bin cobordum -- serve` (embedded SQLite, 1 binary) |
-| **Kubernetes Production** | Postgres + Redis + S3 + RWX PVC (NFS/EFS) + Nginx sidecar + multiple images | **PostgreSQL ONLY** (1 stateful dependency) + 1 distroless container image |
-| **Pub/Sub & Rate Limiting** | Redis / Valkey | In-process locally; PostgreSQL `LISTEN/NOTIFY` + GCRA in K8s (**zero Redis**) |
-| **Memory Stores** | Shared RWX filesystem + external sandboxed search | DB-backed virtual FS + compiled Rust regex (**zero RWX PVC**) |
-| **Blob Storage** | External object store required | DB-backed content-addressed blobs by default (optional S3 port) |
-| **Gateway & Metrics** | Nginx sidecar | Native Axum HTTP/SSE/WebSocket/`/mcp` (`:8000`) + isolated internal `/metrics` (`:9090`); controller-agnostic Ingress & Gateway API `HTTPRoute` (**zero Nginx**) |
+---
 
-## Quickstart
+## Quickstart (60 Seconds)
 
-### Zero-Dependency Local Server
+### 1. Install Cobordum
+
+Download prebuilt binaries (`cobordum` + `cobordum-daemon` for Linux, macOS, and Windows) from [GitHub Releases](https://github.com/cobordum/cobordum/releases), or pull the multi-arch container image (`linux/amd64` + `linux/arm64`):
+
 ```sh
-cargo run --bin cobordum -- serve
-# Public API:   http://localhost:8000/healthz, /readyz, /api/openapi.yaml, /mcp
-# Metrics port: http://localhost:9090/metrics
-```
-
-### Enable Optional Dual-Sandbox Contract Mode
-```sh
-cargo run --bin cobordum -- --sandbox-mode dual serve
-```
-
-### Kubernetes Deployment (Postgres-only)
-```sh
-kubectl apply -k deploy/k8s/overlays/local-kind   # local kind/minikube/k3d
-kubectl apply -k deploy/k8s/overlays/gateway-api  # vendor-agnostic Kubernetes Gateway API HTTPRoute
-kubectl apply -k deploy/k8s/overlays/production   # production HA + Dual-Sandbox NetworkPolicies
-```
-
-### Verify Everything (Fmt + Lint + Tests + 55 Z3 Formal Proofs + K8s + Fail-Closed Evidence + Live Ollama E2E)
-```sh
-make verify
-make evidence
-make e2e-ollama
-```
-
-### Container Image (GHCR Multi-Arch `linux/amd64` + `linux/arm64`)
-```sh
-docker pull ghcr.io/cobordum/cobordum:latest   # stable semver release
+docker pull ghcr.io/cobordum/cobordum:latest   # latest stable release
 docker pull ghcr.io/cobordum/cobordum:edge     # latest verified main build
 ```
 
-### CI/CD Pipeline & Automated Releases (GitHub Actions)
-- **PR & Merge Queue Gate (`.github/workflows/ci.yml`)**: Rust quality (`fmt`, `clippy -D warnings`, hexagonal purity, `unsafe_code = "forbid"`, full test suite), 55/55 Z3 formal proofs, K8s Kustomize + OpenAPI + example validation, live PostgreSQL 17 production-mode E2E + read-only PQC `audit-verify`, `cargo-audit` / `cargo-deny` + CycloneDX SBOM, multi-OS binary smoke (Linux/macOS/Windows), distroless container E2E + Trivy scan, and fail-closed `ci-gate` evidence verification with PR summary comment.
-- **Main Merge & Semver Releases (`.github/workflows/cd-release.yml`)**: Builds, packages, and smoke-tests **7 multi-OS targets** (`x86_64`/`aarch64` Linux gnu & static musl, `aarch64`/`x86_64` macOS, `x86_64` Windows) plus raw `cobordum-daemon-{linux,darwin}-{amd64,arm64}` installer binaries, builds & publishes native multi-arch (`linux/amd64`, `linux/arm64`) distroless images to `ghcr.io/cobordum/cobordum` (pre-push E2E + Trivy gated, OCI provenance + SBOM), generates `SHA256SUMS.txt` + `release-manifest.json`, verifies the complete tamper-evident evidence bundle fail-closed, and publishes a rolling `edge` pre-release on `main` merges or an immutable semver GitHub Release on `v*` tags.
-- **Scheduled Supply-Chain Audit (`.github/workflows/security.yml`)** & **Dependabot (`.github/dependabot.yml`)**: Automated Rust advisory/license/SBOM auditing, Trivy filesystem/secret/IaC scanning, SHA-pinned GitHub Actions hygiene enforcement, and weekly Cargo/Actions/Docker updates.
+Or build from source (requires Rust 1.88+):
 
-## Architecture Highlights
+```sh
+cargo build --release --bin cobordum --bin cobordum-daemon
+```
 
-1. **Strict Hexagonal Crates (`unsafe_code = "forbid"`)**:
-   - `cobordum-domain`: Pure domain core (zero async/HTTP/SQL/FS deps) — 48 Public ID prefixes, bearer tokens, RBAC DAG, `SelectNext` state machine, Dual-Sandbox contracts, Guardrails, Compaction, Cron, Budgets, SSRF, Evals, Self-Recursive Learning, Audit chain.
-   - `cobordum-ports`: Segregated SOLID port traits.
-   - `cobordum-app`: Clean use cases depending ONLY on `domain` + `ports`.
-   - `cobordum-adapters`: Driven adapters (NIST FIPS 204 ML-DSA-65 + Ed25519 hybrid signer, FIPS 203 ML-KEM-768 + X25519 hybrid KEM, AES-256-GCM + HKDF-SHA3-256 envelopes, Argon2id, Unified SQLite/Postgres SQLx store, PG `LISTEN/NOTIFY` EventBus, GCRA rate limiter, dial-time DNS-pinning SSRF HTTP client, Ollama/OpenAI/Anthropic/OpenRouter/Bedrock model providers, 14 machine pool providers, MCP client, Prometheus/OTLP observability).
-   - `cobordum-http`: Axum HTTP/SSE/Daemon-WS/`/mcp` (`:8000`) + isolated `/metrics` (`:9090`) adapter covering all 211 OpenAPI routes + Audit, Eval, Learning, and PQC endpoints.
-   - `cobordum-cli`: Unified `cobordum` composition root (`serve`, `api`, `worker`, `llm-worker`, `exec-worker`, `maintenance`, `migrate`, `audit-verify`).
-   - `cobordum-daemon`: Standalone outbound WebSocket machine daemon with PQC grant validation.
+### 2. Validate & Run Your First Agent
 
-2. **Formal Proofs (`formal/`)**:
-   55 Z3 SMT-LIB2 safety & liveness theorems (`unsat` + non-vacuity checks) across 8 proof files (`proof_01`..`proof_08`) covering `SelectNext` determinism & crash-recovery non-reexecution, Dual-Sandbox grant necessity & secret/taint non-interference, RBAC multi-tenant isolation & last-owner preservation, `MachineDaemon` zero org/project auth, permission lattice dominance, guardrail block dominance, recursive learning zero permission weakening & termination, SHA3-256 audit hash-chain tamper-evidence, compaction atomic-group preservation, and multi-agent swarm DAG/taint/quota invariants.
+```sh
+# Validate an agent manifest offline
+cobordum validate examples/agent-assistant.yaml
 
-3. **Agent Behavior Evals & Bounded Self-Recursive Learning**:
-   - Deterministic assertions (`contains`, `not_contains`, `regex_match`, `tool_invoked`, `tool_not_invoked`, `guardrail_triggered`, `max_latency_ms`, `max_tokens`) + LLM-as-judge rubrics.
-   - Bounded (`1..=5` depth), eval-gated recursive learning cycles that reflect on failed eval cases, distill lessons to `/memory`, synthesize improved configs while enforcing zero permission weakening, roll back regressions, and converge automatically.
+# Run locally against Ollama (ensure the model in examples/agent-assistant.yaml is pulled,
+# e.g. `ollama pull inkling-2-mini:latest`, or swap `model.name` to any local Ollama model)
+cobordum run examples/agent-assistant.yaml \
+  -m "What is the current UTC date and weekday?" \
+  --ephemeral
+
+# Or run against OpenAI (swap model.name to an OpenAI model first)
+export OPENAI_API_KEY="sk-..."
+sed 's/inkling-2-mini:latest/gpt-4o-mini/' examples/agent-assistant.yaml > /tmp/agent-openai.yaml
+cobordum run /tmp/agent-openai.yaml \
+  -m "Summarize our release checklist." \
+  --provider-url https://api.openai.com/v1 \
+  --api-format openai-chat-completions \
+  --api-key-env OPENAI_API_KEY \
+  --ephemeral
+```
+
+### 3. Start the Local Server
+
+```sh
+cobordum serve
+# Public API, SSE, Daemon WebSocket & /mcp: http://localhost:8000
+# OpenAPI spec:                             http://localhost:8000/api/openapi.yaml
+# Isolated Prometheus metrics & probes:     http://localhost:9090/metrics
+```
+
+Or launch with PostgreSQL 17 via Docker Compose:
+
+```sh
+docker compose up
+```
+
+---
+
+## What You Can Build
+
+### Single Agents with Tools, Memory & Approvals
+
+Define an agent declaratively in YAML with explicit model settings, shared virtual memory stores, tool permissions (`always_allow`, `always_ask`, `always_deny`), MCP servers, and subagents:
+
+```yaml
+version: v1
+instruction: >-
+  You are a precise engineering assistant. Check the UTC time before answering date questions.
+model:
+  provider_config: local-ollama
+  name: inkling-2-mini:latest
+  default_max_output_tokens: 512
+tools:
+  get_current_time:
+    type: built_in
+    enabled: true
+    permission:
+      mode: always_allow
+  run_command:
+    type: built_in
+    enabled: true
+    permission:
+      mode: always_ask
+```
+
+→ Read **[Creating & Running Agents](docs/agents.md)** for all 33 built-in tools, custom tools, MCP integration, guardrails, budgets, schedules, webhooks, and SSE streaming.
+
+### Multiple Installations, Tenants, Instances & Machines
+
+- **Multiple isolated installations**: Run independent local (SQLite), staging (Docker Compose), and production (Kubernetes) servers and switch CLI targets with environment variables or flags.
+- **Multi-tenant projects**: Separate teams, secrets, model grants, and budgets inside one server using Organizations, Projects, RBAC roles, and scoped Org API Keys.
+- **Multiple concurrent agent instances**: Fan out parallel work using `subagents` with `max_instances` and `max_depth` (see [`examples/agent-multi-instance-triage.yaml`](examples/agent-multi-instance-triage.yaml)).
+- **Remote hosts & sandbox pools**: Connect remote hosts over outbound WebSocket with `cobordum-daemon` (zero inbound ports) or provision ephemeral sandboxes across 14 cloud/container providers (`docker`, `e2b`, `daytona`, `modal`, `unikraft`, `freestyle`, `blaxel`, and more).
+
+```sh
+# Target a remote staging or production installation from the CLI
+cobordum run examples/agent-assistant.yaml -m "Check status" \
+  --url https://agents.staging.example.com \
+  --token "$COBORDUM_TOKEN" --org "$COBORDUM_ORG" --project "$COBORDUM_PROJECT"
+
+# Connect a remote host over outbound WebSocket (zero inbound ports)
+COBORDUM_API_URL="https://agents.example.com/api/v1" \
+COBORDUM_MACHINE_TOKEN="$COBORDUM_MACHINE_TOKEN" \
+cobordum-daemon install
+```
+
+→ Read **[Multiple Installations, Tenants & Machines](docs/multi-installation.md)**.
+
+### Multi-Agent Swarms
+
+Orchestrate cooperating agents in a single YAML manifest with deterministic dependency graphs (`depends_on`), peer messaging (`peers` / `all_peers`), shared virtual memory stores, strict agent/message/timeout limits, and optional split-zone isolation separating LLM reasoning from tool execution:
+
+```sh
+cobordum swarm validate examples/swarm-research-review.yaml
+cobordum swarm run examples/swarm-research-review.yaml --ephemeral
+```
+
+Compose swarms modularly from external agent files using `config_file` (see [`examples/swarm-modular-factory.yaml`](examples/swarm-modular-factory.yaml)).
+
+→ Read **[Multi-Agent Swarms](docs/swarms.md)**.
+
+### Automated Software Factories
+
+Compose end-to-end automated engineering pipelines by combining Cobordum's swarms, parallel worker pools, shared memory workspaces, GitHub PR / Slack / Discord integrations, cron triggers, approval gates, behavior evals, and bounded self-recursive learning:
+
+```sh
+# Validate and run the 5-agent Software Factory swarm (Architect -> Implementer -> Security & QA -> Release)
+cobordum swarm validate examples/swarm-software-factory.yaml
+cobordum swarm run examples/swarm-software-factory.yaml --ephemeral
+
+# Gate factory worker configs with deterministic behavior evals
+cobordum eval run examples/agent-factory-worker.yaml \
+  --suite examples/eval-software-factory.yaml \
+  --ephemeral
+```
+
+→ Read **[Building Software Factories](docs/software-factories.md)** and **[Evals & Self-Recursive Learning](docs/evals-and-learning.md)**.
+
+---
+
+## Production Deployment
+
+Deploy to Kubernetes using the built-in manifests (PostgreSQL is the only stateful dependency):
+
+```sh
+kubectl apply -k deploy/k8s/overlays/local-kind   # local kind / minikube / k3d
+kubectl apply -k deploy/k8s/overlays/gateway-api  # Kubernetes Gateway API HTTPRoute
+kubectl apply -k deploy/k8s/overlays/production   # HA + isolated LLM and tool-execution workers
+```
+
+Verify the tamper-evident audit log at any time with `cobordum audit-verify` (see [Getting Started](docs/getting-started.md) and [CLI & API Reference](docs/cli-and-api-reference.md) for exporting public keys in production).
+
+---
+
+## Documentation
+
+| Section | Links |
+|---|---|
+| **Start Here** | [Documentation Index](docs/README.md) · [Getting Started](docs/getting-started.md) · [CLI & API Reference](docs/cli-and-api-reference.md) |
+| **Core Guides** | [Creating & Running Agents](docs/agents.md) · [Multi-Agent Swarms](docs/swarms.md) · [Evals & Self-Recursive Learning](docs/evals-and-learning.md) |
+| **Scale & Automation** | [Multiple Installations, Tenants & Machines](docs/multi-installation.md) · [Building Software Factories](docs/software-factories.md) |
+| **Design & Verification** | [System Architecture](docs/design/architecture.md) · [Security & Dual-Sandbox](docs/design/security-and-dual-sandbox.md) · [Formal Verification & CI/CD Evidence](docs/design/formal-verification-and-evidence.md) |
+| **Contracts & Examples** | [Runnable Examples](examples/README.md) · [OpenAPI 3.1.2 Spec](api/openapi/openapi.yaml) |
+
+## Local Development Verification
+
+```sh
+make verify       # run formatting, lint, tests, and verification checks
+make evidence     # generate the full local verification report
+make e2e-ollama   # run the live Ollama end-to-end test suite
+```

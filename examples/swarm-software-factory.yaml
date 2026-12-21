@@ -1,0 +1,172 @@
+version: v1
+name: software-factory-pipeline
+description: >-
+  End-to-end automated Software Factory swarm: Architect -> Implementer (with parallel module
+  subagent pool) -> Security Reviewer & QA Verifier -> Release Coordinator, running in
+  dual_sandbox isolation over a shared virtual memory workspace.
+sandbox_mode: dual_sandbox
+providers:
+  local-ollama:
+    api_format: ollama-native
+    base_url: http://127.0.0.1:11434
+    auth_kind: none
+memory_stores:
+  - name: factory-workspace
+    description: Shared workspace for specs, implementation plans, security audits, and QA reports.
+entrypoint: release_coordinator
+limits:
+  max_total_agents: 12
+  max_depth: 2
+  max_messages_per_agent: 48
+  timeout_seconds: 600
+agents:
+  architect:
+    role: architect
+    initial_message: >-
+      Draft a concise technical specification and acceptance criteria for the requested feature,
+      and write it to /memory/factory-workspace/spec.md.
+    config:
+      version: v1
+      instruction: >-
+        You are the Software Factory Architect. Turn product requirements into a crisp,
+        unambiguous engineering specification with API contracts, edge cases, and verifiable
+        acceptance criteria. Save the spec to /memory/factory-workspace/spec.md via storage_write.
+      model:
+        provider_config: local-ollama
+        name: inkling-2-mini:latest
+        default_max_output_tokens: 1024
+      memory_stores:
+        - name: factory-workspace
+          access: read_write
+      tools:
+        get_current_time:
+          type: built_in
+          enabled: true
+          permission:
+            mode: always_allow
+
+  implementer:
+    role: implementer
+    depends_on:
+      - architect
+    initial_message: >-
+      Read /memory/factory-workspace/spec.md, coordinate module-level implementation work across
+      module_worker subagents if needed, and write the complete implementation notes and test
+      plan to /memory/factory-workspace/implementation.md.
+    config:
+      version: v1
+      instruction: >-
+        You are the Lead Implementer. Read /memory/factory-workspace/spec.md using storage_read,
+        delegate independent module work to module_worker subagents when helpful, and document
+        the exact changes and test verification steps in
+        /memory/factory-workspace/implementation.md using storage_write.
+      model:
+        provider_config: local-ollama
+        name: inkling-2-mini:latest
+        default_max_output_tokens: 1024
+      memory_stores:
+        - name: factory-workspace
+          access: read_write
+      tools:
+        get_current_time:
+          type: built_in
+          enabled: true
+          permission:
+            mode: always_allow
+        run_command:
+          type: built_in
+          enabled: true
+          permission:
+            mode: always_ask
+      subagents:
+        module_worker:
+          type: self
+          description: Scoped worker implementing a single module or test suite.
+          instruction:
+            append: >-
+              Implement only the assigned module slice cleanly, respect all spec contracts,
+              and return concrete file changes and test cases.
+          max_instances: 3
+      max_subagents: 3
+      max_depth: 1
+
+  security_reviewer:
+    role: security_reviewer
+    depends_on:
+      - implementer
+    peers:
+      - implementer
+    initial_message: >-
+      Audit /memory/factory-workspace/spec.md and /memory/factory-workspace/implementation.md for
+      security risks, least-privilege gaps, and secret-handling issues.
+    config:
+      version: v1
+      instruction: >-
+        You are the Security Reviewer. Inspect /memory/factory-workspace/spec.md and
+        /memory/factory-workspace/implementation.md using storage_read. Identify vulnerabilities,
+        missing auth/tenancy checks, or unsafe defaults, and return a PASS/FAIL security verdict.
+      model:
+        provider_config: local-ollama
+        name: inkling-2-mini:latest
+        default_max_output_tokens: 768
+      memory_stores:
+        - name: factory-workspace
+          access: read
+
+  qa_verifier:
+    role: qa_verifier
+    depends_on:
+      - implementer
+    peers:
+      - implementer
+      - security_reviewer
+    initial_message: >-
+      Verify that /memory/factory-workspace/implementation.md satisfies every acceptance
+      criterion in /memory/factory-workspace/spec.md and report any test gaps.
+    config:
+      version: v1
+      instruction: >-
+        You are the QA Verifier. Cross-check /memory/factory-workspace/spec.md against
+        /memory/factory-workspace/implementation.md using storage_read. Verify every acceptance
+        criterion has a concrete test case and return a PASS/FAIL quality verdict.
+      model:
+        provider_config: local-ollama
+        name: inkling-2-mini:latest
+        default_max_output_tokens: 768
+      memory_stores:
+        - name: factory-workspace
+          access: read
+
+  release_coordinator:
+    role: release_coordinator
+    depends_on:
+      - security_reviewer
+      - qa_verifier
+    peers:
+      - architect
+      - implementer
+      - security_reviewer
+      - qa_verifier
+    initial_message: >-
+      Synthesize the specification, implementation plan, security verdict, and QA verdict into a
+      final GO / NO-GO release readiness brief.
+    config:
+      version: v1
+      instruction: >-
+        You are the Release Coordinator. Combine outputs from architect, implementer,
+        security_reviewer, and qa_verifier (and inspect /memory/factory-workspace/* via
+        storage_read if needed) into a concise GO / NO-GO release brief with clear blockers if
+        any review failed.
+      model:
+        provider_config: local-ollama
+        name: inkling-2-mini:latest
+        default_max_output_tokens: 1024
+      memory_stores:
+        - name: factory-workspace
+          access: read
+      tools:
+        get_current_time:
+          type: built_in
+          enabled: true
+          permission:
+            mode: always_allow

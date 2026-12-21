@@ -1,0 +1,49 @@
+version: v1
+name: modular-software-factory
+description: >-
+  Demonstrates modular swarm composition using config_file to reuse an external agent YAML
+  manifest alongside an inline reviewer agent.
+sandbox_mode: dual_sandbox
+providers:
+  local-ollama:
+    api_format: ollama-native
+    base_url: http://127.0.0.1:11434
+    auth_kind: none
+memory_stores:
+  - name: factory-workspace
+    description: Shared workspace between the external builder agent and inline reviewer.
+entrypoint: reviewer
+limits:
+  max_total_agents: 6
+  max_depth: 1
+  max_messages_per_agent: 24
+  timeout_seconds: 300
+agents:
+  builder:
+    role: builder
+    config_file: agent-factory-worker.yaml
+    initial_message: >-
+      Draft a concise implementation plan for adding a /health-summary endpoint and save it to
+      /memory/factory-workspace/implementation.md.
+
+  reviewer:
+    role: reviewer
+    depends_on:
+      - builder
+    peers:
+      - builder
+    initial_message: >-
+      Review /memory/factory-workspace/implementation.md for correctness, test coverage, and
+      operational safety, then return a GO / NO-GO summary.
+    config:
+      version: v1
+      instruction: >-
+        You are the Factory Reviewer. Read /memory/factory-workspace/implementation.md using
+        storage_read, verify completeness and safety, and produce a concise GO / NO-GO decision.
+      model:
+        provider_config: local-ollama
+        name: inkling-2-mini:latest
+        default_max_output_tokens: 768
+      memory_stores:
+        - name: factory-workspace
+          access: read

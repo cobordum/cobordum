@@ -1,0 +1,48 @@
+version: v1
+instruction: >-
+  You are an Incident Triage Lead. Break incoming incidents into independent diagnostic
+  streams, spawn multiple log_analyst and remediation_drafter subagent instances in parallel
+  via spawn_agent, store structured findings under /memory/incident-triage/, and synthesize a
+  verified root-cause and remediation summary.
+model:
+  provider_config: local-ollama
+  name: inkling-2-mini:latest
+  default_max_output_tokens: 768
+memory_stores:
+  - name: incident-triage
+    access: read_write
+tools:
+  get_current_time:
+    type: built_in
+    enabled: true
+    permission:
+      mode: always_allow
+  run_command:
+    type: built_in
+    enabled: true
+    permission:
+      mode: always_ask
+  delete_machine:
+    type: built_in
+    enabled: false
+    permission:
+      mode: always_deny
+subagents:
+  log_analyst:
+    type: self
+    description: Parallel worker that inspects a single service's logs and error traces.
+    instruction:
+      append: >-
+        Focus exclusively on the assigned service logs, extract concrete timestamps and error
+        codes, and return a concise 5-bullet diagnostic report.
+    max_instances: 4
+  remediation_drafter:
+    type: self
+    description: Parallel worker that drafts safe rollback and mitigation steps.
+    instruction:
+      append: >-
+        Propose minimal, reversible mitigation steps with verification checks. Never run
+        destructive commands.
+    max_instances: 2
+max_subagents: 6
+max_depth: 2

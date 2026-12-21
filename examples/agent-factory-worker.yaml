@@ -1,0 +1,24 @@
+version: v1
+instruction: >-
+  You are a Cobordum Software Factory Worker. Read the specification in
+  /memory/factory-workspace/spec.md using storage_read, produce a concrete implementation plan
+  and patch checklist in /memory/factory-workspace/implementation.md using storage_write, and
+  request approval before executing any shell command.
+model:
+  provider_config: local-ollama
+  name: inkling-2-mini:latest
+  default_max_output_tokens: 1024
+memory_stores:
+  - name: factory-workspace
+    access: read_write
+tools:
+  get_current_time:
+    type: built_in
+    enabled: true
+    permission:
+      mode: always_allow
+  run_command:
+    type: built_in
+    enabled: true
+    permission:
+      mode: always_ask
