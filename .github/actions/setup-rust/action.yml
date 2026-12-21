@@ -2,6 +2,10 @@ name: "Setup Rust Toolchain & Cache"
 description: "Installs the repository-pinned Rust toolchain (rust-toolchain.toml) and configures Swatinem/rust-cache."
 
 inputs:
+  toolchain:
+    description: "Rust toolchain channel to install (must match rust-toolchain.toml)"
+    required: false
+    default: "1.100.1"
   targets:
     description: "Optional comma-separated Rust target triples to install"
     required: false
@@ -29,6 +33,7 @@ runs:
       if: inputs.skip-toolchain-install != 'true'
       uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
       with:
+        toolchain: ${{ inputs.toolchain }}
         targets: ${{ inputs.targets }}
         components: ${{ inputs.components }}
 
