@@ -1,0 +1,25 @@
+# Deny everything by default to keep Docker build context minimal and leak-free
+*
+
+# Allowlist only Rust build inputs and compile-time embedded assets
+!/Cargo.toml
+!/Cargo.lock
+!/clippy.toml
+!/api/openapi/openapi.yaml
+!/crates/**
+
+# Re-exclude local build/dev/secret artifacts inside allowlisted trees
+**/target
+**/*.db
+**/*.db-shm
+**/*.db-wal
+**/*.sqlite
+**/*.sqlite-shm
+**/*.sqlite-wal
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.rs.bk
+**/*.pdb
+**/.DS_Store

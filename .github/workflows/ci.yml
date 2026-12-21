@@ -1,0 +1,283 @@
+name: "CI (PR & Merge Queue Evidence Gate)"
+
+on:
+  pull_request:
+    branches:
+      - main
+  merge_group:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  verify:
+    name: "Core Verification"
+    permissions:
+      contents: read
+    uses: ./.github/workflows/_reusable-verify.yml
+    with:
+      artifact-prefix: "pr-evidence"
+
+  binary-smoke-pr:
+    name: "Multi-OS PR Binary Smoke (${{ matrix.target }})"
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+            python: python3
+            ext: ""
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            python: python3
+            ext: ""
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2025
+            python: python
+            ext: ".exe"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: "clippy"
+          cache-key: "pr-smoke-${{ matrix.target }}"
+
+      # Use native host target across clippy, test & build so workspace compiles once (not twice!)
+      - name: Verify cross-OS clippy, tests & build binaries
+        shell: bash
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked -- --skip e2e_ollama_
+          cargo build --locked --bin cobordum --bin cobordum-daemon
+
+      - name: Run binary smoke & digest evidence suite
+        shell: bash
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          BIN_EXT: ${{ matrix.ext }}
+          PY_BIN: ${{ matrix.python }}
+        run: |
+          "${PY_BIN}" scripts/ci/collect_binary_smoke.py \
+            --output "target/evidence/suites/binary-${TARGET_TRIPLE}.json" \
+            --target "${TARGET_TRIPLE}" \
+            --cobordum-bin "target/debug/cobordum${BIN_EXT}" \
+            --daemon-bin "target/debug/cobordum-daemon${BIN_EXT}" \
+            --git-sha "${GITHUB_SHA}" \
+            --git-ref "${GITHUB_REF}" \
+            --workflow-run-id "${GITHUB_RUN_ID}"
+
+      - name: Upload PR binary smoke evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pr-evidence-suite-binary-${{ matrix.target }}
+          path: target/evidence/suites/binary-${{ matrix.target }}.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  docker-smoke-pr:
+    name: "Docker Distroless PR Smoke, Postgres E2E & Trivy (no push)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare evidence output directories
+        run: mkdir -p target/evidence target/evidence/suites target/evidence/sbom
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build local linux/amd64 distroless image (never pushes on PR)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: cobordum:pr-smoke
+          build-args: |
+            OCI_VERSION=pr-${{ github.sha }}
+            OCI_REVISION=${{ github.sha }}
+            OCI_SOURCE=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=docker-pr-amd64
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=docker-pr-amd64' || '' }}
+
+      - name: Scan local image with Trivy (vuln + secret)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: cobordum:pr-smoke
+          scanners: "vuln,secret"
+          format: "json"
+          output: target/evidence/trivy-pr.json
+          severity: "CRITICAL,HIGH,MEDIUM,LOW"
+          ignore-unfixed: true
+          exit-code: "0"
+
+      - name: Run container distroless + Postgres 17 + Trivy evidence suite
+        env:
+          OCI_SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          python3 scripts/ci/collect_container_evidence.py \
+            --output target/evidence/suites/container.json \
+            --suite-name container \
+            --image cobordum:pr-smoke \
+            --platforms linux/amd64 \
+            --expected-oci-source "${OCI_SOURCE}" \
+            --trivy-json target/evidence/trivy-pr.json \
+            --git-sha "${GITHUB_SHA}" \
+            --git-ref "${GITHUB_REF}" \
+            --workflow-run-id "${GITHUB_RUN_ID}"
+
+      - name: Upload PR container suite evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pr-evidence-suite-container
+          path: target/evidence/suites/container.json
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload PR Trivy report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pr-evidence-extra-trivy
+          path: target/evidence/trivy-pr.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  ci-gate:
+    name: "CI Evidence Gate"
+    runs-on: ubuntu-24.04
+    needs: [verify, binary-smoke-pr, docker-smoke-pr]
+    if: always()
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare suites directory
+        run: mkdir -p target/evidence/suites
+
+      - name: Download all PR evidence suite JSONs (flat)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: pr-evidence-suite-*
+          path: target/evidence/suites
+          merge-multiple: true
+
+      - name: Aggregate tamper-evident PR evidence manifest & render summary
+        run: |
+          python3 scripts/ci/collect_evidence.py \
+            --input-dir target/evidence/suites \
+            --output-manifest target/evidence/evidence-manifest.json \
+            --mode pr \
+            --git-sha "${GITHUB_SHA}" \
+            --git-ref "${GITHUB_REF}" \
+            --workflow-run-id "${GITHUB_RUN_ID}"
+
+          python3 scripts/ci/render_evidence_summary.py \
+            --manifest target/evidence/evidence-manifest.json \
+            --output-md target/evidence/SUMMARY.md \
+            --append-to "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload consolidated PR evidence bundle
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: evidence-bundle-pr-${{ github.run_id }}
+          path: |
+            target/evidence/evidence-manifest.json
+            target/evidence/SUMMARY.md
+            target/evidence/suites/*.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Fail-closed evidence & upstream job verification
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/verify_evidence.py \
+            --manifest target/evidence/evidence-manifest.json \
+            --mode pr \
+            --expected-git-sha "${GITHUB_SHA}" \
+            --expected-binary-targets "x86_64-unknown-linux-gnu,aarch64-apple-darwin,x86_64-pc-windows-msvc"
+
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          failed = [k for k, v in needs.items() if v.get("result") != "success"]
+          if failed:
+              print(f"Upstream CI jobs did not succeed: {failed}", file=sys.stderr)
+              sys.exit(1)
+          print("All upstream CI jobs succeeded and fail-closed PR evidence passed.")
+          PY
+
+  pr-evidence-comment:
+    name: "Post Sticky PR Evidence Summary (Same-Repo PRs Only)"
+    runs-on: ubuntu-24.04
+    needs: [ci-gate]
+    if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Download PR evidence bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: evidence-bundle-pr-${{ github.run_id }}
+          path: target/evidence
+
+      - name: Create or update sticky PR evidence comment
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const summaryPath = 'target/evidence/SUMMARY.md';
+            if (!fs.existsSync(summaryPath)) {
+              core.info('SUMMARY.md not available; skipping PR comment.');
+              return;
+            }
+            const marker = '<!-- cobordum-ci-evidence -->';
+            const body = `${marker}\n${fs.readFileSync(summaryPath, 'utf8')}`;
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number,
+              per_page: 100,
+            });
+            const existing = comments.find(
+              (c) => c.user?.login === 'github-actions[bot]' && typeof c.body === 'string' && c.body.includes(marker)
+            );
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }

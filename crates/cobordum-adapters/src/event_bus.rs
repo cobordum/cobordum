@@ -11,8 +11,8 @@ use dashmap::DashMap;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Row};
 use sqlx::postgres::PgListener;
+use sqlx::{PgPool, Row};
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
@@ -196,9 +196,10 @@ impl PostgresNotifyEventBus {
                                             .local
                                             .publish_agent_stream(env.agent_id, env.event)
                                             .await;
-                                    } else if let Ok(wakeup) = serde_json::from_str::<
-                                        PgReplayWakeupEnvelope,
-                                    >(notif.payload())
+                                    } else if let Ok(wakeup) =
+                                        serde_json::from_str::<PgReplayWakeupEnvelope>(
+                                            notif.payload(),
+                                        )
                                     {
                                         if wakeup.origin_instance_id
                                             == Some(this.origin_instance_id)
@@ -239,9 +240,8 @@ impl PostgresNotifyEventBus {
                                             continue;
                                         }
                                         let _ = this.local.publish_control(env.signal).await;
-                                    } else if let Ok(sig) = serde_json::from_str::<
-                                        WorkerControlSignal,
-                                    >(notif.payload())
+                                    } else if let Ok(sig) =
+                                        serde_json::from_str::<WorkerControlSignal>(notif.payload())
                                     {
                                         let _ = this.local.publish_control(sig).await;
                                     }

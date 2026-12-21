@@ -77,7 +77,9 @@ impl ContractBrokerService {
                 .map(|v| format!("{}: {}", v.rule_id, v.description))
                 .collect::<Vec<_>>()
                 .join("; ");
-            self.deps.metrics.record_contract_verdict("guardrail_blocked");
+            self.deps
+                .metrics
+                .record_contract_verdict("guardrail_blocked");
             let _ = self
                 .audit
                 .record(
@@ -179,7 +181,9 @@ impl ContractBrokerService {
                 Ok(BrokerDecision::Granted(grant))
             }
             ContractVerdict::RequireHumanApproval { reason, .. } => {
-                self.deps.metrics.record_contract_verdict("require_approval");
+                self.deps
+                    .metrics
+                    .record_contract_verdict("require_approval");
                 let _ = self
                     .audit
                     .record(

@@ -2,6 +2,7 @@
 name = "cobordum-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Unified Cobordum control-plane binary (all-in-one local + K8s api/worker/llm-worker/exec-worker/maintenance/migrate)"
 

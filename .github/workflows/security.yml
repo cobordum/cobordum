@@ -1,0 +1,159 @@
+name: "Security & Supply-Chain Audit"
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: security-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  rust-supply-chain:
+    name: "Rust Advisory, License & SBOM Audit"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: "security"
+
+      - name: Install pinned cargo-audit and cargo-deny
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-audit@0.23.0,cargo-deny@0.22.3
+
+      - name: Run cargo-audit, cargo-deny & CycloneDX SBOM evidence collector
+        run: |
+          python3 scripts/ci/collect_security.py \
+            --output target/evidence/suites/security.json \
+            --sbom-output target/evidence/sbom/cobordum-cyclonedx.json \
+            --git-sha "${GITHUB_SHA}" \
+            --git-ref "${GITHUB_REF}" \
+            --workflow-run-id "${GITHUB_RUN_ID}"
+
+      - name: Upload security evidence & CycloneDX SBOM
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-rust-evidence-${{ github.run_id }}
+          path: |
+            target/evidence/suites/security.json
+            target/evidence/sbom/cobordum-cyclonedx.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  trivy-fs-and-config:
+    name: "Trivy Filesystem, Secrets & IaC Misconfig Scan"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare Trivy output directory
+        run: mkdir -p target/evidence
+
+      - name: Trivy filesystem & secret scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          scanners: "vuln,secret"
+          severity: "CRITICAL,HIGH"
+          ignore-unfixed: true
+          format: "json"
+          output: "target/evidence/trivy-fs.json"
+          exit-code: "1"
+
+      - name: Trivy IaC config scan (Dockerfile, compose, K8s)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: "config"
+          scan-ref: "."
+          severity: "CRITICAL,HIGH"
+          format: "json"
+          output: "target/evidence/trivy-config.json"
+          exit-code: "1"
+
+      - name: Upload Trivy fs & config reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-trivy-reports-${{ github.run_id }}
+          path: |
+            target/evidence/trivy-fs.json
+            target/evidence/trivy-config.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  workflow-hygiene:
+    name: "GitHub Actions Workflow Security Hygiene"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run workflow SHA-pinning, permissions, digest-pinning & injection checks
+        run: python3 scripts/ci/check_workflows.py
+
+      - name: Run evidence verifier unit self-tests
+        run: python3 -m unittest discover -s scripts/ci -p 'test_*.py' -v
+
+  security-gate:
+    name: "Security Gate Summary"
+    runs-on: ubuntu-24.04
+    needs: [rust-supply-chain, trivy-fs-and-config, workflow-hygiene]
+    if: always()
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Render security summary & enforce gate
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          lines = [
+              "## Cobordum Security & Supply-Chain Audit",
+              "",
+              "| Job | Result |",
+              "|---|:---:|",
+          ]
+          failed = []
+          for name, info in needs.items():
+              res = info.get("result", "unknown")
+              lines.append(f"| `{name}` | **{res}** |")
+              if res != "success":
+                  failed.append(name)
+          lines.append("")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines))
+          if failed:
+              print(f"Security audit failed in: {failed}", file=sys.stderr)
+              sys.exit(1)
+          PY

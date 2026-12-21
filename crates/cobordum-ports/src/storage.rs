@@ -137,7 +137,11 @@ pub trait MemoryFileStorePort: Send + Sync {
         store_id: PublicId,
         prefix: Option<&str>,
     ) -> DomainResult<Vec<(String, i64, String, chrono::DateTime<chrono::Utc>)>>;
-    async fn read_file(&self, store_id: PublicId, path: &str) -> DomainResult<Option<(Bytes, String)>>;
+    async fn read_file(
+        &self,
+        store_id: PublicId,
+        path: &str,
+    ) -> DomainResult<Option<(Bytes, String)>>;
     async fn write_file(
         &self,
         store_id: PublicId,

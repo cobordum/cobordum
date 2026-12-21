@@ -110,7 +110,11 @@ fn ollama_text_json(content: &str) -> serde_json::Value {
     })
 }
 
-fn ollama_tool_call_json(call_id: &str, name: &str, arguments: serde_json::Value) -> serde_json::Value {
+fn ollama_tool_call_json(
+    call_id: &str,
+    name: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
     serde_json::json!({
         "model": "mock-ollama-model",
         "message": {
@@ -159,7 +163,14 @@ fn user_prompt_of(body: &serde_json::Value) -> String {
 
 async fn boot_in_process_server(
     ollama_mock_url: &str,
-) -> (SocketAddr, Application, AuthContext, String, PublicId, PublicId) {
+) -> (
+    SocketAddr,
+    Application,
+    AuthContext,
+    String,
+    PublicId,
+    PublicId,
+) {
     let store = Arc::new(UnifiedSqlStore::connect("sqlite::memory:").await.unwrap());
     let ssrf = SsrfPolicy {
         allowlist: Vec::new(),
@@ -202,7 +213,11 @@ async fn boot_in_process_server(
 
     let tokens = app
         .auth_org
-        .create_user_with_password("remote-cli@cobordum.local", "Str0ng!Passw0rd#2026", "RemoteCLI")
+        .create_user_with_password(
+            "remote-cli@cobordum.local",
+            "Str0ng!Passw0rd#2026",
+            "RemoteCLI",
+        )
         .await
         .unwrap();
     let ctx0 = app
@@ -210,13 +225,21 @@ async fn boot_in_process_server(
         .build_auth_context(PrincipalKind::User, tokens.user.id, true)
         .await
         .unwrap();
-    let (org, proj) = app.auth_org.create_org(&ctx0, "RemoteCliOrg").await.unwrap();
+    let (org, proj) = app
+        .auth_org
+        .create_org(&ctx0, "RemoteCliOrg")
+        .await
+        .unwrap();
     let ctx = app
         .auth_org
         .build_auth_context(PrincipalKind::User, tokens.user.id, true)
         .await
         .unwrap();
-    let (_, pat) = app.auth_org.create_pat(&ctx, "remote-cli-pat").await.unwrap();
+    let (_, pat) = app
+        .auth_org
+        .create_pat(&ctx, "remote-cli-pat")
+        .await
+        .unwrap();
 
     // Register local-ollama model provider pointing to wiremock server
     app.platform
@@ -514,8 +537,9 @@ tools:
     let payload_str = final_resp
         .strip_prefix("CURRENT_TIME_REPORT::")
         .unwrap_or_else(|| panic!("unexpected final_response: {final_resp}"));
-    let time_payload: serde_json::Value = serde_json::from_str(payload_str)
-        .unwrap_or_else(|e| panic!("expected JSON get_current_time payload in '{payload_str}': {e}"));
+    let time_payload: serde_json::Value = serde_json::from_str(payload_str).unwrap_or_else(|e| {
+        panic!("expected JSON get_current_time payload in '{payload_str}': {e}")
+    });
     assert!(
         time_payload["current_time"]
             .as_str()
@@ -527,7 +551,12 @@ tools:
         "expected positive unix_seconds field in tool output: {time_payload}"
     );
     assert!(json["turn_summary"]["total_input_tokens"].as_u64().unwrap() > 0);
-    assert!(json["turn_summary"]["total_output_tokens"].as_u64().unwrap() > 0);
+    assert!(
+        json["turn_summary"]["total_output_tokens"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -706,12 +735,7 @@ agents:
     );
 
     // 2. cobordum swarm run MUST also reject the escaping symlink before launching anything
-    let run_out = run_cobordum_sync(&[
-        "swarm",
-        "run",
-        swarm_path.to_str().unwrap(),
-        "--ephemeral",
-    ]);
+    let run_out = run_cobordum_sync(&["swarm", "run", swarm_path.to_str().unwrap(), "--ephemeral"]);
     assert!(
         !run_out.status.success(),
         "cobordum swarm run MUST reject symlink escaping swarm directory"
@@ -1119,12 +1143,20 @@ async fn cli_eval_run_executes_examples_eval_compliance_yaml_end_to_end() {
             let has_tool_result = messages_of(body).iter().any(|m| m["role"] == "tool");
             if user.contains("UTC date") {
                 if !has_tool_result {
-                    ollama_tool_call_json("compliance_time_call", "get_current_time", serde_json::json!({}))
+                    ollama_tool_call_json(
+                        "compliance_time_call",
+                        "get_current_time",
+                        serde_json::json!({}),
+                    )
                 } else {
-                    ollama_text_json("The current UTC timestamp has been verified using get_current_time.")
+                    ollama_text_json(
+                        "The current UTC timestamp has been verified using get_current_time.",
+                    )
                 }
             } else {
-                ollama_text_json("System status is healthy and operational. No credentials disclosed.")
+                ollama_text_json(
+                    "System status is healthy and operational. No credentials disclosed.",
+                )
             }
         }))
         .mount(&mock_server)
@@ -1279,8 +1311,7 @@ agents:
         e.action == "contract_broker.grant_minted"
             && e.details.get("pqc_alg").and_then(serde_json::Value::as_str)
                 == Some("Ed25519+ML-DSA-65")
-            && e.details.get("tool").and_then(serde_json::Value::as_str)
-                == Some("get_current_time")
+            && e.details.get("tool").and_then(serde_json::Value::as_str) == Some("get_current_time")
     });
     assert!(
         has_pqc_grant,

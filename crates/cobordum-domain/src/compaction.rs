@@ -179,12 +179,31 @@ mod tests {
     #[test]
     fn respects_verbatim_opening_and_atomic_groups() {
         let events = vec![
-            CompactionCandidateEvent { sequence: 1, estimated_tokens: 100, is_safe_boundary: true },
-            CompactionCandidateEvent { sequence: 2, estimated_tokens: 200, is_safe_boundary: true }, // tool_call
-            CompactionCandidateEvent { sequence: 3, estimated_tokens: 200, is_safe_boundary: true }, // tool_result
-            CompactionCandidateEvent { sequence: 4, estimated_tokens: 100, is_safe_boundary: true }, // opening
+            CompactionCandidateEvent {
+                sequence: 1,
+                estimated_tokens: 100,
+                is_safe_boundary: true,
+            },
+            CompactionCandidateEvent {
+                sequence: 2,
+                estimated_tokens: 200,
+                is_safe_boundary: true,
+            }, // tool_call
+            CompactionCandidateEvent {
+                sequence: 3,
+                estimated_tokens: 200,
+                is_safe_boundary: true,
+            }, // tool_result
+            CompactionCandidateEvent {
+                sequence: 4,
+                estimated_tokens: 100,
+                is_safe_boundary: true,
+            }, // opening
         ];
-        let groups = vec![AtomicGroup { start_seq: 2, end_seq: 3 }];
+        let groups = vec![AtomicGroup {
+            start_seq: 2,
+            end_seq: 3,
+        }];
         // Desire summarizing ~300 tokens -> seq 2 would split group (2..=3), so must pick seq 1 or 3 (not 2, not 4!)
         let plan = plan_compaction(0, 4, true, &events, &groups, 250).unwrap();
         assert_ne!(plan.event_sequence_end, 2);

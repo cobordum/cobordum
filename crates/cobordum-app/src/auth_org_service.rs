@@ -128,14 +128,28 @@ impl AuthOrgService {
             .get(KIND_VERIFY_TOKEN, &token_hash)
             .await?
             .ok_or_else(|| DomainError::unauthorized("invalid or expired verification token"))?;
-        if rec.payload.get("purpose").and_then(serde_json::Value::as_str) != Some("signup") {
-            return Err(DomainError::unauthorized("invalid verification token purpose"));
+        if rec
+            .payload
+            .get("purpose")
+            .and_then(serde_json::Value::as_str)
+            != Some("signup")
+        {
+            return Err(DomainError::unauthorized(
+                "invalid verification token purpose",
+            ));
         }
-        if let Some(exp_s) = rec.payload.get("expires_at").and_then(serde_json::Value::as_str)
+        if let Some(exp_s) = rec
+            .payload
+            .get("expires_at")
+            .and_then(serde_json::Value::as_str)
             && let Ok(exp) = chrono::DateTime::parse_from_rfc3339(exp_s)
             && exp.with_timezone(&chrono::Utc) < self.deps.clock.now()
         {
-            let _ = self.deps.resources.hard_delete(KIND_VERIFY_TOKEN, &token_hash).await;
+            let _ = self
+                .deps
+                .resources
+                .hard_delete(KIND_VERIFY_TOKEN, &token_hash)
+                .await;
             return Err(DomainError::unauthorized("verification token has expired"));
         }
         let email = rec
@@ -236,16 +250,21 @@ impl AuthOrgService {
             .resources
             .get(KIND_VERIFY_TOKEN, &token_hash)
             .await?
-            .ok_or_else(|| {
-                DomainError::unauthorized("invalid or expired password reset token")
-            })?;
-        if rec.payload.get("purpose").and_then(serde_json::Value::as_str) != Some("password_reset")
+            .ok_or_else(|| DomainError::unauthorized("invalid or expired password reset token"))?;
+        if rec
+            .payload
+            .get("purpose")
+            .and_then(serde_json::Value::as_str)
+            != Some("password_reset")
         {
             return Err(DomainError::unauthorized(
                 "invalid password reset token purpose",
             ));
         }
-        if let Some(exp_s) = rec.payload.get("expires_at").and_then(serde_json::Value::as_str)
+        if let Some(exp_s) = rec
+            .payload
+            .get("expires_at")
+            .and_then(serde_json::Value::as_str)
             && let Ok(exp) = chrono::DateTime::parse_from_rfc3339(exp_s)
             && exp.with_timezone(&chrono::Utc) < self.deps.clock.now()
         {
@@ -254,7 +273,9 @@ impl AuthOrgService {
                 .resources
                 .hard_delete(KIND_VERIFY_TOKEN, &token_hash)
                 .await;
-            return Err(DomainError::unauthorized("password reset token has expired"));
+            return Err(DomainError::unauthorized(
+                "password reset token has expired",
+            ));
         }
         let user_id_s = rec
             .payload
@@ -313,7 +334,11 @@ impl AuthOrgService {
             .list(KIND_SESSION, None, None, Some(&user_id_s), false)
             .await?
         {
-            let _ = self.deps.resources.hard_delete(KIND_SESSION, &sess.id).await;
+            let _ = self
+                .deps
+                .resources
+                .hard_delete(KIND_SESSION, &sess.id)
+                .await;
         }
         for tok in self
             .deps
@@ -451,7 +476,10 @@ impl AuthOrgService {
             .find_by_name(KIND_DEVICE_FLOW, None, None, &norm_code)
             .await?
             .ok_or_else(|| DomainError::not_found("device authorization code not found"))?;
-        if let Some(exp_s) = rec.payload.get("expires_at").and_then(serde_json::Value::as_str)
+        if let Some(exp_s) = rec
+            .payload
+            .get("expires_at")
+            .and_then(serde_json::Value::as_str)
             && let Ok(exp) = chrono::DateTime::parse_from_rfc3339(exp_s)
             && exp.with_timezone(&chrono::Utc) < self.deps.clock.now()
         {
@@ -501,7 +529,10 @@ impl AuthOrgService {
         Ok(())
     }
 
-    pub async fn exchange_device_token(&self, device_code: &str) -> DomainResult<serde_json::Value> {
+    pub async fn exchange_device_token(
+        &self,
+        device_code: &str,
+    ) -> DomainResult<serde_json::Value> {
         let hash = hash_token_sha256(device_code);
         let rec = self
             .deps
@@ -509,7 +540,10 @@ impl AuthOrgService {
             .get(KIND_DEVICE_FLOW, &hash)
             .await?
             .ok_or_else(|| DomainError::unauthorized("invalid or expired device_code"))?;
-        if let Some(exp_s) = rec.payload.get("expires_at").and_then(serde_json::Value::as_str)
+        if let Some(exp_s) = rec
+            .payload
+            .get("expires_at")
+            .and_then(serde_json::Value::as_str)
             && let Ok(exp) = chrono::DateTime::parse_from_rfc3339(exp_s)
             && exp.with_timezone(&chrono::Utc) < self.deps.clock.now()
         {
@@ -560,7 +594,8 @@ impl AuthOrgService {
                         "device_code has already been consumed",
                     ));
                 }
-                self.mint_oauth_access_token(user_id, client_id, scope).await
+                self.mint_oauth_access_token(user_id, client_id, scope)
+                    .await
             }
             _ => Err(DomainError::unauthorized("invalid device flow state")),
         }
@@ -665,7 +700,10 @@ impl AuthOrgService {
                 "authorization code has already been consumed",
             ));
         }
-        if let Some(exp_s) = rec.payload.get("expires_at").and_then(serde_json::Value::as_str)
+        if let Some(exp_s) = rec
+            .payload
+            .get("expires_at")
+            .and_then(serde_json::Value::as_str)
             && let Ok(exp) = chrono::DateTime::parse_from_rfc3339(exp_s)
             && exp.with_timezone(&chrono::Utc) < self.deps.clock.now()
         {
@@ -714,7 +752,8 @@ impl AuthOrgService {
             .get("scope")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("mcp");
-        self.mint_oauth_access_token(user_id, client_id, scope).await
+        self.mint_oauth_access_token(user_id, client_id, scope)
+            .await
     }
 
     /// Direct user creation helper (used by verify_signup and local dev bootstrap/tests).
@@ -733,7 +772,9 @@ impl AuthOrgService {
             .await?
             .is_some()
         {
-            return Err(DomainError::conflict("an account with this email already exists"));
+            return Err(DomainError::conflict(
+                "an account with this email already exists",
+            ));
         }
         let now = self.deps.clock.now();
         let user_id = PublicId::new(IdKind::User);
@@ -760,7 +801,8 @@ impl AuthOrgService {
                 kind: KIND_USER.to_owned(),
                 name: Some(email.clone()),
                 state: Some("active".to_owned()),
-                payload: serde_json::to_value(&user).map_err(|e| DomainError::internal(e.to_string()))?,
+                payload: serde_json::to_value(&user)
+                    .map_err(|e| DomainError::internal(e.to_string()))?,
                 created_at: now,
                 updated_at: now,
                 deleted_at: None,
@@ -924,7 +966,8 @@ impl AuthOrgService {
                 kind: KIND_PAT.to_owned(),
                 name: Some(token_hash),
                 state: Some("active".to_owned()),
-                payload: serde_json::to_value(&pat).map_err(|e| DomainError::internal(e.to_string()))?,
+                payload: serde_json::to_value(&pat)
+                    .map_err(|e| DomainError::internal(e.to_string()))?,
                 created_at: now,
                 updated_at: now,
                 deleted_at: None,
@@ -952,10 +995,18 @@ impl AuthOrgService {
         let rows = self
             .deps
             .resources
-            .list(KIND_PAT, None, None, Some(&ctx.principal_id.encode()), false)
+            .list(
+                KIND_PAT,
+                None,
+                None,
+                Some(&ctx.principal_id.encode()),
+                false,
+            )
             .await?;
         rows.into_iter()
-            .map(|r| serde_json::from_value(r.payload).map_err(|e| DomainError::internal(e.to_string())))
+            .map(|r| {
+                serde_json::from_value(r.payload).map_err(|e| DomainError::internal(e.to_string()))
+            })
             .collect()
     }
 
@@ -970,7 +1021,10 @@ impl AuthOrgService {
         if rec.parent_id.as_deref() != Some(&ctx.principal_id.encode()) {
             return Err(DomainError::forbidden("PAT belongs to another user"));
         }
-        self.deps.resources.soft_delete(KIND_PAT, &pat_id.encode()).await?;
+        self.deps
+            .resources
+            .soft_delete(KIND_PAT, &pat_id.encode())
+            .await?;
         let _ = self
             .audit
             .record(
@@ -1029,7 +1083,10 @@ impl AuthOrgService {
                 }
                 let now = self.deps.clock.now();
                 if let Some(obj) = tok_rec.payload.as_object_mut() {
-                    obj.insert("last_used_at".to_owned(), serde_json::json!(now.to_rfc3339()));
+                    obj.insert(
+                        "last_used_at".to_owned(),
+                        serde_json::json!(now.to_rfc3339()),
+                    );
                 }
                 tok_rec.updated_at = now;
                 let _ = self.deps.resources.upsert(tok_rec.clone()).await;
@@ -1051,7 +1108,9 @@ impl AuthOrgService {
                     return Err(DomainError::unauthorized("invalid or revoked bearer token"));
                 };
                 let now = self.deps.clock.now();
-                if let Ok(mut pat) = serde_json::from_value::<PersonalAccessToken>(pat_rec.payload.clone()) {
+                if let Ok(mut pat) =
+                    serde_json::from_value::<PersonalAccessToken>(pat_rec.payload.clone())
+                {
                     pat.last_used_at = Some(now);
                     if let Ok(v) = serde_json::to_value(&pat) {
                         pat_rec.payload = v;
@@ -1213,7 +1272,10 @@ impl AuthOrgService {
             .get(KIND_SESSION, &hash)
             .await?
             .ok_or_else(|| DomainError::unauthorized("invalid or expired browser session"))?;
-        if let Some(exp_s) = rec.payload.get("expires_at").and_then(serde_json::Value::as_str)
+        if let Some(exp_s) = rec
+            .payload
+            .get("expires_at")
+            .and_then(serde_json::Value::as_str)
             && let Ok(exp) = chrono::DateTime::parse_from_rfc3339(exp_s)
             && exp.with_timezone(&chrono::Utc) < self.deps.clock.now()
         {
@@ -1272,13 +1334,7 @@ impl AuthOrgService {
 
         if principal_kind == PrincipalKind::User {
             // Soft-deleted / deactivated users lose all session & PAT access immediately
-            if self
-                .deps
-                .resources
-                .get(KIND_USER, &pid)
-                .await?
-                .is_none()
-            {
+            if self.deps.resources.get(KIND_USER, &pid).await?.is_none() {
                 return Err(DomainError::unauthorized("user account is deactivated"));
             }
         }
@@ -1351,7 +1407,8 @@ impl AuthOrgService {
                 kind: KIND_ORG.to_owned(),
                 name: Some(org.name.clone()),
                 state: Some("active".to_owned()),
-                payload: serde_json::to_value(&org).map_err(|e| DomainError::internal(e.to_string()))?,
+                payload: serde_json::to_value(&org)
+                    .map_err(|e| DomainError::internal(e.to_string()))?,
                 created_at: now,
                 updated_at: now,
                 deleted_at: None,
@@ -1447,7 +1504,10 @@ impl AuthOrgService {
 
     pub async fn delete_org(&self, ctx: &AuthContext, org_id: PublicId) -> DomainResult<()> {
         ctx.require_org(org_id, Action::OrgOwn)?;
-        self.deps.resources.soft_delete(KIND_ORG, &org_id.encode()).await?;
+        self.deps
+            .resources
+            .soft_delete(KIND_ORG, &org_id.encode())
+            .await?;
         let _ = self
             .audit
             .record(
@@ -1731,7 +1791,8 @@ impl AuthOrgService {
                 kind: KIND_ORG_API_KEY.to_owned(),
                 name: Some(token_hash),
                 state: Some("active".to_owned()),
-                payload: serde_json::to_value(&key).map_err(|e| DomainError::internal(e.to_string()))?,
+                payload: serde_json::to_value(&key)
+                    .map_err(|e| DomainError::internal(e.to_string()))?,
                 created_at: now,
                 updated_at: now,
                 deleted_at: None,
@@ -1994,7 +2055,11 @@ impl AuthOrgService {
             .list(KIND_SESSION, None, None, Some(&uid), false)
             .await?
         {
-            let _ = self.deps.resources.soft_delete(KIND_SESSION, &sess.id).await;
+            let _ = self
+                .deps
+                .resources
+                .soft_delete(KIND_SESSION, &sess.id)
+                .await;
         }
         for pat in self
             .deps
@@ -2091,7 +2156,9 @@ impl AuthOrgService {
         let mut inv: OrgInvitation = serde_json::from_value(rec.payload)
             .map_err(|e| DomainError::internal(e.to_string()))?;
         if !inv.email.eq_ignore_ascii_case(&me.email) {
-            return Err(DomainError::forbidden("invitation is addressed to another user"));
+            return Err(DomainError::forbidden(
+                "invitation is addressed to another user",
+            ));
         }
         if inv.status != "pending" {
             return Err(DomainError::conflict("invitation is no longer pending"));
@@ -2206,7 +2273,8 @@ impl AuthOrgService {
                 kind: KIND_INVITATION.to_owned(),
                 name: Some(norm.clone()),
                 state: Some("pending".to_owned()),
-                payload: serde_json::to_value(&inv).map_err(|e| DomainError::internal(e.to_string()))?,
+                payload: serde_json::to_value(&inv)
+                    .map_err(|e| DomainError::internal(e.to_string()))?,
                 created_at: now,
                 updated_at: now,
                 deleted_at: None,

@@ -110,7 +110,10 @@ impl ToolCallState {
     pub const fn can_transition_to(self, next: Self) -> bool {
         match (self, next) {
             (Self::Completed, _) => false,
-            (Self::AwaitingAuthorization, Self::AwaitingPermission | Self::Ready | Self::Completed) => true,
+            (
+                Self::AwaitingAuthorization,
+                Self::AwaitingPermission | Self::Ready | Self::Completed,
+            ) => true,
             (Self::AwaitingPermission, Self::Ready | Self::Completed) => true,
             (Self::Ready, Self::Running | Self::Completed) => true,
             (Self::Running, Self::Waiting | Self::Completed) => true,

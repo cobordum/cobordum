@@ -1,5 +1,7 @@
 use crate::error::{DomainError, DomainResult};
-use crate::execution::{AgentControlType, AgentInputKind, ToolCallOutcome, ToolCallState, ToolCallType};
+use crate::execution::{
+    AgentControlType, AgentInputKind, ToolCallOutcome, ToolCallState, ToolCallType,
+};
 use crate::interaction::{AgentInteractionKind, AgentInteractionState};
 use crate::public_id::PublicId;
 use chrono::{DateTime, Utc};

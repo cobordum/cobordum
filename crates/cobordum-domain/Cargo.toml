@@ -2,6 +2,7 @@
 name = "cobordum-domain"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Pure Hexagonal domain core for Cobordum (zero infrastructure dependencies)"
 

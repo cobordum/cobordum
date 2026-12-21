@@ -217,9 +217,7 @@ pub struct PeerAgentsConfig {
 
 impl PeerAgentsConfig {
     pub fn has_peers(&self) -> bool {
-        self.all_project_agents
-            || !self.agent_ids.is_empty()
-            || !self.agent_profile_ids.is_empty()
+        self.all_project_agents || !self.agent_ids.is_empty() || !self.agent_profile_ids.is_empty()
     }
 }
 
@@ -424,11 +422,7 @@ pub fn compile_agent_config_definition(
                     }
                 }
             }
-            for k in ms
-                .env_overlay
-                .keys()
-                .chain(ms.secret_env_overlay.keys())
-            {
+            for k in ms.env_overlay.keys().chain(ms.secret_env_overlay.keys()) {
                 validate_env_var_name(k)?;
             }
         }
@@ -525,20 +519,14 @@ pub fn compile_agent_config_definition(
         implicit.insert("storage_write");
     }
     if any_deferred {
-        if effective_tools
-            .get("tool_search")
-            .and_then(|t| t.enabled)
-            == Some(false)
-        {
+        if effective_tools.get("tool_search").and_then(|t| t.enabled) == Some(false) {
             return Err(DomainError::validation(
                 "tool_search cannot be disabled while deferred tools exist",
             ));
         }
         implicit.insert("tool_search");
     }
-    let any_explicit_enabled = effective_tools
-        .values()
-        .any(|t| t.enabled.unwrap_or(true));
+    let any_explicit_enabled = effective_tools.values().any(|t| t.enabled.unwrap_or(true));
     if !implicit.is_empty()
         || def.mcp.as_ref().is_some_and(|m| !m.is_empty())
         || def.memory_stores.as_ref().is_some_and(|m| !m.is_empty())
@@ -851,12 +839,7 @@ subagents:
         ];
         for tool in forbidden {
             assert!(
-                !child
-                    .definition
-                    .tools
-                    .as_ref()
-                    .unwrap()
-                    .contains_key(tool),
+                !child.definition.tools.as_ref().unwrap().contains_key(tool),
                 "expected '{tool}' to be stripped from child.definition.tools"
             );
             assert!(

@@ -160,7 +160,10 @@ async fn full_platform_http_rbac_pqc_mcp_memory_audit_integration() {
         .await
         .unwrap();
     let org_id = org_resp["organization"]["id"].as_str().unwrap().to_owned();
-    let project_id = org_resp["default_project"]["id"].as_str().unwrap().to_owned();
+    let project_id = org_resp["default_project"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert!(org_id.starts_with("org_"));
     assert!(project_id.starts_with("proj_"));
 
@@ -203,7 +206,9 @@ async fn full_platform_http_rbac_pqc_mcp_memory_audit_integration() {
 
     // 7. Virtual Memory Store + Strict CAS optimistic concurrency
     let ms_resp: serde_json::Value = client
-        .post(format!("{base}/api/v1/orgs/{org_id}/projects/{project_id}/memory-stores"))
+        .post(format!(
+            "{base}/api/v1/orgs/{org_id}/projects/{project_id}/memory-stores"
+        ))
         .bearer_auth(&pat_a)
         .json(&serde_json::json!({"name": "knowledge-base", "description": "Shared memory"}))
         .send()
@@ -254,7 +259,9 @@ async fn full_platform_http_rbac_pqc_mcp_memory_audit_integration() {
 
     // 8. OTel Exporter Braintrust protobuf-only validation
     let bad_otel = client
-        .post(format!("{base}/api/v1/orgs/{org_id}/projects/{project_id}/otel-exporters"))
+        .post(format!(
+            "{base}/api/v1/orgs/{org_id}/projects/{project_id}/otel-exporters"
+        ))
         .bearer_auth(&pat_a)
         .json(&serde_json::json!({
             "name": "bt",
@@ -313,7 +320,11 @@ async fn full_platform_http_rbac_pqc_mcp_memory_audit_integration() {
         .unwrap();
     assert_eq!(verify["verification"]["valid"], true);
     assert!(verify["verification"]["entries_checked"].as_u64().unwrap() >= 4);
-    assert!(verify["checkpoint"]["hybrid_signature_b64"].as_str().is_some());
+    assert!(
+        verify["checkpoint"]["hybrid_signature_b64"]
+            .as_str()
+            .is_some()
+    );
 
     // 12. Isolated internal `/metrics` port + W3C traceparent + zero public `/metrics` exposure
     let health_resp = client.get(format!("{base}/healthz")).send().await.unwrap();
@@ -383,12 +394,18 @@ async fn full_platform_http_rbac_pqc_mcp_memory_audit_integration() {
     let alice_sec_id = sec_resp["secret"]["id"].as_str().unwrap();
 
     let idor_secret = client
-        .get(format!("{base}/api/v1/orgs/{bob_org_id}/secrets/{alice_sec_id}"))
+        .get(format!(
+            "{base}/api/v1/orgs/{bob_org_id}/secrets/{alice_sec_id}"
+        ))
         .bearer_auth(&pat_b)
         .send()
         .await
         .unwrap();
-    assert_eq!(idor_secret.status(), 404, "cross-tenant secret IDOR must return 404");
+    assert_eq!(
+        idor_secret.status(),
+        404,
+        "cross-tenant secret IDOR must return 404"
+    );
 
     let idor_ms = client
         .get(format!(
@@ -398,11 +415,17 @@ async fn full_platform_http_rbac_pqc_mcp_memory_audit_integration() {
         .send()
         .await
         .unwrap();
-    assert_eq!(idor_ms.status(), 404, "cross-tenant memory file IDOR must return 404");
+    assert_eq!(
+        idor_ms.status(),
+        404,
+        "cross-tenant memory file IDOR must return 404"
+    );
 
     // 13c. Secret version rotation increments active_version and never leaks plaintext
     let rot_resp: serde_json::Value = client
-        .post(format!("{base}/api/v1/orgs/{org_id}/secrets/{alice_sec_id}/versions"))
+        .post(format!(
+            "{base}/api/v1/orgs/{org_id}/secrets/{alice_sec_id}/versions"
+        ))
         .bearer_auth(&pat_a)
         .json(&serde_json::json!({"payload": {"value": "sk-rotated-v2-secret"}}))
         .send()
@@ -705,7 +728,10 @@ fn openapi_211_routes_parity_contract() {
         }
     }
 
-    assert_eq!(op_count, 211, "canonical Cobordum OpenAPI spec has 211 operations");
+    assert_eq!(
+        op_count, 211,
+        "canonical Cobordum OpenAPI spec has 211 operations"
+    );
     let mut missing = Vec::new();
     for p in &spec_paths {
         let needle = format!("\"{p}\"");

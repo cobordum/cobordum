@@ -159,10 +159,20 @@ async fn c4_daemon_ws_hub_heartbeat_process_accept_report_outbound_and_disconnec
         .json()
         .await
         .unwrap();
-    assert!(boot["installation_id"].as_str().unwrap().starts_with("inst_"));
+    assert!(
+        boot["installation_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("inst_")
+    );
     assert_eq!(boot["heartbeat_interval_seconds"], 10);
     assert!(boot["pqc_public_keys"]["signature"]["public_key_bundle_b64"].is_string());
-    assert!(boot["ws_url_template"].as_str().unwrap().contains("/daemon/runtimes/"));
+    assert!(
+        boot["ws_url_template"]
+            .as_str()
+            .unwrap()
+            .contains("/daemon/runtimes/")
+    );
 
     // Register runtime
     let reg: serde_json::Value = client
@@ -216,9 +226,10 @@ async fn c4_daemon_ws_hub_heartbeat_process_accept_report_outbound_and_disconnec
     // Connect real WebSocket
     let ws_url = format!("ws://{addr}/api/v1/daemon/runtimes/{rt_id_s}/socket");
     let mut ws_req = ws_url.into_client_request().unwrap();
-    ws_req
-        .headers_mut()
-        .insert("Authorization", format!("Bearer {daemon_tok}").parse().unwrap());
+    ws_req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {daemon_tok}").parse().unwrap(),
+    );
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
 
     // 1. Heartbeat -> HeartbeatAck + machine online
@@ -238,24 +249,38 @@ async fn c4_daemon_ws_hub_heartbeat_process_accept_report_outbound_and_disconnec
     global_daemon_ws_hub()
         .send_to_machine(
             machine_id,
-            DaemonWsMessage::ProcessTerminate { process_id: proc_id },
+            DaemonWsMessage::ProcessTerminate {
+                process_id: proc_id,
+            },
         )
         .unwrap();
     let pushed_raw = ws.next().await.unwrap().unwrap().into_text().unwrap();
     let pushed: DaemonWsMessage = serde_json::from_str(&pushed_raw).unwrap();
-    assert_eq!(pushed, DaemonWsMessage::ProcessTerminate { process_id: proc_id });
+    assert_eq!(
+        pushed,
+        DaemonWsMessage::ProcessTerminate {
+            process_id: proc_id
+        }
+    );
 
     // 3. ProcessAccept -> ProcessAcceptAck + KIND_PROCESS state="running"
     ws.send(WsMsg::Text(
-        serde_json::to_string(&DaemonWsMessage::ProcessAccept { process_id: proc_id })
-            .unwrap()
-            .into(),
+        serde_json::to_string(&DaemonWsMessage::ProcessAccept {
+            process_id: proc_id,
+        })
+        .unwrap()
+        .into(),
     ))
     .await
     .unwrap();
     let pa_raw = ws.next().await.unwrap().unwrap().into_text().unwrap();
     let pa: DaemonWsMessage = serde_json::from_str(&pa_raw).unwrap();
-    assert_eq!(pa, DaemonWsMessage::ProcessAcceptAck { process_id: proc_id });
+    assert_eq!(
+        pa,
+        DaemonWsMessage::ProcessAcceptAck {
+            process_id: proc_id
+        }
+    );
     let stored_proc = app
         .deps
         .resources
@@ -512,7 +537,12 @@ async fn c5_oidc_pkce_device_flow_password_reset_jwks_connectors_and_mcp_oauth()
         .json()
         .await
         .unwrap();
-    assert!(dtok["access_token"].as_str().unwrap().starts_with("cobordum_oauth_v1_"));
+    assert!(
+        dtok["access_token"]
+            .as_str()
+            .unwrap()
+            .starts_with("cobordum_oauth_v1_")
+    );
 
     // 5. Password reset request + confirm
     let req_reset = client
@@ -553,10 +583,12 @@ async fn c5_oidc_pkce_device_flow_password_reset_jwks_connectors_and_mcp_oauth()
     let mock_oauth = wiremock::MockServer::start().await;
     wiremock::Mock::given(wiremock::matchers::method("POST"))
         .and(wiremock::matchers::path("/token"))
-        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "access_token": "tok-mcp-secret-from-token-endpoint",
-            "token_type": "Bearer"
-        })))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "tok-mcp-secret-from-token-endpoint",
+                "token_type": "Bearer"
+            })),
+        )
         .mount(&mock_oauth)
         .await;
 
@@ -576,11 +608,18 @@ async fn c5_oidc_pkce_device_flow_password_reset_jwks_connectors_and_mcp_oauth()
         .await
         .unwrap();
     let state = start_mcp["state"].as_str().unwrap();
-    assert!(start_mcp["authorization_url"].as_str().unwrap().contains("code_challenge_method=S256"));
+    assert!(
+        start_mcp["authorization_url"]
+            .as_str()
+            .unwrap()
+            .contains("code_challenge_method=S256")
+    );
 
     // H3: Unauthenticated callback MUST fail with 401
     let unauth_cb = client
-        .get(format!("{base}/api/mcp-oauth/callback?state={state}&code=auth-code-1"))
+        .get(format!(
+            "{base}/api/mcp-oauth/callback?state={state}&code=auth-code-1"
+        ))
         .send()
         .await
         .unwrap();
@@ -588,7 +627,9 @@ async fn c5_oidc_pkce_device_flow_password_reset_jwks_connectors_and_mcp_oauth()
 
     // H3: Authenticated callback by flow initiator exchanges code at token_endpoint and encrypts OauthTokenSet
     let cb: serde_json::Value = client
-        .get(format!("{base}/api/mcp-oauth/callback?state={state}&code=auth-code-1"))
+        .get(format!(
+            "{base}/api/mcp-oauth/callback?state={state}&code=auth-code-1"
+        ))
         .bearer_auth(&pat)
         .send()
         .await
@@ -598,7 +639,10 @@ async fn c5_oidc_pkce_device_flow_password_reset_jwks_connectors_and_mcp_oauth()
         .unwrap();
     assert_eq!(cb["status"], "completed");
     assert_eq!(cb["secret"]["name"], "my-mcp-oauth");
-    assert!(!cb.to_string().contains("tok-mcp-secret-from-token-endpoint"));
+    assert!(
+        !cb.to_string()
+            .contains("tok-mcp-secret-from-token-endpoint")
+    );
 }
 
 #[tokio::test]
@@ -620,7 +664,10 @@ async fn c6_h1_h2_h7_m1_l2_l3_handlers_webhooks_grants_typed_patches_and_otlp() 
     assert_eq!(asst.status(), 201);
     let asst_json: serde_json::Value = asst.json().await.unwrap();
     let agt_id = asst_json["agent"]["id"].as_str().unwrap().to_owned();
-    let cfg_id = asst_json["agent"]["current_config_id"].as_str().unwrap().to_owned();
+    let cfg_id = asst_json["agent"]["current_config_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     // 2. H1 + M2: batch_edit_agent_configs + get_agent_config_generated_source
     let batch: serde_json::Value = client
@@ -654,7 +701,12 @@ async fn c6_h1_h2_h7_m1_l2_l3_handlers_webhooks_grants_typed_patches_and_otlp() 
         .json()
         .await
         .unwrap();
-    assert!(gen_src["canonical_yaml"].as_str().unwrap().contains("Always be concise."));
+    assert!(
+        gen_src["canonical_yaml"]
+            .as_str()
+            .unwrap()
+            .contains("Always be concise.")
+    );
     assert!(gen_src["effective_definition_hash"].is_string());
 
     // 3. H1: patch_member_me persists display_name & list_member_projects returns real roles
@@ -714,7 +766,9 @@ async fn c6_h1_h2_h7_m1_l2_l3_handlers_webhooks_grants_typed_patches_and_otlp() 
         .unwrap();
     let sec_id = sec["secret"]["id"].as_str().unwrap();
     let grant_sec = client
-        .post(format!("{base}/api/v1/orgs/{org_id}/secrets/{sec_id}/grants"))
+        .post(format!(
+            "{base}/api/v1/orgs/{org_id}/secrets/{sec_id}/grants"
+        ))
         .bearer_auth(&pat)
         .json(&serde_json::json!({"project_id": proj_id}))
         .send()
@@ -722,7 +776,9 @@ async fn c6_h1_h2_h7_m1_l2_l3_handlers_webhooks_grants_typed_patches_and_otlp() 
         .unwrap();
     assert_eq!(grant_sec.status(), 201);
     let proj_secs: serde_json::Value = client
-        .get(format!("{base}/api/v1/orgs/{org_id}/projects/{proj_id}/secrets"))
+        .get(format!(
+            "{base}/api/v1/orgs/{org_id}/projects/{proj_id}/secrets"
+        ))
         .bearer_auth(&pat)
         .send()
         .await
@@ -775,7 +831,9 @@ async fn c6_h1_h2_h7_m1_l2_l3_handlers_webhooks_grants_typed_patches_and_otlp() 
     assert_eq!(updated_skill["skill"]["current_revision_number"], 2);
     let rev_id = PublicId::parse(
         IdKind::SkillRevision,
-        updated_skill["skill"]["current_revision_id"].as_str().unwrap(),
+        updated_skill["skill"]["current_revision_id"]
+            .as_str()
+            .unwrap(),
     )
     .unwrap();
     let mach_resp: serde_json::Value = client
@@ -788,11 +846,19 @@ async fn c6_h1_h2_h7_m1_l2_l3_handlers_webhooks_grants_typed_patches_and_otlp() 
         .json()
         .await
         .unwrap();
-    let mid = PublicId::parse(IdKind::Machine, mach_resp["machine"]["id"].as_str().unwrap()).unwrap();
+    let mid = PublicId::parse(
+        IdKind::Machine,
+        mach_resp["machine"]["id"].as_str().unwrap(),
+    )
+    .unwrap();
     let dtok = mach_resp["daemon_token"].as_str().unwrap();
     let (dl_tok, dl_exp) = app
         .secret_skill_memory
-        .sign_skill_download_token(PublicId::parse(IdKind::Skill, skill_id_s).unwrap(), rev_id, mid)
+        .sign_skill_download_token(
+            PublicId::parse(IdKind::Skill, skill_id_s).unwrap(),
+            rev_id,
+            mid,
+        )
         .unwrap();
     let arch_resp = client
         .get(format!(
@@ -807,7 +873,9 @@ async fn c6_h1_h2_h7_m1_l2_l3_handlers_webhooks_grants_typed_patches_and_otlp() 
 
     // 6. H1 + C6: Integration setup, disconnect, GitHub repos 409 when disconnected, Slack webhook HMAC + idempotency + interaction resolve
     let itg: serde_json::Value = client
-        .post(format!("{base}/api/v1/orgs/{org_id}/projects/{proj_id}/integrations"))
+        .post(format!(
+            "{base}/api/v1/orgs/{org_id}/projects/{proj_id}/integrations"
+        ))
         .bearer_auth(&pat)
         .json(&serde_json::json!({"name": "gh-main", "kind": "github_pr"}))
         .send()
@@ -873,7 +941,9 @@ async fn c6_h1_h2_h7_m1_l2_l3_handlers_webhooks_grants_typed_patches_and_otlp() 
 
     // Slack integration with per-integration encrypted signing_secret + subscription + interactive approval
     let slack_itg: serde_json::Value = client
-        .post(format!("{base}/api/v1/orgs/{org_id}/projects/{proj_id}/integrations"))
+        .post(format!(
+            "{base}/api/v1/orgs/{org_id}/projects/{proj_id}/integrations"
+        ))
         .bearer_auth(&pat)
         .json(&serde_json::json!({"name": "slack-ops", "kind": "slack_thread"}))
         .send()
@@ -960,7 +1030,13 @@ async fn c6_h1_h2_h7_m1_l2_l3_handlers_webhooks_grants_typed_patches_and_otlp() 
     let inputs = app
         .deps
         .resources
-        .list(KIND_AGENT_INPUT, Some(&org_id), Some(&proj_id), Some(&agt_id), false)
+        .list(
+            KIND_AGENT_INPUT,
+            Some(&org_id),
+            Some(&proj_id),
+            Some(&agt_id),
+            false,
+        )
         .await
         .unwrap();
     assert!(!inputs.is_empty());
@@ -1493,7 +1569,9 @@ async fn round1_security_regressions_c2_c4_h1_h4_h5_m1_m4_m5_l2() {
 
     // C4: Project A webhook/OTel/integration MUST NOT attach Project B's secret or User-owned secret (404)
     let wh_a: serde_json::Value = client
-        .post(format!("{base}/api/v1/orgs/{org_id}/projects/{proj_a}/event-webhooks"))
+        .post(format!(
+            "{base}/api/v1/orgs/{org_id}/projects/{proj_a}/event-webhooks"
+        ))
         .bearer_auth(&pat_a)
         .json(&serde_json::json!({
             "scope_type": "project",
@@ -1520,7 +1598,9 @@ async fn round1_security_regressions_c2_c4_h1_h4_h5_m1_m4_m5_l2() {
 
     // C4: Org model provider MUST NOT attach User-owned secret (404)
     let mp: serde_json::Value = client
-        .post(format!("{base}/api/v1/orgs/{org_id}/model-provider-configs"))
+        .post(format!(
+            "{base}/api/v1/orgs/{org_id}/model-provider-configs"
+        ))
         .bearer_auth(&pat_a)
         .json(&serde_json::json!({
             "name": "mp-1",
@@ -1877,7 +1957,9 @@ async fn round1_security_regressions_c2_c4_h1_h4_h5_m1_m4_m5_l2() {
         .unwrap();
     let sk_id = sk["skill"]["id"].as_str().unwrap();
     let bad_arch = client
-        .get(format!("{base}/api/v1/daemon/skills/{sk_id}/archive?token=deadbeef"))
+        .get(format!(
+            "{base}/api/v1/daemon/skills/{sk_id}/archive?token=deadbeef"
+        ))
         .bearer_auth(&dtok)
         .send()
         .await

@@ -103,7 +103,9 @@ pub fn validate_secret_payload(
     }
     for (k, v) in payload {
         if k.trim().is_empty() {
-            return Err(DomainError::validation("secret payload key cannot be empty"));
+            return Err(DomainError::validation(
+                "secret payload key cannot be empty",
+            ));
         }
         if v.is_empty() || v.len() > MAX_SECRET_VALUE_BYTES {
             return Err(DomainError::validation(format!(
@@ -167,7 +169,12 @@ pub fn validate_secret_payload(
             }
         }
         SecretKind::SlackAppCredentials => {
-            for req in ["access_token", "client_id", "client_secret", "signing_secret"] {
+            for req in [
+                "access_token",
+                "client_id",
+                "client_secret",
+                "signing_secret",
+            ] {
                 if !has(req) {
                     return Err(DomainError::validation(format!(
                         "slack_app_credentials requires '{req}'"

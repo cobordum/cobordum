@@ -1,0 +1,410 @@
+name: "Reusable Multi-Arch Docker Build, Pre-Push Security/E2E & GHCR Publish"
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "OCI image version label"
+        required: true
+        type: string
+      artifact-prefix:
+        description: "Prefix for uploaded evidence artifacts"
+        required: false
+        type: string
+        default: "evidence"
+    outputs:
+      image-name:
+        description: "Published GHCR image repository"
+        value: ${{ jobs.merge-index.outputs.image-name }}
+      image-digest:
+        description: "Published multi-arch OCI index digest (sha256:...)"
+        value: ${{ jobs.merge-index.outputs.image-digest }}
+      image-tags:
+        description: "Comma-separated published tags"
+        value: ${{ jobs.merge-index.outputs.image-tags }}
+
+permissions: {}
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ghcr.io/${{ github.repository }}
+
+jobs:
+  build-and-test-arch:
+    name: "Docker Native Build, Pre-Push Trivy & E2E (${{ matrix.platform }})"
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            slug: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            slug: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare evidence directories & normalize lowercase GHCR image name
+        id: repo
+        run: |
+          mkdir -p target/evidence target/evidence/suites target/evidence/sbom
+          echo "image=$(echo "${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')" >> "${GITHUB_OUTPUT}"
+          echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build local native image for pre-push E2E & Trivy gate
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          load: true
+          push: false
+          tags: cobordum:ci-${{ matrix.slug }}
+          build-args: |
+            OCI_VERSION=${{ inputs.version }}
+            OCI_REVISION=${{ github.sha }}
+            OCI_CREATED=${{ steps.repo.outputs.created }}
+            OCI_SOURCE=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=docker-${{ matrix.slug }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.slug }}
+
+      # Pre-push Trivy scan on local image (fails closed BEFORE GHCR login or push!)
+      - name: Pre-push Trivy vulnerability & secret scan on local image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: cobordum:ci-${{ matrix.slug }}
+          scanners: "vuln,secret"
+          format: "json"
+          output: target/evidence/trivy-${{ matrix.slug }}.json
+          severity: "CRITICAL,HIGH,MEDIUM,LOW"
+          ignore-unfixed: true
+          exit-code: "0"
+
+      # Fail-closed pre-push E2E + Trivy CRITICAL/HIGH/secret gate (blocks push if ANY check fails)
+      - name: Run native distroless + Postgres 17 + PQC audit-verify + Trivy pre-push gate
+        env:
+          ARCH_SLUG: ${{ matrix.slug }}
+          ARCH_PLATFORM: ${{ matrix.platform }}
+          OCI_SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          python3 scripts/ci/collect_container_evidence.py \
+            --output "target/evidence/suites/container-${ARCH_SLUG}.json" \
+            --suite-name "container-${ARCH_SLUG}" \
+            --image "cobordum:ci-${ARCH_SLUG}" \
+            --platforms "${ARCH_PLATFORM}" \
+            --expected-oci-source "${OCI_SOURCE}" \
+            --trivy-json "target/evidence/trivy-${ARCH_SLUG}.json" \
+            --git-sha "${GITHUB_SHA}" \
+            --git-ref "${GITHUB_REF}" \
+            --workflow-run-id "${GITHUB_RUN_ID}"
+
+      # Defer GHCR login until AFTER local E2E + Trivy gates succeed
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push verified per-arch image by digest with OCI provenance & SBOM
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          provenance: mode=max
+          sbom: true
+          build-args: |
+            OCI_VERSION=${{ inputs.version }}
+            OCI_REVISION=${{ github.sha }}
+            OCI_CREATED=${{ steps.repo.outputs.created }}
+            OCI_SOURCE=${{ github.server_url }}/${{ github.repository }}
+          outputs: type=image,name=${{ steps.repo.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=docker-${{ matrix.slug }}
+
+      - name: Validate and export pushed per-arch digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          ARCH_SLUG: ${{ matrix.slug }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: Invalid pushed digest format: ${DIGEST}" >&2
+            exit 1
+          fi
+          mkdir -p "${RUNNER_TEMP}/digests"
+          echo "${DIGEST}" > "${RUNNER_TEMP}/digests/${ARCH_SLUG}.digest"
+
+      - name: Upload per-arch digest artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docker-digest-${{ matrix.slug }}
+          path: ${{ runner.temp }}/digests/${{ matrix.slug }}.digest
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload per-arch container evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-suite-container-${{ matrix.slug }}
+          path: target/evidence/suites/container-${{ matrix.slug }}.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  merge-index:
+    name: "GHCR Multi-Arch OCI Index Merge"
+    runs-on: ubuntu-24.04
+    needs: [build-and-test-arch]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image-name: ${{ steps.repo.outputs.image }}
+      image-digest: ${{ steps.merge.outputs.digest }}
+      image-tags: ${{ steps.merge.outputs.tags_csv }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Normalize lowercase GHCR image name
+        id: repo
+        run: echo "image=$(echo "${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download per-arch digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: docker-digest-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      # Only stable non-prerelease semver tags advance :latest; main publishes :main, :edge, :sha-<short>
+      - name: Compute GHCR tags and OCI annotations
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.repo.outputs.image }}
+          tags: |
+            type=ref,event=branch
+            type=raw,value=edge,enable=${{ github.ref == 'refs/heads/main' }}
+            type=sha,prefix=sha-,format=short
+            type=semver,pattern=v{{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+
+      - name: Create multi-arch OCI manifest list in GHCR
+        id: merge
+        env:
+          IMAGE: ${{ steps.repo.outputs.image }}
+          TAGS_RAW: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          tag_args=()
+          tags_csv=""
+          while IFS= read -r tag; do
+            [[ -z "${tag}" ]] && continue
+            tag_args+=(-t "${tag}")
+            short_tag="${tag##*:}"
+            tags_csv="${tags_csv:+${tags_csv},}${short_tag}"
+          done <<< "${TAGS_RAW}"
+
+          if [[ "${#tag_args[@]}" -lt 2 ]]; then
+            echo "ERROR: Expected at least one computed GHCR tag" >&2
+            exit 1
+          fi
+
+          for slug in amd64 arm64; do
+            f="${RUNNER_TEMP}/digests/${slug}.digest"
+            if [[ ! -f "${f}" ]]; then
+              echo "ERROR: Missing digest artifact for ${slug}" >&2
+              exit 1
+            fi
+          done
+
+          d_amd64="$(cat "${RUNNER_TEMP}/digests/amd64.digest")"
+          d_arm64="$(cat "${RUNNER_TEMP}/digests/arm64.digest")"
+          for d in "${d_amd64}" "${d_arm64}"; do
+            if [[ ! "${d}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "ERROR: Malformed digest: ${d}" >&2
+              exit 1
+            fi
+          done
+          if [[ "${d_amd64}" == "${d_arm64}" ]]; then
+            echo "ERROR: amd64 and arm64 digests unexpectedly identical (${d_amd64})" >&2
+            exit 1
+          fi
+
+          docker buildx imagetools create "${tag_args[@]}" "${IMAGE}@${d_amd64}" "${IMAGE}@${d_arm64}"
+
+          primary_tag="${tag_args[1]}"
+          index_digest="$(docker buildx imagetools inspect "${primary_tag}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          if [[ ! "${index_digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: Failed resolving valid OCI index digest: ${index_digest}" >&2
+            exit 1
+          fi
+          echo "digest=${index_digest}" >> "${GITHUB_OUTPUT}"
+          echo "tags_csv=${tags_csv}" >> "${GITHUB_OUTPUT}"
+          echo "Published multi-arch OCI index: ${IMAGE}@${index_digest} (tags: ${tags_csv})"
+
+  # Isolated read-only scanner/SBOM job (packages: read only — zero OIDC or write permissions exposed to third-party actions)
+  verify-and-sbom:
+    name: "GHCR Read-Only Trivy Scan, Multi-Arch Evidence & Syft SBOM"
+    runs-on: ubuntu-24.04
+    needs: [merge-index]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare evidence directories
+        run: mkdir -p target/evidence target/evidence/suites target/evidence/sbom
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR (read-only packages:read token)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Scan published GHCR index with Trivy (read-only token)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          image-ref: "${{ needs.merge-index.outputs.image-name }}@${{ needs.merge-index.outputs.image-digest }}"
+          scanners: "vuln,secret"
+          format: "json"
+          output: "target/evidence/trivy-container.json"
+          severity: "CRITICAL,HIGH,MEDIUM,LOW"
+          ignore-unfixed: true
+          exit-code: "0"
+
+      - name: Collect & enforce GHCR multi-arch + Trivy evidence
+        env:
+          IMAGE: ${{ needs.merge-index.outputs.image-name }}
+          DIGEST: ${{ needs.merge-index.outputs.image-digest }}
+          TAGS_CSV: ${{ needs.merge-index.outputs.image-tags }}
+        run: |
+          python3 scripts/ci/collect_container_evidence.py \
+            --output target/evidence/suites/container.json \
+            --suite-name container \
+            --image "${IMAGE}@${DIGEST}" \
+            --platforms "linux/amd64,linux/arm64" \
+            --trivy-json target/evidence/trivy-container.json \
+            --ghcr-image "${IMAGE}" \
+            --ghcr-digest "${DIGEST}" \
+            --ghcr-tags "${TAGS_CSV}" \
+            --pushed \
+            --skip-runtime \
+            --git-sha "${GITHUB_SHA}" \
+            --git-ref "${GITHUB_REF}" \
+            --workflow-run-id "${GITHUB_RUN_ID}"
+
+      - name: Generate container SPDX SBOM (Syft, read-only token)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: "${{ needs.merge-index.outputs.image-name }}@${{ needs.merge-index.outputs.image-digest }}"
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          format: spdx-json
+          output-file: target/evidence/sbom/container-spdx.json
+          upload-artifact: false
+
+      - name: Upload GHCR container suite evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-suite-container
+          path: target/evidence/suites/container.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload Trivy container report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-extra-trivy-container
+          path: target/evidence/trivy-container.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload container SPDX SBOM
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-extra-container-sbom
+          path: target/evidence/sbom/container-spdx.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  # Dedicated attestation job holding OIDC/attestation privileges ONLY for official GitHub actions
+  attest-container:
+    name: "Attest Container Provenance & SBOM"
+    runs-on: ubuntu-24.04
+    needs: [merge-index, verify-and-sbom]
+    if: ${{ github.event.repository.private == false || vars.COBORDUM_ENABLE_ATTESTATIONS == 'true' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download container SPDX SBOM
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-extra-container-sbom
+          path: target/evidence/sbom
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Attest container build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ needs.merge-index.outputs.image-name }}
+          subject-digest: ${{ needs.merge-index.outputs.image-digest }}
+          push-to-registry: true
+
+      - name: Attest container SBOM
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ${{ needs.merge-index.outputs.image-name }}
+          subject-digest: ${{ needs.merge-index.outputs.image-digest }}
+          sbom-path: target/evidence/sbom/container-spdx.json
+          push-to-registry: true

@@ -82,8 +82,7 @@ impl ReqwestModelProvider {
                 format!("{provider_label} HTTP {status}: {err_text}"),
             ));
         }
-        let bytes =
-            crate::ssrf_http::read_bounded_response(resp, MAX_MODEL_RESPONSE_BYTES).await?;
+        let bytes = crate::ssrf_http::read_bounded_response(resp, MAX_MODEL_RESPONSE_BYTES).await?;
         serde_json::from_slice(&bytes).map_err(|e| {
             DomainError::new(
                 ErrorCode::UpstreamUnavailable,
@@ -831,10 +830,7 @@ fn map_openai_finish_reason(finish: &str, has_tool_calls: bool) -> ModelOutputSt
     }
 }
 
-fn map_anthropic_stop_reason(
-    stop: Option<&str>,
-    has_tool_calls: bool,
-) -> ModelOutputStopReason {
+fn map_anthropic_stop_reason(stop: Option<&str>, has_tool_calls: bool) -> ModelOutputStopReason {
     match stop {
         Some("max_tokens") => ModelOutputStopReason::MaxTokens,
         Some("tool_use") => ModelOutputStopReason::ToolUse,
@@ -1117,8 +1113,7 @@ async fn parse_ollama_ndjson_stream(
                 });
                 deltas.push(ModelDeltaKind::ToolArgumentsDelta {
                     block_index: idx,
-                    delta: serde_json::to_string(&tc.arguments)
-                        .unwrap_or_else(|_| "{}".to_owned()),
+                    delta: serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_owned()),
                 });
                 deltas.push(ModelDeltaKind::BlockStop { block_index: idx });
                 tool_calls.push(tc);
@@ -1879,30 +1874,29 @@ async fn parse_openai_responses_sse_stream(
         });
     }
 
-    let (usage, stop_reason, served_model, fallback_reasoning) = if let Some(ref fin) =
-        final_response_obj
-    {
-        let parsed = parse_openai_responses_json(fin, requested_model);
-        let sr = if !tool_calls.is_empty() {
-            ModelOutputStopReason::ToolUse
+    let (usage, stop_reason, served_model, fallback_reasoning) =
+        if let Some(ref fin) = final_response_obj {
+            let parsed = parse_openai_responses_json(fin, requested_model);
+            let sr = if !tool_calls.is_empty() {
+                ModelOutputStopReason::ToolUse
+            } else {
+                parsed.stop_reason
+            };
+            if text.is_empty() {
+                text = parsed.text;
+            }
+            if tool_calls.is_empty() {
+                tool_calls = parsed.tool_calls;
+            }
+            (parsed.usage, sr, parsed.served_model, parsed.reasoning)
         } else {
-            parsed.stop_reason
+            let sr = if !tool_calls.is_empty() {
+                ModelOutputStopReason::ToolUse
+            } else {
+                ModelOutputStopReason::EndTurn
+            };
+            (ModelUsage::default(), sr, requested_model.to_owned(), None)
         };
-        if text.is_empty() {
-            text = parsed.text;
-        }
-        if tool_calls.is_empty() {
-            tool_calls = parsed.tool_calls;
-        }
-        (parsed.usage, sr, parsed.served_model, parsed.reasoning)
-    } else {
-        let sr = if !tool_calls.is_empty() {
-            ModelOutputStopReason::ToolUse
-        } else {
-            ModelOutputStopReason::EndTurn
-        };
-        (ModelUsage::default(), sr, requested_model.to_owned(), None)
-    };
 
     deltas.push(ModelDeltaKind::MessageStop {
         stop: StreamMessageStop {
@@ -2191,7 +2185,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anthropic_coalesces_tool_results_concatenates_thinking_and_sends_version_in_list_models() {
+    async fn anthropic_coalesces_tool_results_concatenates_thinking_and_sends_version_in_list_models()
+     {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/messages"))
@@ -2405,8 +2400,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let failed_responses_sse =
-            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"context_length_exceeded\"}}}\n\n";
+        let failed_responses_sse = "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"context_length_exceeded\"}}}\n\n";
         Mock::given(method("POST"))
             .and(path("/responses"))
             .respond_with(
@@ -2440,7 +2434,10 @@ mod tests {
         assert_eq!(oai.tool_calls.len(), 1);
         assert_eq!(oai.tool_calls[0].provider_call_id, "call_abc");
         assert_eq!(oai.tool_calls[0].name, "run_command");
-        assert_eq!(oai.tool_calls[0].arguments, serde_json::json!({"cmd": "ls"}));
+        assert_eq!(
+            oai.tool_calls[0].arguments,
+            serde_json::json!({"cmd": "ls"})
+        );
 
         let err = prov
             .invoke(ModelInvokeRequest {

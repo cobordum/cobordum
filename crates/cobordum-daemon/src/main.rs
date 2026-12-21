@@ -31,8 +31,12 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
+#[cfg(unix)]
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
+use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
@@ -44,8 +48,11 @@ const MIN_RECONNECT_BACKOFF_SECS: u64 = 1;
 const MAX_RECONNECT_BACKOFF_SECS: u64 = 30;
 const WS_OUTBOX_CAPACITY: usize = 256;
 const WS_SEND_TIMEOUT_SECS: u64 = 15;
+#[cfg(unix)]
 const IPC_CALL_TIMEOUT_SECS: u64 = 120;
+#[cfg(unix)]
 const IPC_READ_TIMEOUT_SECS: u64 = 10;
+#[cfg(unix)]
 const MAX_CONCURRENT_IPC_CONNS: usize = 32;
 
 /// Strict allowlist of shell tool names permitted for daemon `ProcessOffer` execution grants.
@@ -58,7 +65,11 @@ const ALLOWED_SHELL_TOOLS: &[&str] = &["run_command", "start_process"];
     about = "Cobordum outbound machine daemon with PQC grant verification"
 )]
 struct DaemonCli {
-    #[arg(long, env = "COBORDUM_API_URL", default_value = "http://localhost:8000/api/v1")]
+    #[arg(
+        long,
+        env = "COBORDUM_API_URL",
+        default_value = "http://localhost:8000/api/v1"
+    )]
     api_url: String,
 
     #[arg(long, env = "COBORDUM_MACHINE_TOKEN")]
@@ -132,6 +143,7 @@ struct DaemonConfigFile {
     release_manifest_url: Option<String>,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct IpcToolCallRequest {
     process_id: PublicId,
@@ -230,8 +242,10 @@ impl BrokerPqcVerifier {
             return Ok(());
         }
 
-        Err("PQC public key JSON missing public_key_bundle_b64 or ed25519+ml_dsa_65 public keys"
-            .to_owned())
+        Err(
+            "PQC public key JSON missing public_key_bundle_b64 or ed25519+ml_dsa_65 public keys"
+                .to_owned(),
+        )
     }
 
     fn verify_process_grant(
@@ -376,18 +390,21 @@ impl BrokerPqcVerifier {
                 &grant.hybrid_signature_b64,
             ),
         };
-        verify_res.map_err(|e| format!("PQC execution_grant signature verification failed: {e}"))?;
+        verify_res
+            .map_err(|e| format!("PQC execution_grant signature verification failed: {e}"))?;
 
         self.seen_grants.insert(grant.grant_id, grant.expires_at);
         Ok(())
     }
 }
 
-/// Returns true for dynamic-linker / shell-injection env vars that are ALWAYS blocked.
+/// Returns true for dynamic-linker / shell-injection / runtime-profiler env vars that are ALWAYS blocked.
 fn is_always_blocked_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     upper.starts_with("LD_")
         || upper.starts_with("DYLD_")
+        || upper.starts_with("COR_")
+        || upper.starts_with("CORECLR_")
         || matches!(
             upper.as_str(),
             "BASH_ENV"
@@ -397,6 +414,11 @@ fn is_always_blocked_env_key(key: &str) -> bool {
                 | "PROMPT_COMMAND"
                 | "IFS"
                 | "CDPATH"
+                | "COMSPEC"
+                | "PATHEXT"
+                | "PSMODULEPATH"
+                | "SYSTEMROOT"
+                | "WINDIR"
         )
 }
 
@@ -413,7 +435,9 @@ fn normalize_shell(raw: Option<&str>) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn normalize_env_map(val: Option<&serde_json::Value>) -> Result<std::collections::BTreeMap<String, String>, String> {
+fn normalize_env_map(
+    val: Option<&serde_json::Value>,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
     let mut map = std::collections::BTreeMap::new();
     let Some(v) = val else {
         return Ok(map);
@@ -460,9 +484,7 @@ fn verify_command_matches_intent(
     let offer_env = normalize_env_map(env)?;
     let intent_env = normalize_env_map(intent.arguments.get("env"))?;
     if offer_env != intent_env {
-        return Err(
-            "ProcessOffer env does not match PQC-signed execution_intent env".to_owned(),
-        );
+        return Err("ProcessOffer env does not match PQC-signed execution_intent env".to_owned());
     }
 
     // 3. Verify argv OR (normalized shell + command) verbatim
@@ -554,7 +576,13 @@ impl ProcessSupervisor {
             if guard.contains_key(&process_id) {
                 return Err(format!("duplicate active process_id '{process_id}'"));
             }
-            guard.insert(process_id, RunningProc { cancel_tx, stdin_tx });
+            guard.insert(
+                process_id,
+                RunningProc {
+                    cancel_tx,
+                    stdin_tx,
+                },
+            );
         }
 
         let procs_map = Arc::clone(&self.procs);
@@ -565,14 +593,32 @@ impl ProcessSupervisor {
                 .unwrap_or(timeout_seconds)
                 .clamp(1, 3600);
 
-            let mut cmd = build_process_command(
+            let mut cmd = match build_process_command(
                 &execution_spec,
                 cwd.as_deref(),
                 env.as_ref(),
                 allow_signed_path,
                 process_id,
                 &ipc_socket_path,
-            );
+            ) {
+                Ok(c) => c,
+                Err(msg) => {
+                    let _ = ws_out_tx
+                        .send(WsOutbound::Protocol(DaemonWsMessage::Report {
+                            report_id: Uuid::now_v7(),
+                            event: serde_json::json!({
+                                "kind": "process_finished",
+                                "process_id": process_id,
+                                "state": "failed",
+                                "exit_code": -1,
+                                "output": msg,
+                            }),
+                        }))
+                        .await;
+                    procs_map.lock().await.remove(&process_id);
+                    return;
+                }
+            };
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -653,21 +699,22 @@ impl ProcessSupervisor {
                 }
             };
 
-            let (stdout_bytes, out_trunc) = tokio::time::timeout(Duration::from_secs(2), stdout_task)
-                .await
+            let (stdout_res, stderr_res) = tokio::join!(
+                tokio::time::timeout(Duration::from_secs(2), stdout_task),
+                tokio::time::timeout(Duration::from_secs(2), stderr_task),
+            );
+            let (stdout_bytes, out_trunc) = stdout_res
                 .ok()
                 .and_then(Result::ok)
                 .and_then(Result::ok)
                 .unwrap_or_default();
-            let (stderr_bytes, err_trunc) = tokio::time::timeout(Duration::from_secs(2), stderr_task)
-                .await
+            let (stderr_bytes, err_trunc) = stderr_res
                 .ok()
                 .and_then(Result::ok)
                 .and_then(Result::ok)
                 .unwrap_or_default();
 
-            let mut output_text =
-                String::from_utf8_lossy(&stdout_bytes).replace('\0', "\u{2400}");
+            let mut output_text = String::from_utf8_lossy(&stdout_bytes).replace('\0', "\u{2400}");
             if !stderr_bytes.is_empty() {
                 if !output_text.is_empty() {
                     output_text.push('\n');
@@ -750,42 +797,87 @@ fn build_process_command(
     allow_signed_path: bool,
     process_id: PublicId,
     ipc_socket_path: &Path,
-) -> tokio::process::Command {
+) -> Result<tokio::process::Command, String> {
     let mut cmd = if let Some(argv) = execution_spec
         .get("argv")
         .and_then(serde_json::Value::as_array)
         .filter(|a| !a.is_empty())
     {
-        let prog = argv[0].as_str().unwrap_or("/bin/sh");
+        let prog = argv[0]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "invalid execution_spec.argv[0]: must be a non-empty string".to_owned()
+            })?;
         let mut c = tokio::process::Command::new(prog);
-        for arg in &argv[1..] {
-            if let Some(s) = arg.as_str() {
-                c.arg(s);
-            }
+        for (idx, arg) in argv[1..].iter().enumerate() {
+            let s = arg.as_str().ok_or_else(|| {
+                format!("invalid execution_spec.argv[{}]: must be a string", idx + 1)
+            })?;
+            c.arg(s);
         }
         c
     } else {
-        let shell = match normalize_shell(
-            execution_spec
-                .get("shell")
-                .and_then(serde_json::Value::as_str),
-        )
-        .as_ref()
-        {
-            "bash" => "bash",
-            "zsh" => "zsh",
-            _ => "/bin/sh",
-        };
         let command_str = execution_spec
             .get("command")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or("true");
-        let mut c = tokio::process::Command::new(shell);
-        c.arg("-c").arg(command_str);
+            .unwrap_or(if cfg!(windows) { "exit /b 0" } else { "true" });
+        #[cfg(unix)]
+        let c = {
+            let shell = match normalize_shell(
+                execution_spec
+                    .get("shell")
+                    .and_then(serde_json::Value::as_str),
+            )
+            .as_ref()
+            {
+                "bash" => "bash",
+                "zsh" => "zsh",
+                _ => "/bin/sh",
+            };
+            let mut c = tokio::process::Command::new(shell);
+            c.arg("-c").arg(command_str);
+            c
+        };
+        #[cfg(windows)]
+        let c = {
+            let sys_root = std::env::var("SYSTEMROOT").unwrap_or_else(|_| r"C:\Windows".to_owned());
+            let requested = execution_spec
+                .get("shell")
+                .and_then(serde_json::Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase());
+            if matches!(requested.as_deref(), Some("powershell" | "pwsh")) {
+                let ps_bin = format!(r"{sys_root}\System32\WindowsPowerShell\v1.0\powershell.exe");
+                let mut c = tokio::process::Command::new(ps_bin);
+                c.args(["-NoProfile", "-NonInteractive", "-Command", command_str]);
+                c
+            } else {
+                let cmd_bin = format!(r"{sys_root}\System32\cmd.exe");
+                let mut c = tokio::process::Command::new(cmd_bin);
+                c.args(["/C", command_str]);
+                c
+            }
+        };
         c
     };
 
+    #[cfg(unix)]
     cmd.env_clear().env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    #[cfg(windows)]
+    {
+        cmd.env_clear();
+        for sys_key in ["SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP"] {
+            if let Ok(val) = std::env::var(sys_key) {
+                cmd.env(sys_key, val);
+            }
+        }
+        let sys_root = std::env::var("SYSTEMROOT").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        cmd.env(
+            "PATH",
+            format!(r"{sys_root}\System32;{sys_root};{sys_root}\System32\Wbem"),
+        );
+    }
 
     if let Some(env_obj) = env.and_then(serde_json::Value::as_object) {
         for (k, v) in env_obj {
@@ -810,7 +902,7 @@ fn build_process_command(
     if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
         cmd.current_dir(dir);
     }
-    cmd
+    Ok(cmd)
 }
 
 /// Reads from an async pipe up to `max_bytes`, then continues draining to EOF (discarding
@@ -940,7 +1032,11 @@ async fn handle_skill_offer(
 
         // Detect gzip magic bytes (0x1f 0x8b) for tar.gz archives vs plain SKILL.md markdown.
         let is_gzip = bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
-        let filename = if is_gzip { "archive.tar.gz" } else { "SKILL.md" };
+        let filename = if is_gzip {
+            "archive.tar.gz"
+        } else {
+            "SKILL.md"
+        };
         let target_file = target_dir.join(filename);
         let tmp_file = target_dir.join(format!(".{filename}.{}.tmp", Uuid::now_v7().simple()));
         tokio::fs::write(&tmp_file, &bytes)
@@ -1137,33 +1233,32 @@ async fn handle_ipc_client(
         return;
     }
 
-    let reply_json = match tokio::time::timeout(Duration::from_secs(IPC_CALL_TIMEOUT_SECS), resp_rx)
-        .await
-    {
-        Ok(Ok(report)) => serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_owned()),
-        Ok(Err(_)) => serde_json::json!({
-            "state": "failed",
-            "error_code": "cancelled",
-            "error": "tool call waiter cancelled during daemon disconnect",
-        })
-        .to_string(),
-        Err(_) => {
-            pending_tool_calls.lock().await.remove(&map_key);
-            let _ = tx
-                .send(WsOutbound::Protocol(DaemonWsMessage::ToolCallCancel {
-                    process_id: req.process_id,
-                    key: req.key,
-                    offer_id: None,
-                }))
-                .await;
-            serde_json::json!({
+    let reply_json =
+        match tokio::time::timeout(Duration::from_secs(IPC_CALL_TIMEOUT_SECS), resp_rx).await {
+            Ok(Ok(report)) => serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_owned()),
+            Ok(Err(_)) => serde_json::json!({
                 "state": "failed",
-                "error_code": "timeout",
-                "error": format!("tool call timed out after {IPC_CALL_TIMEOUT_SECS}s"),
+                "error_code": "cancelled",
+                "error": "tool call waiter cancelled during daemon disconnect",
             })
-            .to_string()
-        }
-    };
+            .to_string(),
+            Err(_) => {
+                pending_tool_calls.lock().await.remove(&map_key);
+                let _ = tx
+                    .send(WsOutbound::Protocol(DaemonWsMessage::ToolCallCancel {
+                        process_id: req.process_id,
+                        key: req.key,
+                        offer_id: None,
+                    }))
+                    .await;
+                serde_json::json!({
+                    "state": "failed",
+                    "error_code": "timeout",
+                    "error": format!("tool call timed out after {IPC_CALL_TIMEOUT_SECS}s"),
+                })
+                .to_string()
+            }
+        };
     let _ = write_half
         .write_all(format!("{reply_json}\n").as_bytes())
         .await;
@@ -1193,7 +1288,10 @@ fn ensure_private_dir(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
 /// `chmod 0o700` on pre-existing system directories (e.g., `/tmp`, `/var/run`) unless they
 /// equal `state_dir`.
 #[cfg(unix)]
-fn ensure_ipc_parent_dir(parent: &Path, state_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+fn ensure_ipc_parent_dir(
+    parent: &Path,
+    state_dir: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     if !parent.exists() {
         std::fs::DirBuilder::new()
@@ -1207,20 +1305,40 @@ fn ensure_ipc_parent_dir(parent: &Path, state_dir: &Path) -> Result<(), Box<dyn 
     Ok(())
 }
 
-fn default_state_dir() -> PathBuf {
+fn default_state_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
     if let Ok(home) = std::env::var("HOME")
         && !home.trim().is_empty()
     {
-        return PathBuf::from(home).join(".cobordum-daemon");
+        return Ok(PathBuf::from(home).join(".cobordum-daemon"));
     }
-    std::env::temp_dir().join("cobordum-daemon")
+    if let Ok(profile) = std::env::var("USERPROFILE")
+        && !profile.trim().is_empty()
+    {
+        return Ok(PathBuf::from(profile).join(".cobordum-daemon"));
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
+        && !local_app_data.trim().is_empty()
+    {
+        return Ok(PathBuf::from(local_app_data).join("cobordum-daemon"));
+    }
+    Err(
+        "cannot determine private daemon state directory: HOME/USERPROFILE/LOCALAPPDATA are unset; pass --state-dir explicitly"
+            .into(),
+    )
 }
 
-fn resolve_state_dir(cli: &DaemonCli) -> PathBuf {
-    cli.state_dir.clone().unwrap_or_else(default_state_dir)
+fn resolve_state_dir(cli: &DaemonCli) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    match &cli.state_dir {
+        Some(dir) => Ok(dir.clone()),
+        None => default_state_dir(),
+    }
 }
 
-fn resolve_ipc_socket(cli: &DaemonCli, state_dir: &Path, cfg: Option<&DaemonConfigFile>) -> PathBuf {
+fn resolve_ipc_socket(
+    cli: &DaemonCli,
+    state_dir: &Path,
+    cfg: Option<&DaemonConfigFile>,
+) -> PathBuf {
     if let Some(p) = &cli.ipc_socket {
         return p.clone();
     }
@@ -1283,6 +1401,7 @@ fn read_pid_file(state_dir: &Path) -> Option<u32> {
         .and_then(|s| s.trim().parse::<u32>().ok())
 }
 
+#[cfg(unix)]
 fn is_pid_running(pid: u32) -> bool {
     std::process::Command::new("kill")
         .args(["-0", &pid.to_string()])
@@ -1292,9 +1411,39 @@ fn is_pid_running(pid: u32) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+#[cfg(windows)]
+fn is_pid_running(pid: u32) -> bool {
+    let sys_root = std::env::var("SYSTEMROOT").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    let filter = format!("PID eq {pid}");
+    std::process::Command::new(format!(r"{sys_root}\System32\tasklist.exe"))
+        .args(["/FI", &filter, "/NH", "/FO", "CSV"])
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|out| {
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+        })
+}
+
+#[cfg(unix)]
 fn send_signal(pid: u32, sig: &str) -> bool {
     std::process::Command::new("kill")
         .args([sig, &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(windows)]
+fn send_signal(pid: u32, sig: &str) -> bool {
+    let sys_root = std::env::var("SYSTEMROOT").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    let mut args = vec!["/PID".to_owned(), pid.to_string(), "/T".to_owned()];
+    if sig == "-KILL" {
+        args.push("/F".to_owned());
+    }
+    std::process::Command::new(format!(r"{sys_root}\System32\taskkill.exe"))
+        .args(&args)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -1331,7 +1480,9 @@ fn stop_running_daemon(
         }
     }
     if is_pid_running(pid) {
-        return Err(format!("failed to stop daemon process pid {pid}; leaving daemon.pid intact").into());
+        return Err(
+            format!("failed to stop daemon process pid {pid}; leaving daemon.pid intact").into(),
+        );
     }
     let _ = std::fs::remove_file(pid_path(state_dir));
     let _ = std::fs::remove_file(ipc_socket);
@@ -1352,9 +1503,10 @@ async fn read_bounded_json(
     label: &str,
 ) -> Result<serde_json::Value, String> {
     let status = resp.status();
-    let bytes = cobordum_adapters::ssrf_http::read_bounded_response(resp, MAX_CONTROL_PLANE_JSON_BYTES)
-        .await
-        .map_err(|e| format!("{label} response read failed: {e}"))?;
+    let bytes =
+        cobordum_adapters::ssrf_http::read_bounded_response(resp, MAX_CONTROL_PLANE_JSON_BYTES)
+            .await
+            .map_err(|e| format!("{label} response read failed: {e}"))?;
     if !status.is_success() {
         let redacted = cobordum_adapters::observability::redact_secrets_for_log(
             &String::from_utf8_lossy(&bytes),
@@ -1424,7 +1576,9 @@ async fn run_single_ws_session(
         if let Err(err) = fetch_broker_pqc_keys(client, base, &cfg.token, verifier).await {
             let has_keys = verifier.lock().await.has_key_material();
             if cfg.require_pqc_grants && !has_keys {
-                return Err(format!("unable to fetch required broker PQC public keys: {err}").into());
+                return Err(
+                    format!("unable to fetch required broker PQC public keys: {err}").into(),
+                );
             }
             tracing::warn!(
                 error = %err,
@@ -1516,9 +1670,8 @@ async fn run_single_ws_session(
                     return;
                 }
                 Err(_) => {
-                    let _ = writer_done_tx.send(format!(
-                        "WS send timed out after {WS_SEND_TIMEOUT_SECS}s"
-                    ));
+                    let _ = writer_done_tx
+                        .send(format!("WS send timed out after {WS_SEND_TIMEOUT_SECS}s"));
                     return;
                 }
             }
@@ -1841,7 +1994,10 @@ async fn wait_for_shutdown_signal() {
 
 async fn run_daemon_loop(cfg: DaemonSessionConfig) -> Result<(), Box<dyn std::error::Error>> {
     ensure_private_dir(&cfg.state_dir)?;
-    std::fs::write(pid_path(&cfg.state_dir), format!("{}\n", std::process::id()))?;
+    std::fs::write(
+        pid_path(&cfg.state_dir),
+        format!("{}\n", std::process::id()),
+    )?;
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -1945,12 +2101,14 @@ async fn invoke_ipc_tool_call(
         name: tool.to_owned(),
         input,
     };
-    let mut stream = tokio::net::UnixStream::connect(ipc_socket).await.map_err(|e| {
-        format!(
-            "failed to connect to daemon IPC socket '{}': {e}",
-            ipc_socket.display()
-        )
-    })?;
+    let mut stream = tokio::net::UnixStream::connect(ipc_socket)
+        .await
+        .map_err(|e| {
+            format!(
+                "failed to connect to daemon IPC socket '{}': {e}",
+                ipc_socket.display()
+            )
+        })?;
     let line = format!("{}\n", serde_json::to_string(&req)?);
     stream.write_all(line.as_bytes()).await?;
     stream.flush().await?;
@@ -1982,7 +2140,7 @@ async fn invoke_ipc_tool_call(
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt().try_init();
     let cli = DaemonCli::parse();
-    let state_dir = resolve_state_dir(&cli);
+    let state_dir = resolve_state_dir(&cli)?;
     let saved_cfg = load_config_file(&state_dir);
     let ipc_socket = resolve_ipc_socket(&cli, &state_dir, saved_cfg.as_ref());
 
@@ -1997,7 +2155,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .clone()
                 .or_else(|| saved_cfg.as_ref().map(|c| c.machine_token.clone()))
                 .filter(|t| !t.trim().is_empty())
-                .ok_or("COBORDUM_MACHINE_TOKEN (or installed config.json) is required to start daemon")?;
+                .ok_or(
+                    "COBORDUM_MACHINE_TOKEN (or installed config.json) is required to start daemon",
+                )?;
             let api_url = if cli.api_url == "http://localhost:8000/api/v1" {
                 saved_cfg
                     .as_ref()
@@ -2006,12 +2166,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 cli.api_url.clone()
             };
-            let require_pqc_grants = cli.require_pqc_grants
-                || saved_cfg.as_ref().is_some_and(|c| c.require_pqc_grants);
-            let broker_pubkey_json = cli
-                .broker_pubkey_json
-                .clone()
-                .or_else(|| saved_cfg.as_ref().and_then(|c| c.broker_pubkey_json.clone()));
+            let require_pqc_grants =
+                cli.require_pqc_grants || saved_cfg.as_ref().is_some_and(|c| c.require_pqc_grants);
+            let broker_pubkey_json = cli.broker_pubkey_json.clone().or_else(|| {
+                saved_cfg
+                    .as_ref()
+                    .and_then(|c| c.broker_pubkey_json.clone())
+            });
 
             run_daemon_loop(DaemonSessionConfig {
                 api_url,
@@ -2339,13 +2500,7 @@ mod tests {
         assert!(path_err.contains("does not match"));
 
         let cwd_err = verifier
-            .verify_process_grant(
-                Some(&env_grant_val),
-                &env_spec,
-                Some("/etc"),
-                None,
-                true,
-            )
+            .verify_process_grant(Some(&env_grant_val), &env_spec, Some("/etc"), None, true)
             .unwrap_err();
         assert!(cwd_err.contains("cwd"));
 
@@ -2415,11 +2570,16 @@ mod tests {
         let expected_sock = tmp.path().join("daemon.sock");
 
         // Attempt to clobber COBORDUM_PROCESS_ID, COBORDUM_DAEMON_IPC_SOCK, LD_PRELOAD, and PATH via user env
+        let echo_cmd = if cfg!(windows) {
+            "echo %TEST_DAEMON_VAR%:%COBORDUM_PROCESS_ID%:%COBORDUM_DAEMON_IPC_SOCK%:%LD_PRELOAD%:%PATH%"
+        } else {
+            "echo $TEST_DAEMON_VAR:$COBORDUM_PROCESS_ID:$COBORDUM_DAEMON_IPC_SOCK:$LD_PRELOAD:$PATH"
+        };
         supervisor
             .spawn_process(
                 pid,
                 serde_json::json!({
-                    "command": "echo $TEST_DAEMON_VAR:$COBORDUM_PROCESS_ID:$COBORDUM_DAEMON_IPC_SOCK:$LD_PRELOAD:$PATH"
+                    "command": echo_cmd
                 }),
                 Some(tmp.path().display().to_string()),
                 Some(serde_json::json!({
@@ -2456,11 +2616,16 @@ mod tests {
         assert!(!out.contains("/tmp/hijack"));
 
         // Long-running process: verify duplicate process_id rejection AND immediate terminate
+        let sleep_spec = if cfg!(windows) {
+            serde_json::json!({ "shell": "powershell", "command": "Start-Sleep -Seconds 30" })
+        } else {
+            serde_json::json!({ "command": "sleep 30" })
+        };
         let pid2 = PublicId::new(IdKind::Process);
         supervisor
             .spawn_process(
                 pid2,
-                serde_json::json!({ "command": "sleep 30" }),
+                sleep_spec,
                 None,
                 None,
                 false,
@@ -2586,7 +2751,11 @@ mod tests {
             })) = ws_rx.recv().await
             {
                 assert_eq!(name, "get_time");
-                if let Some(tx) = pending_clone.lock().await.remove(&(process_id, key.clone())) {
+                if let Some(tx) = pending_clone
+                    .lock()
+                    .await
+                    .remove(&(process_id, key.clone()))
+                {
                     let _ = tx.send(DaemonWsMessage::ToolCallReport {
                         process_id,
                         key,
@@ -2607,7 +2776,10 @@ mod tests {
         let resp_val: serde_json::Value = serde_json::from_str(&resp_str).unwrap();
         assert_eq!(resp_val["type"], "tool_call_report");
         assert_eq!(resp_val["payload"]["state"], "completed");
-        assert_eq!(resp_val["payload"]["content"]["utc"], "2026-12-21T00:00:00Z");
+        assert_eq!(
+            resp_val["payload"]["content"]["utc"],
+            "2026-12-21T00:00:00Z"
+        );
 
         // Verify duplicate in-flight key is rejected rather than overwriting an active waiter
         let dup_pid = PublicId::new(IdKind::Process);
@@ -2663,10 +2835,16 @@ mod tests {
         let digest = format!("sha256:{}", hex::encode(hasher.finalize()));
 
         Mock::given(method("GET"))
-            .and(path(format!("/daemon/skills/{}/archive", skill_id.encode())))
+            .and(path(format!(
+                "/daemon/skills/{}/archive",
+                skill_id.encode()
+            )))
             .and(header("X-Skill-Download-Token", "dl-tok-secret"))
             .and(query_param("revision_id", rev_id.encode()))
-            .and(query_param("expires_at", expires_at.timestamp().to_string()))
+            .and(query_param(
+                "expires_at",
+                expires_at.timestamp().to_string(),
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(gzip_body.clone()))
             .mount(&server)
             .await;

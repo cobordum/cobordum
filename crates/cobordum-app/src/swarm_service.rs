@@ -130,8 +130,14 @@ impl SwarmService {
 
         // 2. Provision or reuse declared model providers (OrgManage required only when creating a new org provider)
         for (provider_name, provider_spec) in &compiled_swarm.manifest.providers {
-            self.ensure_swarm_provider(ctx, org_id, provider_name, provider_spec, secret_env_values)
-                .await?;
+            self.ensure_swarm_provider(
+                ctx,
+                org_id,
+                provider_name,
+                provider_spec,
+                secret_env_values,
+            )
+            .await?;
         }
 
         // 3. Provision or reuse declared shared memory stores
@@ -232,15 +238,22 @@ impl SwarmService {
                 });
             }
 
-            let cfg_src = serde_json::to_string(&def)
-                .map_err(|e| DomainError::internal(e.to_string()))?;
+            let cfg_src =
+                serde_json::to_string(&def).map_err(|e| DomainError::internal(e.to_string()))?;
             let cfg_rec = self
                 .agent_runtime
-                .create_agent_config_internal(org_id, project_id, &cfg_src, ConfigSourceFormat::Json)
+                .create_agent_config_internal(
+                    org_id,
+                    project_id,
+                    &cfg_src,
+                    ConfigSourceFormat::Json,
+                )
                 .await?;
             // M2: Namespace swarm profile names per run so repeated runs never collide.
-            let namespaced_profile_name =
-                format!("swarm:{}:{}:{}", compiled_swarm.manifest.name, key, run_short);
+            let namespaced_profile_name = format!(
+                "swarm:{}:{}:{}",
+                compiled_swarm.manifest.name, key, run_short
+            );
             self.agent_runtime
                 .create_agent_profile_with_id(
                     ctx,
@@ -314,7 +327,8 @@ impl SwarmService {
                 let mut upstream_lines = Vec::new();
                 for dep in &compiled_agent.depends_on {
                     if let Some(&(dep_agent_id, _)) = registered.get(dep)
-                        && let Ok(dep_rec) = self.agent_runtime.get_agent_internal(dep_agent_id).await
+                        && let Ok(dep_rec) =
+                            self.agent_runtime.get_agent_internal(dep_agent_id).await
                     {
                         upstream_taint = upstream_taint.join(dep_rec.taint_level);
                     }
@@ -468,10 +482,8 @@ impl SwarmService {
             .await?;
 
         // Collect all agent IDs in this swarm (roots + spawned subagents) for M3 token aggregation.
-        let mut all_swarm_agent_ids: BTreeSet<String> = launched_root_ids
-            .iter()
-            .map(|id| id.encode())
-            .collect();
+        let mut all_swarm_agent_ids: BTreeSet<String> =
+            launched_root_ids.iter().map(|id| id.encode()).collect();
         let launched_set: BTreeSet<PublicId> = launched_root_ids.iter().copied().collect();
         let mut spawned_subagents = Vec::new();
         for a in settled_swarm_agents {
@@ -514,10 +526,11 @@ impl SwarmService {
         let mut total_input_tokens = 0u64;
         let mut total_output_tokens = 0u64;
         for row in usage_rows {
-            let aid_opt = row
-                .parent_id
-                .as_deref()
-                .or_else(|| row.payload.get("agent_id").and_then(serde_json::Value::as_str));
+            let aid_opt = row.parent_id.as_deref().or_else(|| {
+                row.payload
+                    .get("agent_id")
+                    .and_then(serde_json::Value::as_str)
+            });
             if let Some(aid) = aid_opt
                 && all_swarm_agent_ids.contains(aid)
             {

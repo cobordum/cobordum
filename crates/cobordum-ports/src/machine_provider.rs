@@ -100,10 +100,7 @@ pub trait LocalExecPort: Send + Sync {
 /// Driven port for dispatching real-time WebSocket wire messages to connected machine daemons.
 #[async_trait]
 pub trait DaemonDispatchPort: Send + Sync {
-    async fn is_machine_connected(
-        &self,
-        machine_id: cobordum_domain::public_id::PublicId,
-    ) -> bool;
+    async fn is_machine_connected(&self, machine_id: cobordum_domain::public_id::PublicId) -> bool;
 
     async fn dispatch_message(
         &self,

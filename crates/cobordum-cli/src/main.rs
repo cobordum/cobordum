@@ -36,9 +36,7 @@ use cobordum_app::agent_runtime_service::{KIND_EXEC_GRANT, KIND_MODEL_PROVIDER};
 use cobordum_app::auth_org_service::{KIND_PROJECT, KIND_USER};
 use cobordum_app::context::{AppConfig, AppDeps};
 use cobordum_app::swarm_service::{SwarmRunReport, parse_provider_api_format};
-use cobordum_domain::agent_config::{
-    ConfigSourceFormat, MemoryStoreAccess, compile_agent_config,
-};
+use cobordum_domain::agent_config::{ConfigSourceFormat, MemoryStoreAccess, compile_agent_config};
 use cobordum_domain::audit::{AuditCategory, AuditOutcome};
 use cobordum_domain::error::{DomainError, DomainResult, ErrorCode};
 use cobordum_domain::eval::{EvalCase, EvalRun};
@@ -51,9 +49,7 @@ use cobordum_domain::secret::{
     EncryptedSecretEnvelope, SecretEnvelopeAad, SecretKind, SecretOwnerKind,
 };
 use cobordum_domain::ssrf::SsrfPolicy;
-use cobordum_domain::swarm::{
-    CompiledSwarmManifest, compile_swarm_manifest, parse_swarm_manifest,
-};
+use cobordum_domain::swarm::{CompiledSwarmManifest, compile_swarm_manifest, parse_swarm_manifest};
 use cobordum_ports::crypto::{PqcSignerPort, SecretEnvelopePort};
 use cobordum_ports::event_bus::{EventBusPort, WorkerControlSignal};
 use cobordum_ports::machine_provider::{
@@ -139,32 +135,52 @@ struct Cli {
     database_url: String,
 
     /// Public HTTP listen address (API + SSE + Daemon WS + `/mcp`).
-    #[arg(long, global = true, env = "COBORDUM_LISTEN_ADDR", default_value = "0.0.0.0:8000")]
+    #[arg(
+        long,
+        global = true,
+        env = "COBORDUM_LISTEN_ADDR",
+        default_value = "0.0.0.0:8000"
+    )]
     listen_addr: SocketAddr,
 
     /// Dedicated internal observability HTTP listen address (`/metrics`, `/healthz`, `/readyz`).
-    #[arg(long, global = true, env = "COBORDUM_METRICS_ADDR", default_value = "0.0.0.0:9090")]
+    #[arg(
+        long,
+        global = true,
+        env = "COBORDUM_METRICS_ADDR",
+        default_value = "0.0.0.0:9090"
+    )]
     metrics_addr: SocketAddr,
 
     /// Public origin URL.
-    #[arg(long, global = true, env = "COBORDUM_PUBLIC_URL", default_value = "http://localhost:8000")]
+    #[arg(
+        long,
+        global = true,
+        env = "COBORDUM_PUBLIC_URL",
+        default_value = "http://localhost:8000"
+    )]
     public_url: String,
 
     /// Optional sandbox isolation mode override: `direct` (standard Cobordum) or `dual` (Dual-Sandbox Contract Broker).
     /// When omitted, swarm manifests keep their declared `sandbox_mode` (upgrade-only) and standalone runs default to `direct`.
-    #[arg(
-        long,
-        global = true,
-        env = "COBORDUM_SANDBOX_MODE",
-        value_enum
-    )]
+    #[arg(long, global = true, env = "COBORDUM_SANDBOX_MODE", value_enum)]
     sandbox_mode: Option<CliSandboxMode>,
 
     /// Log format (`pretty` locally, `json` in K8s).
-    #[arg(long, global = true, env = "COBORDUM_LOG_JSON", default_value_t = false)]
+    #[arg(
+        long,
+        global = true,
+        env = "COBORDUM_LOG_JSON",
+        default_value_t = false
+    )]
     log_json: bool,
 
-    #[arg(long, global = true, env = "COBORDUM_LOG_LEVEL", default_value = "info")]
+    #[arg(
+        long,
+        global = true,
+        env = "COBORDUM_LOG_LEVEL",
+        default_value = "info"
+    )]
     log_level: String,
 
     #[command(subcommand)]
@@ -953,7 +969,9 @@ fn load_pqc_public_key_file(
     // Validate the bundle structure up front so malformed key files fail fast.
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(&bundle_b64)
-        .map_err(|e| DomainError::validation(format!("invalid base64 PQC public key bundle: {e}")))?;
+        .map_err(|e| {
+            DomainError::validation(format!("invalid base64 PQC public key bundle: {e}"))
+        })?;
     let parsed: serde_json::Value = serde_json::from_slice(&decoded).map_err(|e| {
         DomainError::validation(format!("malformed PQC public key bundle JSON: {e}"))
     })?;
@@ -1118,11 +1136,14 @@ async fn compose_application(
 
     let secret_crypto: Arc<dyn SecretEnvelopePort> = if role == RuntimeRole::LlmSandbox {
         #[cfg(test)]
-        let llm_keys_json = overrides.llm_provider_keys_json_override.clone().or_else(|| {
-            std::env::var("COBORDUM_LLM_PROVIDER_KEYS_JSON")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        });
+        let llm_keys_json = overrides
+            .llm_provider_keys_json_override
+            .clone()
+            .or_else(|| {
+                std::env::var("COBORDUM_LLM_PROVIDER_KEYS_JSON")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
         #[cfg(not(test))]
         let llm_keys_json = std::env::var("COBORDUM_LLM_PROVIDER_KEYS_JSON")
             .ok()
@@ -1157,8 +1178,7 @@ async fn compose_application(
                         )
                     })?;
                 Arc::new(Aes256GcmEnvelopeCrypto::from_env_json(
-                    &keys_json,
-                    &active_id,
+                    &keys_json, &active_id,
                 )?)
             }
             None if !allow_insecure_dev => {
@@ -1457,7 +1477,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let is_one_shot_cli = matches!(
         cli.command,
-        Commands::Validate { .. }
+        Commands::AuditVerify { .. }
+            | Commands::Validate { .. }
             | Commands::Run { .. }
             | Commands::Swarm { .. }
             | Commands::Eval { .. }
@@ -1505,9 +1526,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let worker_app = app.clone();
             let worker_rx = shutdown_rx.clone();
             let worker_handle = tokio::spawn(async move {
-                if let Err(e) =
-                    run_worker_loop(worker_app, "all_in_one_worker", worker_rx).await
-                {
+                if let Err(e) = run_worker_loop(worker_app, "all_in_one_worker", worker_rx).await {
                     tracing::error!(error = %e, "all_in_one_worker loop terminated with error");
                 }
             });
@@ -1540,8 +1559,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Commands::ExecWorker => (RuntimeRole::ExecSandbox, "tool_execution_sandbox"),
                 _ => (RuntimeRole::UnifiedWorker, "unified_worker"),
             };
-            let app =
-                compose_application(&cli, role, &LocalComposeOverrides::default()).await?;
+            let app = compose_application(&cli, role, &LocalComposeOverrides::default()).await?;
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let sig_tx = shutdown_tx.clone();
             let sig_handle = tokio::spawn(async move {
@@ -1877,8 +1895,7 @@ fn cmd_validate_swarm(swarm_yaml: &Path, json_out: bool) -> DomainResult<()> {
         });
         println!(
             "{}",
-            serde_json::to_string_pretty(&out)
-                .map_err(|e| DomainError::internal(e.to_string()))?
+            serde_json::to_string_pretty(&out).map_err(|e| DomainError::internal(e.to_string()))?
         );
     } else {
         println!(
@@ -1888,10 +1905,17 @@ fn cmd_validate_swarm(swarm_yaml: &Path, json_out: bool) -> DomainResult<()> {
         );
         println!("  hash:            {}", compiled.effective_hash);
         println!("  entrypoint:      {}", compiled.entrypoint);
-        println!("  execution_order: {}", compiled.execution_order.join(" -> "));
+        println!(
+            "  execution_order: {}",
+            compiled.execution_order.join(" -> ")
+        );
         for key in &compiled.execution_order {
             if let Some(tools) = per_agent_tools.get(key) {
-                println!("  agent '{key}' tools ({}): {}", tools.len(), tools.join(", "));
+                println!(
+                    "  agent '{key}' tools ({}): {}",
+                    tools.len(),
+                    tools.join(", ")
+                );
             }
         }
     }
@@ -1942,7 +1966,10 @@ async fn bootstrap_local_cli_workspace(
             {
                 PublicId::parse(IdKind::Project, &p.id)?
             } else {
-                app.auth_org.create_project(&ctx, org.id, "Default").await?.id
+                app.auth_org
+                    .create_project(&ctx, org.id, "Default")
+                    .await?
+                    .id
             };
             (org.id, proj_id)
         } else {
@@ -2159,10 +2186,9 @@ async fn parse_remote_json_response(
     op_label: &str,
 ) -> DomainResult<serde_json::Value> {
     let status = resp.status();
-    let raw_body = resp
-        .text()
-        .await
-        .map_err(|e| DomainError::internal(format!("{op_label}: failed to read response body: {e}")))?;
+    let raw_body = resp.text().await.map_err(|e| {
+        DomainError::internal(format!("{op_label}: failed to read response body: {e}"))
+    })?;
     if !status.is_success() {
         let snippet: String = raw_body.chars().take(1024).collect();
         return Err(DomainError::validation(format!(
@@ -2296,7 +2322,9 @@ async fn cmd_run_agent(
             }))
             .send()
             .await
-            .map_err(|e| DomainError::internal(format!("remote agent-config request failed: {e}")))?;
+            .map_err(|e| {
+                DomainError::internal(format!("remote agent-config request failed: {e}"))
+            })?;
         let cfg_body = parse_remote_json_response(cfg_resp, "remote agent-config creation").await?;
         let cfg_id = cfg_body
             .get("id")
@@ -2338,7 +2366,9 @@ async fn cmd_run_agent(
                 .send()
                 .await
             && let Ok(list_body) = parse_remote_json_response(list_resp, "remote list agents").await
-            && let Some(arr) = list_body.get("agents").and_then(serde_json::Value::as_array)
+            && let Some(arr) = list_body
+                .get("agents")
+                .and_then(serde_json::Value::as_array)
         {
             for item in arr {
                 let cid = item
@@ -2396,9 +2426,7 @@ async fn cmd_run_agent(
                 .pointer("/turn_summary/paused_on_custom_tool")
                 .and_then(serde_json::Value::as_str)
             {
-                eprintln!(
-                    "note: agent paused awaiting custom tool call result '{tc_id}'"
-                );
+                eprintln!("note: agent paused awaiting custom tool call result '{tc_id}'");
             }
             let tools = launch_body
                 .pointer("/turn_summary/invoked_tools")
@@ -2480,7 +2508,13 @@ async fn cmd_run_agent(
     // L3: Surface timeout clearly instead of silently swallowing stuck subagents.
     let tree_agents = app
         .agent_runtime
-        .wait_for_agents_settled(&[agent.id], None, org_id, project_id, Duration::from_secs(120))
+        .wait_for_agents_settled(
+            &[agent.id],
+            None,
+            org_id,
+            project_id,
+            Duration::from_secs(120),
+        )
         .await?;
     let mut subagents = Vec::new();
     for a in tree_agents {
@@ -2510,8 +2544,7 @@ async fn cmd_run_agent(
         });
         println!(
             "{}",
-            serde_json::to_string_pretty(&out)
-                .map_err(|e| DomainError::internal(e.to_string()))?
+            serde_json::to_string_pretty(&out).map_err(|e| DomainError::internal(e.to_string()))?
         );
     } else if let Some(summary) = summary_opt {
         println!("{}", summary.final_response);
@@ -2552,14 +2585,7 @@ async fn cmd_run_swarm(
     let (raw, fmt, raw_external, compiled) = load_and_compile_swarm_file(swarm_yaml)?;
 
     if remote.url.is_some() {
-        reject_local_only_flags_in_remote_mode(
-            ephemeral,
-            allow_local_exec,
-            None,
-            None,
-            None,
-            &[],
-        )?;
+        reject_local_only_flags_in_remote_mode(ephemeral, allow_local_exec, None, None, None, &[])?;
         let (base_url, token, org, project) = require_remote_coords(remote)?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(
@@ -2687,8 +2713,7 @@ fn print_eval_run(suite_name: &str, run: &EvalRun, json_out: bool) -> DomainResu
     if json_out {
         println!(
             "{}",
-            serde_json::to_string_pretty(run)
-                .map_err(|e| DomainError::internal(e.to_string()))?
+            serde_json::to_string_pretty(run).map_err(|e| DomainError::internal(e.to_string()))?
         );
     } else {
         let status_label = if run.passed { "PASSED" } else { "FAILED" };
@@ -2772,8 +2797,7 @@ async fn cmd_eval_run(
             .map_err(|e| {
                 DomainError::internal(format!("remote agent-config request failed: {e}"))
             })?;
-        let cfg_body =
-            parse_remote_json_response(cfg_resp, "remote agent-config creation").await?;
+        let cfg_body = parse_remote_json_response(cfg_resp, "remote agent-config creation").await?;
         let cfg_id = cfg_body
             .get("id")
             .and_then(serde_json::Value::as_str)
@@ -3038,9 +3062,9 @@ async fn drain_pending_agent_inputs(
         if rec.state.as_deref() != Some("received") {
             continue;
         }
-        let Ok(inp) = serde_json::from_value::<
-            cobordum_app::agent_runtime_service::AgentInputRecord,
-        >(rec.payload.clone()) else {
+        let Ok(inp) = serde_json::from_value::<cobordum_app::agent_runtime_service::AgentInputRecord>(
+            rec.payload.clone(),
+        ) else {
             continue;
         };
         let agent_id = inp.agent_id;
@@ -3336,7 +3360,9 @@ mod tests {
 
     #[test]
     fn remote_mode_rejects_all_conflicting_local_only_flags() {
-        assert!(reject_local_only_flags_in_remote_mode(false, false, None, None, None, &[]).is_ok());
+        assert!(
+            reject_local_only_flags_in_remote_mode(false, false, None, None, None, &[]).is_ok()
+        );
 
         for (label, res) in [
             (
@@ -3584,13 +3610,9 @@ mod tests {
         assert_eq!(pg_err.code, ErrorCode::ValidationFailed);
 
         // 2. SQLite URL with explicit allow_insecure_dev = false and NO key/seed MUST fail closed!
-        let sqlite_cli = Cli::try_parse_from([
-            "cobordum",
-            "--database-url",
-            &sqlite_url,
-            "audit-verify",
-        ])
-        .unwrap();
+        let sqlite_cli =
+            Cli::try_parse_from(["cobordum", "--database-url", &sqlite_url, "audit-verify"])
+                .unwrap();
         let disabled_err = compose_application(
             &sqlite_cli,
             RuntimeRole::AuditVerify,
@@ -3638,7 +3660,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let (v_no_cp, cp_none) = local_no_cp.audit.verify_and_checkpoint(false).await.unwrap();
+        let (v_no_cp, cp_none) = local_no_cp
+            .audit
+            .verify_and_checkpoint(false)
+            .await
+            .unwrap();
         assert!(v_no_cp.valid);
         assert!(cp_none.is_none());
 
@@ -3668,7 +3694,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let (v_with_cp, cp_some) = verified_app.audit.verify_and_checkpoint(false).await.unwrap();
+        let (v_with_cp, cp_some) = verified_app
+            .audit
+            .verify_and_checkpoint(false)
+            .await
+            .unwrap();
         assert!(v_with_cp.valid);
         assert!(cp_some.is_some());
     }
@@ -3756,7 +3786,14 @@ tools:
         };
         let BrokerDecision::Granted(valid_grant) = app
             .contract_broker
-            .evaluate_and_mint_grant(&contract, &intent, ToolPermissionMode::AlwaysAllow, false, 0, 0)
+            .evaluate_and_mint_grant(
+                &contract,
+                &intent,
+                ToolPermissionMode::AlwaysAllow,
+                false,
+                0,
+                0,
+            )
             .await
             .unwrap()
         else {
@@ -4092,7 +4129,10 @@ tools:
 
         let summary = summary_opt.expect("expected TurnRunSummary");
         assert!(
-            summary.invoked_tools.iter().any(|t| t == "get_current_time"),
+            summary
+                .invoked_tools
+                .iter()
+                .any(|t| t == "get_current_time"),
             "expected get_current_time in invoked_tools: {:?}",
             summary.invoked_tools
         );
@@ -4108,7 +4148,13 @@ tools:
         let grants = setup_app
             .deps
             .resources
-            .list(KIND_EXEC_GRANT, Some(&org_id.encode()), Some(&project_id.encode()), None, false)
+            .list(
+                KIND_EXEC_GRANT,
+                Some(&org_id.encode()),
+                Some(&project_id.encode()),
+                None,
+                false,
+            )
             .await
             .unwrap();
         assert_eq!(grants.len(), 1);
@@ -4117,7 +4163,13 @@ tools:
         let receipts = setup_app
             .deps
             .resources
-            .list(KIND_EXEC_RECEIPT, Some(&org_id.encode()), Some(&project_id.encode()), None, false)
+            .list(
+                KIND_EXEC_RECEIPT,
+                Some(&org_id.encode()),
+                Some(&project_id.encode()),
+                None,
+                false,
+            )
             .await
             .unwrap();
         assert_eq!(receipts.len(), 1);
@@ -4141,10 +4193,7 @@ tools:
         std::fs::write(&raw_file, &bundle).unwrap();
         let v1 = load_pqc_public_key_file(&raw_file, "fallback").unwrap();
         v1.verify_hybrid(msg, &sig).unwrap();
-        assert_eq!(
-            v1.sign_hybrid(msg).unwrap_err().code,
-            ErrorCode::Forbidden
-        );
+        assert_eq!(v1.sign_hybrid(msg).unwrap_err().code, ErrorCode::Forbidden);
 
         // Format 2: JSON from GET /api/v1/pqc/public-keys
         let api_file = tmp.path().join("api.json");

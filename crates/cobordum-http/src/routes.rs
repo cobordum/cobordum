@@ -305,24 +305,45 @@ pub fn build_router(app: Application) -> Router {
         .route("/readyz", get(readyz))
         .route("/api/openapi.yaml", get(openapi_yaml))
         .route("/api/web-config", get(web_config))
-        .route("/install/cobordum-daemon.sh", get(cobordum_daemon_install_script))
+        .route(
+            "/install/cobordum-daemon.sh",
+            get(cobordum_daemon_install_script),
+        )
         // ---- MCP Server & Well-Known OIDC/OAuth Discovery ----
         .route("/mcp", post(mcp_endpoint))
         .route("/mcp/server-card", get(mcp_server_card))
         .route("/.well-known/openid-configuration", get(oidc_discovery))
-        .route("/.well-known/oauth-authorization-server", get(oidc_discovery))
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(oidc_discovery),
+        )
         .route("/.well-known/jwks.json", get(jwks_endpoint))
-        .route("/.well-known/oauth-protected-resource/mcp", get(mcp_protected_resource))
-        .route("/.well-known/oauth-client.json", get(mcp_oauth_client_metadata))
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(mcp_protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-client.json",
+            get(mcp_oauth_client_metadata),
+        )
         // ---- Public Auth, OIDC/OAuth2 PKCE, Device Flow, Password Reset & MCP OAuth Callback ----
-        .route("/oauth/authorize", get(oauth_authorize_get).post(oauth_authorize_post))
+        .route(
+            "/oauth/authorize",
+            get(oauth_authorize_get).post(oauth_authorize_post),
+        )
         .route("/oauth/token", post(oauth_token))
         .route("/api/auth/signup", post(auth_signup))
         .route("/api/auth/email/verify", post(auth_verify_email))
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/logout", post(auth_logout))
-        .route("/api/auth/password-reset/request", post(auth_password_reset_request))
-        .route("/api/auth/password-reset/confirm", post(auth_password_reset_confirm))
+        .route(
+            "/api/auth/password-reset/request",
+            post(auth_password_reset_request),
+        )
+        .route(
+            "/api/auth/password-reset/confirm",
+            post(auth_password_reset_confirm),
+        )
         .route("/api/auth/device/code", post(auth_device_code))
         .route("/api/auth/device/verify", post(auth_device_verify))
         .route("/api/auth/device/token", post(auth_device_token))
@@ -331,9 +352,18 @@ pub fn build_router(app: Application) -> Router {
         .route("/api/mcp-oauth/callback", get(mcp_oauth_callback))
         // ---- Inbound Integration Webhooks ----
         .route("/api/integrations/slack/events", post(slack_events_webhook))
-        .route("/api/integrations/slack/actions", post(slack_actions_webhook))
-        .route("/api/integrations/discord/{application_id}/interactions", post(discord_interactions_webhook))
-        .route("/api/integrations/github/events", post(github_events_webhook))
+        .route(
+            "/api/integrations/slack/actions",
+            post(slack_actions_webhook),
+        )
+        .route(
+            "/api/integrations/discord/{application_id}/interactions",
+            post(discord_interactions_webhook),
+        )
+        .route(
+            "/api/integrations/github/events",
+            post(github_events_webhook),
+        )
         .layer(middleware::from_fn_with_state(
             app.clone(),
             http_observability_middleware,
@@ -463,8 +493,8 @@ async fn verify_org_owned_secret(
         "org secret not found",
     )
     .await?;
-    let meta: SecretMetadata = serde_json::from_value(rec.payload)
-        .map_err(|e| DomainError::internal(e.to_string()))?;
+    let meta: SecretMetadata =
+        serde_json::from_value(rec.payload).map_err(|e| DomainError::internal(e.to_string()))?;
     if meta.owner_kind != SecretOwnerKind::Org {
         return Err(DomainError::not_found("org secret not found"));
     }
@@ -834,7 +864,10 @@ async fn auth_signup(
         )));
     }
     let _ = app.auth_org.signup_request(&req.email).await?;
-    Ok((StatusCode::ACCEPTED, Json(serde_json::json!({"status": "ok"}))))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({"status": "ok"})),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -895,7 +928,10 @@ async fn auth_password_reset_request(
     State(app): State<Application>,
     Json(req): Json<PasswordResetRequestReq>,
 ) -> ApiResult<impl IntoResponse> {
-    let key = format!("auth:pw_reset_req:{}", req.email.trim().to_ascii_lowercase());
+    let key = format!(
+        "auth:pw_reset_req:{}",
+        req.email.trim().to_ascii_lowercase()
+    );
     let rl = app.deps.rate_limiter.check(&key, 5, 60, 5).await?;
     if !rl.allowed {
         return Err(ApiError(DomainError::rate_limited(
@@ -904,7 +940,10 @@ async fn auth_password_reset_request(
         )));
     }
     let _ = app.auth_org.request_password_reset(&req.email).await?;
-    Ok((StatusCode::ACCEPTED, Json(serde_json::json!({"status": "ok"}))))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({"status": "ok"})),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -965,8 +1004,8 @@ fn url_origin_tuple(u: &url::Url) -> Option<(String, String, u16)> {
 }
 
 fn validate_oauth_redirect_uri(app: &Application, raw: &str) -> DomainResult<url::Url> {
-    let parsed = url::Url::parse(raw)
-        .map_err(|_| DomainError::validation("invalid redirect_uri"))?;
+    let parsed =
+        url::Url::parse(raw).map_err(|_| DomainError::validation("invalid redirect_uri"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(DomainError::validation(
             "redirect_uri must not contain userinfo credentials",
@@ -978,13 +1017,18 @@ fn validate_oauth_redirect_uri(app: &Application, raw: &str) -> DomainResult<url
         ));
     }
     let Some(host) = parsed.host_str() else {
-        return Err(DomainError::validation("redirect_uri must have a valid host"));
+        return Err(DomainError::validation(
+            "redirect_uri must have a valid host",
+        ));
     };
     let host_lc = host.to_ascii_lowercase();
 
     // 1. Allow loopback RFC 8252 native/CLI callbacks (`http://127.0.0.1`, `http://localhost`, `http://[::1]`)
     if matches!(parsed.scheme(), "http" | "https")
-        && matches!(host_lc.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1")
+        && matches!(
+            host_lc.as_str(),
+            "127.0.0.1" | "localhost" | "[::1]" | "::1"
+        )
     {
         return Ok(parsed);
     }
@@ -1005,7 +1049,11 @@ fn validate_oauth_redirect_uri(app: &Application, raw: &str) -> DomainResult<url
     if parsed.scheme() == "https"
         && let Ok(raw_allow) = std::env::var("COBORDUM_OAUTH_ALLOWED_REDIRECT_ORIGINS")
     {
-        for entry in raw_allow.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        for entry in raw_allow
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             if let Ok(allowed_url) = url::Url::parse(entry)
                 && allowed_url.scheme() == "https"
                 && url_origin_tuple(&allowed_url).as_ref() == Some(&req_origin)
@@ -1484,8 +1532,14 @@ async fn mcp_oauth_callback(
     rec.state = Some("completed".to_owned());
     rec.updated_at = now;
     if let Some(obj) = rec.payload.as_object_mut() {
-        obj.insert("secret_id".to_owned(), serde_json::json!(secret.id.encode()));
-        obj.insert("completed_at".to_owned(), serde_json::json!(now.to_rfc3339()));
+        obj.insert(
+            "secret_id".to_owned(),
+            serde_json::json!(secret.id.encode()),
+        );
+        obj.insert(
+            "completed_at".to_owned(),
+            serde_json::json!(now.to_rfc3339()),
+        );
         obj.remove("code_verifier");
     }
     let flow_id = rec.id.clone();
@@ -1534,10 +1588,7 @@ fn session_cookie_response(
 }
 
 async fn auth_logout(State(app): State<Application>, headers: HeaderMap) -> impl IntoResponse {
-    if let Some(cookie_hdr) = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-    {
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
         for part in cookie_hdr.split(';') {
             let trimmed = part.trim();
             if let Some(tok) = trimmed
@@ -1563,7 +1614,11 @@ async fn auth_logout(State(app): State<Application>, headers: HeaderMap) -> impl
         header::SET_COOKIE,
         HeaderValue::from_static("cobordum_csrf=; SameSite=Lax; Path=/; Max-Age=0"),
     );
-    (StatusCode::OK, out_headers, Json(serde_json::json!({"status": "ok"})))
+    (
+        StatusCode::OK,
+        out_headers,
+        Json(serde_json::json!({"status": "ok"})),
+    )
 }
 
 async fn auth_connectors(State(app): State<Application>) -> ApiResult<Json<serde_json::Value>> {
@@ -1749,10 +1804,10 @@ async fn list_mcp_registry_servers(
     State(app): State<Application>,
     Query(q): Query<McpSearchQuery>,
 ) -> Json<serde_json::Value> {
-    let items = app
-        .deps
-        .mcp_registry
-        .search(q.q.as_deref(), q.limit.unwrap_or(50), q.offset.unwrap_or(0));
+    let items =
+        app.deps
+            .mcp_registry
+            .search(q.q.as_deref(), q.limit.unwrap_or(50), q.offset.unwrap_or(0));
     Json(serde_json::json!({"servers": items}))
 }
 
@@ -2036,7 +2091,11 @@ async fn list_org_audit_logs(
     ctx.require_org(oid, Action::OrgManage)?;
     let entries = app
         .audit
-        .list(Some(oid), q.after_sequence.unwrap_or(0), q.limit.unwrap_or(200))
+        .list(
+            Some(oid),
+            q.after_sequence.unwrap_or(0),
+            q.limit.unwrap_or(200),
+        )
         .await?;
     Ok(Json(serde_json::json!({"entries": entries})))
 }
@@ -2077,7 +2136,10 @@ async fn create_project(
 ) -> ApiResult<impl IntoResponse> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let proj = app.auth_org.create_project(&ctx, oid, &req.name).await?;
-    Ok((StatusCode::CREATED, Json(serde_json::json!({"project": proj}))))
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"project": proj})),
+    ))
 }
 
 async fn get_project(
@@ -2267,7 +2329,10 @@ async fn patch_org_member(
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let uid = PublicId::parse(IdKind::User, &user_id)?;
-    let m = app.auth_org.update_member_role(&ctx, oid, uid, req.role).await?;
+    let m = app
+        .auth_org
+        .update_member_role(&ctx, oid, uid, req.role)
+        .await?;
     Ok(Json(serde_json::json!({"member": m})))
 }
 
@@ -2290,10 +2355,7 @@ async fn list_member_projects(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let uid = PublicId::parse(IdKind::User, &user_id)?;
     ctx.require_org(oid, Action::OrgManage)?;
-    let assignments = app
-        .auth_org
-        .list_principal_projects(&ctx, oid, uid)
-        .await?;
+    let assignments = app.auth_org.list_principal_projects(&ctx, oid, uid).await?;
     let projects: Vec<serde_json::Value> = assignments
         .into_iter()
         .map(|(pid, role)| {
@@ -2320,7 +2382,9 @@ async fn set_member_project_role(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let uid = PublicId::parse(IdKind::User, &user_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
-    app.auth_org.set_project_role(&ctx, oid, pid, uid, req.role).await?;
+    app.auth_org
+        .set_project_role(&ctx, oid, pid, uid, req.role)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2332,7 +2396,9 @@ async fn remove_member_project_role(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let uid = PublicId::parse(IdKind::User, &user_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
-    app.auth_org.remove_project_role(&ctx, oid, pid, uid).await?;
+    app.auth_org
+        .remove_project_role(&ctx, oid, pid, uid)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2354,7 +2420,9 @@ async fn list_org_api_keys(
         .resources
         .list(KIND_ORG_API_KEY, Some(&oid.encode()), None, None, false)
         .await?;
-    Ok(Json(serde_json::json!({"api_keys": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"api_keys": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn create_org_api_key(
@@ -2445,10 +2513,7 @@ async fn list_api_key_projects(
         "API key not found",
     )
     .await?;
-    let assignments = app
-        .auth_org
-        .list_principal_projects(&ctx, oid, kid)
-        .await?;
+    let assignments = app.auth_org.list_principal_projects(&ctx, oid, kid).await?;
     let projects: Vec<serde_json::Value> = assignments
         .into_iter()
         .map(|(pid, role)| {
@@ -2470,7 +2535,9 @@ async fn set_api_key_project_role(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let kid = PublicId::parse(IdKind::OrgApiKey, &key_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
-    app.auth_org.set_project_role(&ctx, oid, pid, kid, req.role).await?;
+    app.auth_org
+        .set_project_role(&ctx, oid, pid, kid, req.role)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2482,7 +2549,9 @@ async fn remove_api_key_project_role(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let kid = PublicId::parse(IdKind::OrgApiKey, &key_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
-    app.auth_org.remove_project_role(&ctx, oid, pid, kid).await?;
+    app.auth_org
+        .remove_project_role(&ctx, oid, pid, kid)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2504,7 +2573,9 @@ async fn list_org_invitations(
         .resources
         .list(KIND_INVITATION, Some(&oid.encode()), None, None, false)
         .await?;
-    Ok(Json(serde_json::json!({"invitations": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"invitations": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn create_org_invitation(
@@ -2518,7 +2589,10 @@ async fn create_org_invitation(
         .auth_org
         .create_invitation(&ctx, oid, &req.email, req.role)
         .await?;
-    Ok((StatusCode::CREATED, Json(serde_json::json!({"invitation": inv}))))
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"invitation": inv})),
+    ))
 }
 
 async fn delete_org_invitation(
@@ -2538,7 +2612,10 @@ async fn delete_org_invitation(
         "invitation not found",
     )
     .await?;
-    app.deps.resources.soft_delete(KIND_INVITATION, &inv_id).await?;
+    app.deps
+        .resources
+        .soft_delete(KIND_INVITATION, &inv_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2566,9 +2643,17 @@ async fn list_actors(
     let rows = app
         .deps
         .resources
-        .list(KIND_ACTOR, Some(&oid.encode()), Some(&pid.encode()), None, false)
+        .list(
+            KIND_ACTOR,
+            Some(&oid.encode()),
+            Some(&pid.encode()),
+            None,
+            false,
+        )
         .await?;
-    Ok(Json(serde_json::json!({"actors": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"actors": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn upsert_actor(
@@ -2581,7 +2666,15 @@ async fn upsert_actor(
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     let a = app
         .auth_org
-        .upsert_actor(&ctx, oid, pid, &req.kind, req.external_id, &req.display_name, req.metadata)
+        .upsert_actor(
+            &ctx,
+            oid,
+            pid,
+            &req.kind,
+            req.external_id,
+            &req.display_name,
+            req.metadata,
+        )
         .await?;
     Ok(Json(serde_json::json!({"actor": a})))
 }
@@ -2680,7 +2773,10 @@ async fn create_secret(
             req.metadata,
         )
         .await?;
-    Ok((StatusCode::CREATED, Json(serde_json::json!({"secret": meta}))))
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"secret": meta})),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -2915,8 +3011,8 @@ async fn patch_secret(
         "secret not found",
     )
     .await?;
-    let mut meta: SecretMetadata = serde_json::from_value(rec.payload)
-        .map_err(|e| DomainError::internal(e.to_string()))?;
+    let mut meta: SecretMetadata =
+        serde_json::from_value(rec.payload).map_err(|e| DomainError::internal(e.to_string()))?;
     require_secret_manage_rbac(&ctx, oid, &meta)?;
     if let Some(ref name) = req.name {
         let trimmed = name.trim();
@@ -2963,10 +3059,13 @@ async fn delete_secret(
         "secret not found",
     )
     .await?;
-    let meta: SecretMetadata = serde_json::from_value(rec.payload)
-        .map_err(|e| DomainError::internal(e.to_string()))?;
+    let meta: SecretMetadata =
+        serde_json::from_value(rec.payload).map_err(|e| DomainError::internal(e.to_string()))?;
     require_secret_manage_rbac(&ctx, oid, &meta)?;
-    app.deps.resources.soft_delete(KIND_SECRET, &secret_id).await?;
+    app.deps
+        .resources
+        .soft_delete(KIND_SECRET, &secret_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2987,7 +3086,9 @@ async fn add_secret_version(
         .secret_skill_memory
         .add_secret_version(&ctx, oid, sid, req.payload)
         .await?;
-    Ok(Json(serde_json::json!({"secret": meta, "status": "rotated"})))
+    Ok(Json(
+        serde_json::json!({"secret": meta, "status": "rotated"}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -3005,9 +3106,17 @@ async fn list_secret_grants(
     let rows = app
         .deps
         .resources
-        .list(KIND_SECRET_GRANT, Some(&oid.encode()), None, Some(&secret_id), false)
+        .list(
+            KIND_SECRET_GRANT,
+            Some(&oid.encode()),
+            None,
+            Some(&secret_id),
+            false,
+        )
         .await?;
-    Ok(Json(serde_json::json!({"grants": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"grants": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn create_secret_grant(
@@ -3063,7 +3172,10 @@ async fn delete_secret_grant(
         "grant not found",
     )
     .await?;
-    app.deps.resources.hard_delete(KIND_SECRET_GRANT, &grant_id).await?;
+    app.deps
+        .resources
+        .hard_delete(KIND_SECRET_GRANT, &grant_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3156,7 +3268,10 @@ async fn create_skill(
             Bytes::from(req.skill_md.clone()),
         )
         .await?;
-    Ok((StatusCode::CREATED, Json(serde_json::json!({"skill": skill}))))
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"skill": skill})),
+    ))
 }
 
 async fn get_skill(
@@ -3202,8 +3317,8 @@ async fn update_skill(
         "skill not found",
     )
     .await?;
-    let existing: Skill = serde_json::from_value(rec.payload)
-        .map_err(|e| DomainError::internal(e.to_string()))?;
+    let existing: Skill =
+        serde_json::from_value(rec.payload).map_err(|e| DomainError::internal(e.to_string()))?;
     if existing.owner_kind == SecretOwnerKind::User
         && existing.owner_user_id != Some(ctx.principal_id)
     {
@@ -3249,8 +3364,8 @@ async fn delete_skill(
         "skill not found",
     )
     .await?;
-    let skill: Skill = serde_json::from_value(rec.payload)
-        .map_err(|e| DomainError::internal(e.to_string()))?;
+    let skill: Skill =
+        serde_json::from_value(rec.payload).map_err(|e| DomainError::internal(e.to_string()))?;
     match skill.owner_kind {
         SecretOwnerKind::Org => ctx.require_org(oid, Action::OrgManage)?,
         SecretOwnerKind::Project => {
@@ -3268,7 +3383,10 @@ async fn delete_skill(
             }
         }
     }
-    app.deps.resources.soft_delete(KIND_SKILL, &skill_id).await?;
+    app.deps
+        .resources
+        .soft_delete(KIND_SKILL, &skill_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3282,9 +3400,17 @@ async fn list_skill_grants(
     let rows = app
         .deps
         .resources
-        .list(KIND_SKILL_GRANT, Some(&oid.encode()), None, Some(&skill_id), false)
+        .list(
+            KIND_SKILL_GRANT,
+            Some(&oid.encode()),
+            None,
+            Some(&skill_id),
+            false,
+        )
         .await?;
-    Ok(Json(serde_json::json!({"grants": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"grants": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn create_skill_grant(
@@ -3340,7 +3466,10 @@ async fn delete_skill_grant(
         "skill grant not found",
     )
     .await?;
-    app.deps.resources.hard_delete(KIND_SKILL_GRANT, &grant_id).await?;
+    app.deps
+        .resources
+        .hard_delete(KIND_SKILL_GRANT, &grant_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3356,12 +3485,16 @@ async fn list_project_skills(
     let grants = app
         .deps
         .resources
-        .list(KIND_SKILL_GRANT, Some(&oid.encode()), Some(&pid_str), None, false)
+        .list(
+            KIND_SKILL_GRANT,
+            Some(&oid.encode()),
+            Some(&pid_str),
+            None,
+            false,
+        )
         .await?;
-    let granted_skill_ids: std::collections::BTreeSet<String> = grants
-        .into_iter()
-        .filter_map(|g| g.parent_id)
-        .collect();
+    let granted_skill_ids: std::collections::BTreeSet<String> =
+        grants.into_iter().filter_map(|g| g.parent_id).collect();
     let rows = app
         .deps
         .resources
@@ -3370,8 +3503,7 @@ async fn list_project_skills(
     let visible: Vec<serde_json::Value> = rows
         .into_iter()
         .filter(|r| {
-            r.project_id.as_deref() == Some(pid_str.as_str())
-                || granted_skill_ids.contains(&r.id)
+            r.project_id.as_deref() == Some(pid_str.as_str()) || granted_skill_ids.contains(&r.id)
         })
         .map(|r| r.payload)
         .collect();
@@ -3403,9 +3535,17 @@ async fn list_project_memory_stores(
     let rows = app
         .deps
         .resources
-        .list(KIND_MEMORY_STORE, Some(&oid.encode()), Some(&pid.encode()), None, false)
+        .list(
+            KIND_MEMORY_STORE,
+            Some(&oid.encode()),
+            Some(&pid.encode()),
+            None,
+            false,
+        )
         .await?;
-    Ok(Json(serde_json::json!({"memory_stores": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"memory_stores": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn create_memory_store(
@@ -3418,9 +3558,19 @@ async fn create_memory_store(
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     let ms = app
         .secret_skill_memory
-        .create_memory_store(&ctx, oid, pid, &req.name, &req.description, req.agent_access)
+        .create_memory_store(
+            &ctx,
+            oid,
+            pid,
+            &req.name,
+            &req.description,
+            req.agent_access,
+        )
         .await?;
-    Ok((StatusCode::CREATED, Json(serde_json::json!({"memory_store": ms}))))
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"memory_store": ms})),
+    ))
 }
 
 async fn get_memory_store(
@@ -3471,8 +3621,8 @@ async fn patch_memory_store(
         "memory store not found",
     )
     .await?;
-    let mut ms: MemoryStore = serde_json::from_value(rec.payload)
-        .map_err(|e| DomainError::internal(e.to_string()))?;
+    let mut ms: MemoryStore =
+        serde_json::from_value(rec.payload).map_err(|e| DomainError::internal(e.to_string()))?;
     if let Some(ref name) = req.name {
         validate_memory_store_name(name)?;
         ms.name = name.clone();
@@ -3511,7 +3661,10 @@ async fn delete_memory_store(
         "memory store not found",
     )
     .await?;
-    app.deps.resources.soft_delete(KIND_MEMORY_STORE, &sid.encode()).await?;
+    app.deps
+        .resources
+        .soft_delete(KIND_MEMORY_STORE, &sid.encode())
+        .await?;
     let _ = app.deps.memory_files.purge_store(sid).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -3575,9 +3728,15 @@ async fn download_memory_file(
         .ok_or_else(|| DomainError::validation("path query parameter is required"))?;
     let (bytes, digest) = app.secret_skill_memory.read_memory_file(sid, path).await?;
     let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     if let Ok(v) = HeaderValue::from_str(&digest) {
         headers.insert("x-cobordum-file-digest", v.clone());
         headers.insert(header::ETAG, v);
@@ -3614,7 +3773,9 @@ async fn write_memory_file(
         .secret_skill_memory
         .write_memory_file_cas(sid, path, body, q.expected_digest.as_deref(), false)
         .await?;
-    Ok(Json(serde_json::json!({"path": saved_path, "digest": digest})))
+    Ok(Json(
+        serde_json::json!({"path": saved_path, "digest": digest}),
+    ))
 }
 
 async fn delete_memory_file(
@@ -3676,7 +3837,9 @@ async fn list_model_providers(
         .resources
         .list(KIND_MODEL_PROVIDER, Some(&oid.encode()), None, None, false)
         .await?;
-    Ok(Json(serde_json::json!({"model_provider_configs": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"model_provider_configs": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn create_model_provider(
@@ -3704,7 +3867,10 @@ async fn create_model_provider(
             sec_id,
         )
         .await?;
-    Ok((StatusCode::CREATED, Json(serde_json::json!({"model_provider_config": cfg}))))
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"model_provider_config": cfg})),
+    ))
 }
 
 async fn get_model_provider(
@@ -3724,7 +3890,9 @@ async fn get_model_provider(
         "model provider config not found",
     )
     .await?;
-    Ok(Json(serde_json::json!({"model_provider_config": rec.payload})))
+    Ok(Json(
+        serde_json::json!({"model_provider_config": rec.payload}),
+    ))
 }
 
 #[derive(Deserialize, Default)]
@@ -3756,8 +3924,8 @@ async fn update_model_provider(
         "model provider config not found",
     )
     .await?;
-    let mut cfg: ModelProviderConfig = serde_json::from_value(rec.payload)
-        .map_err(|e| DomainError::internal(e.to_string()))?;
+    let mut cfg: ModelProviderConfig =
+        serde_json::from_value(rec.payload).map_err(|e| DomainError::internal(e.to_string()))?;
     if let Some(ref name) = req.name {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -3782,7 +3950,10 @@ async fn update_model_provider(
         cfg.base_url = url.trim_end_matches('/').to_owned();
     }
     if let Some(auth_kind) = req.auth_kind {
-        if !matches!(auth_kind.as_str(), "none" | "bearer_token" | "api_key_header") {
+        if !matches!(
+            auth_kind.as_str(),
+            "none" | "bearer_token" | "api_key_header"
+        ) {
             return Err(ApiError(DomainError::validation(format!(
                 "invalid model provider auth_kind '{auth_kind}' (expected none, bearer_token, or api_key_header)"
             ))));
@@ -3819,7 +3990,10 @@ async fn delete_model_provider(
         "model provider config not found",
     )
     .await?;
-    app.deps.resources.soft_delete(KIND_MODEL_PROVIDER, &mpc_id).await?;
+    app.deps
+        .resources
+        .soft_delete(KIND_MODEL_PROVIDER, &mpc_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3925,9 +4099,17 @@ async fn list_configured_models(
     let rows = app
         .deps
         .resources
-        .list(KIND_CONFIGURED_MODEL, Some(&oid.encode()), None, Some(&mpc_id), false)
+        .list(
+            KIND_CONFIGURED_MODEL,
+            Some(&oid.encode()),
+            None,
+            Some(&mpc_id),
+            false,
+        )
         .await?;
-    Ok(Json(serde_json::json!({"models": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"models": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn create_configured_model(
@@ -3950,7 +4132,10 @@ async fn create_configured_model(
             req.context_window_tokens,
         )
         .await?;
-    Ok((StatusCode::CREATED, Json(serde_json::json!({"configured_model": m}))))
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"configured_model": m})),
+    ))
 }
 
 async fn get_configured_model(
@@ -4000,8 +4185,8 @@ async fn update_configured_model(
         "configured model not found",
     )
     .await?;
-    let mut model: ConfiguredModel = serde_json::from_value(rec.payload)
-        .map_err(|e| DomainError::internal(e.to_string()))?;
+    let mut model: ConfiguredModel =
+        serde_json::from_value(rec.payload).map_err(|e| DomainError::internal(e.to_string()))?;
     if let Some(ref name) = req.name {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -4029,8 +4214,7 @@ async fn update_configured_model(
     }
     let now = app.deps.clock.now();
     model.updated_at = now;
-    rec.payload =
-        serde_json::to_value(&model).map_err(|e| DomainError::internal(e.to_string()))?;
+    rec.payload = serde_json::to_value(&model).map_err(|e| DomainError::internal(e.to_string()))?;
     rec.updated_at = now;
     app.deps.resources.upsert(rec).await?;
     Ok(Json(serde_json::json!({"configured_model": model})))
@@ -4053,7 +4237,10 @@ async fn delete_configured_model(
         "configured model not found",
     )
     .await?;
-    app.deps.resources.soft_delete(KIND_CONFIGURED_MODEL, &mdl_id).await?;
+    app.deps
+        .resources
+        .soft_delete(KIND_CONFIGURED_MODEL, &mdl_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -4068,9 +4255,17 @@ async fn list_model_grants(
     let rows = app
         .deps
         .resources
-        .list(KIND_MODEL_GRANT, Some(&oid.encode()), Some(&pid.encode()), None, false)
+        .list(
+            KIND_MODEL_GRANT,
+            Some(&oid.encode()),
+            Some(&pid.encode()),
+            None,
+            false,
+        )
         .await?;
-    Ok(Json(serde_json::json!({"model_grants": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"model_grants": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -4199,7 +4394,10 @@ async fn delete_model_grant(
         "model grant not found",
     )
     .await?;
-    app.deps.resources.hard_delete(KIND_MODEL_GRANT, &grant_id).await?;
+    app.deps
+        .resources
+        .hard_delete(KIND_MODEL_GRANT, &grant_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -4225,7 +4423,9 @@ async fn create_agent_config(
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     let source_str = match req.source {
         serde_json::Value::String(s) => s,
-        other => serde_json::to_string(&other).map_err(|e| DomainError::validation(e.to_string()))?,
+        other => {
+            serde_json::to_string(&other).map_err(|e| DomainError::validation(e.to_string()))?
+        }
     };
     let cfg = app
         .agent_runtime
@@ -4244,9 +4444,12 @@ async fn preview_agent_config_tools(
     ctx.require_project(oid, pid, Action::ProjectRead)?;
     let source_str = match req.source {
         serde_json::Value::String(s) => s,
-        other => serde_json::to_string(&other).map_err(|e| DomainError::validation(e.to_string()))?,
+        other => {
+            serde_json::to_string(&other).map_err(|e| DomainError::validation(e.to_string()))?
+        }
     };
-    let compiled = cobordum_domain::agent_config::compile_agent_config(&source_str, req.source_format)?;
+    let compiled =
+        cobordum_domain::agent_config::compile_agent_config(&source_str, req.source_format)?;
     Ok(Json(serde_json::json!({"tools": compiled.effective_tools})))
 }
 
@@ -4441,7 +4644,9 @@ async fn get_agent_config(
     if cfg.org_id != oid || cfg.project_id != pid {
         return Err(ApiError(DomainError::not_found("agent config not found")));
     }
-    Ok(Json(serde_json::to_value(cfg).map_err(|e| DomainError::internal(e.to_string()))?))
+    Ok(Json(
+        serde_json::to_value(cfg).map_err(|e| DomainError::internal(e.to_string()))?,
+    ))
 }
 
 async fn get_agent_config_generated_source(
@@ -4495,9 +4700,17 @@ async fn list_project_profiles(
     let rows = app
         .deps
         .resources
-        .list(KIND_AGENT_PROFILE, Some(&oid.encode()), Some(&pid.encode()), None, false)
+        .list(
+            KIND_AGENT_PROFILE,
+            Some(&oid.encode()),
+            Some(&pid.encode()),
+            None,
+            false,
+        )
         .await?;
-    Ok(Json(serde_json::json!({"agent_profiles": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"agent_profiles": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn create_agent_profile(
@@ -4513,7 +4726,10 @@ async fn create_agent_profile(
         .agent_runtime
         .create_agent_profile(&ctx, oid, pid, &req.name, &req.description, cid)
         .await?;
-    Ok((StatusCode::CREATED, Json(serde_json::json!({"agent_profile": prof}))))
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"agent_profile": prof})),
+    ))
 }
 
 async fn get_agent_profile(
@@ -4563,8 +4779,8 @@ async fn patch_agent_profile(
         "agent profile not found",
     )
     .await?;
-    let mut profile: AgentProfile = serde_json::from_value(rec.payload)
-        .map_err(|e| DomainError::internal(e.to_string()))?;
+    let mut profile: AgentProfile =
+        serde_json::from_value(rec.payload).map_err(|e| DomainError::internal(e.to_string()))?;
     if let Some(ref name) = req.name {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -4605,7 +4821,10 @@ async fn delete_agent_profile(
         "agent profile not found",
     )
     .await?;
-    app.deps.resources.soft_delete(KIND_AGENT_PROFILE, &prof_id).await?;
+    app.deps
+        .resources
+        .soft_delete(KIND_AGENT_PROFILE, &prof_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -4683,9 +4902,17 @@ async fn list_project_agents(
     let rows = app
         .deps
         .resources
-        .list(KIND_AGENT, Some(&oid.encode()), Some(&pid.encode()), None, false)
+        .list(
+            KIND_AGENT,
+            Some(&oid.encode()),
+            Some(&pid.encode()),
+            None,
+            false,
+        )
         .await?;
-    Ok(Json(serde_json::json!({"agents": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"agents": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn launch_agent(
@@ -4704,7 +4931,17 @@ async fn launch_agent(
         .transpose()?;
     let (agent, summary) = app
         .agent_runtime
-        .launch_agent(&ctx, oid, pid, cid, prf, req.name, req.message, req.sandbox_mode, req.sync)
+        .launch_agent(
+            &ctx,
+            oid,
+            pid,
+            cid,
+            prf,
+            req.name,
+            req.message,
+            req.sandbox_mode,
+            req.sync,
+        )
         .await?;
     Ok((
         StatusCode::CREATED,
@@ -4732,7 +4969,10 @@ async fn get_agent_usage(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     let aid = PublicId::parse(IdKind::Agent, &agent_id)?;
-    let usage = app.platform.usage_summary(&ctx, oid, Some(pid), Some(aid)).await?;
+    let usage = app
+        .platform
+        .usage_summary(&ctx, oid, Some(pid), Some(aid))
+        .await?;
     Ok(Json(usage))
 }
 
@@ -4772,7 +5012,9 @@ async fn update_agent_config_live(
         .transpose()?;
     let source_str = match req.source {
         serde_json::Value::String(s) => s,
-        other => serde_json::to_string(&other).map_err(|e| DomainError::validation(e.to_string()))?,
+        other => {
+            serde_json::to_string(&other).map_err(|e| DomainError::validation(e.to_string()))?
+        }
     };
     let (cfg, ev) = app
         .agent_runtime
@@ -4835,7 +5077,16 @@ async fn create_agent_input(
         .map(str::to_owned);
     let (input, summary) = app
         .agent_runtime
-        .send_input(&ctx, oid, pid, aid, blocks, req.delivery_mode, idem, req.sync)
+        .send_input(
+            &ctx,
+            oid,
+            pid,
+            aid,
+            blocks,
+            req.delivery_mode,
+            idem,
+            req.sync,
+        )
         .await?;
     Ok((
         StatusCode::CREATED,
@@ -4854,7 +5105,13 @@ async fn get_input_backlog(
     let rows = app
         .deps
         .resources
-        .list(KIND_AGENT_INPUT, Some(&oid.encode()), Some(&pid.encode()), Some(&agent_id), false)
+        .list(
+            KIND_AGENT_INPUT,
+            Some(&oid.encode()),
+            Some(&pid.encode()),
+            Some(&agent_id),
+            false,
+        )
         .await?;
     let mut parsed: Vec<AgentInputRecord> = rows
         .into_iter()
@@ -4888,7 +5145,10 @@ async fn cancel_agent_input(
         "agent input not found",
     )
     .await?;
-    app.deps.resources.soft_delete(KIND_AGENT_INPUT, &input_id).await?;
+    app.deps
+        .resources
+        .soft_delete(KIND_AGENT_INPUT, &input_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -4971,7 +5231,9 @@ async fn move_agent_input(
     rec.payload = serde_json::to_value(&inp).map_err(|e| DomainError::internal(e.to_string()))?;
     rec.updated_at = now;
     app.deps.resources.upsert(rec).await?;
-    Ok(Json(serde_json::json!({"agent_input": inp, "status": "moved"})))
+    Ok(Json(
+        serde_json::json!({"agent_input": inp, "status": "moved"}),
+    ))
 }
 
 async fn promote_input_steering(
@@ -5004,7 +5266,9 @@ async fn promote_input_steering(
     rec.payload = serde_json::to_value(&inp).map_err(|e| DomainError::internal(e.to_string()))?;
     rec.updated_at = app.deps.clock.now();
     app.deps.resources.upsert(rec).await?;
-    Ok(Json(serde_json::json!({"input_id": input_id, "delivery_mode": "steering", "agent_input": inp})))
+    Ok(Json(
+        serde_json::json!({"input_id": input_id, "delivery_mode": "steering", "agent_input": inp}),
+    ))
 }
 
 async fn demote_input_queued(
@@ -5037,7 +5301,9 @@ async fn demote_input_queued(
     rec.payload = serde_json::to_value(&inp).map_err(|e| DomainError::internal(e.to_string()))?;
     rec.updated_at = app.deps.clock.now();
     app.deps.resources.upsert(rec).await?;
-    Ok(Json(serde_json::json!({"input_id": input_id, "delivery_mode": "queued", "agent_input": inp})))
+    Ok(Json(
+        serde_json::json!({"input_id": input_id, "delivery_mode": "queued", "agent_input": inp}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -5074,8 +5340,15 @@ async fn list_agent_turns(
     let aid = PublicId::parse(IdKind::Agent, &agent_id)?;
     let _ = app.agent_runtime.get_agent(&ctx, oid, pid, aid).await?;
     let events = list_all_agent_events(&app, aid).await?;
-    let mut seen: BTreeMap<String, (i64, chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>, usize)> =
-        BTreeMap::new();
+    let mut seen: BTreeMap<
+        String,
+        (
+            i64,
+            chrono::DateTime<chrono::Utc>,
+            chrono::DateTime<chrono::Utc>,
+            usize,
+        ),
+    > = BTreeMap::new();
     for ev in events {
         let tid_s = ev.turn_id.encode();
         seen.entry(tid_s)
@@ -5162,7 +5435,11 @@ async fn get_turn_trace(
     let mut spans = Vec::with_capacity(events.len() + 1);
     if let (Some(first), Some(last)) = (events.first(), events.last()) {
         let start_ns = first.created_at.timestamp_nanos_opt().unwrap_or(0);
-        let end_ns = last.created_at.timestamp_nanos_opt().unwrap_or(start_ns).max(start_ns);
+        let end_ns = last
+            .created_at
+            .timestamp_nanos_opt()
+            .unwrap_or(start_ns)
+            .max(start_ns);
         spans.push(serde_json::json!({
             "traceId": trace_id,
             "spanId": root_span_id,
@@ -5201,7 +5478,10 @@ async fn get_turn_trace(
                 ..
             } => {
                 attrs.push(otlp_str_attr("cobordum.input.id", agent_input_id.encode()));
-                attrs.push(otlp_str_attr("cobordum.input.kind", format!("{input_kind:?}")));
+                attrs.push(otlp_str_attr(
+                    "cobordum.input.kind",
+                    format!("{input_kind:?}"),
+                ));
                 "agent.input".to_owned()
             }
             AgentEventPayload::ModelOutput {
@@ -5314,9 +5594,17 @@ async fn list_project_tool_calls(
     let rows = app
         .deps
         .resources
-        .list(KIND_TOOL_CALL, Some(&oid.encode()), Some(&pid.encode()), None, false)
+        .list(
+            KIND_TOOL_CALL,
+            Some(&oid.encode()),
+            Some(&pid.encode()),
+            None,
+            false,
+        )
         .await?;
-    Ok(Json(serde_json::json!({"tool_calls": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"tool_calls": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn list_agent_tool_calls(
@@ -5330,9 +5618,17 @@ async fn list_agent_tool_calls(
     let rows = app
         .deps
         .resources
-        .list(KIND_TOOL_CALL, Some(&oid.encode()), Some(&pid.encode()), Some(&agent_id), false)
+        .list(
+            KIND_TOOL_CALL,
+            Some(&oid.encode()),
+            Some(&pid.encode()),
+            Some(&agent_id),
+            false,
+        )
         .await?;
-    Ok(Json(serde_json::json!({"tool_calls": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"tool_calls": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn get_tool_call(
@@ -5400,9 +5696,17 @@ async fn list_project_interactions(
     let rows = app
         .deps
         .resources
-        .list(KIND_INTERACTION, Some(&oid.encode()), Some(&pid.encode()), None, false)
+        .list(
+            KIND_INTERACTION,
+            Some(&oid.encode()),
+            Some(&pid.encode()),
+            None,
+            false,
+        )
         .await?;
-    Ok(Json(serde_json::json!({"interactions": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"interactions": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn list_agent_interactions(
@@ -5417,9 +5721,17 @@ async fn list_agent_interactions(
     let rows = app
         .deps
         .resources
-        .list(KIND_INTERACTION, Some(&oid.encode()), Some(&pid.encode()), Some(&agent_id), false)
+        .list(
+            KIND_INTERACTION,
+            Some(&oid.encode()),
+            Some(&pid.encode()),
+            Some(&agent_id),
+            false,
+        )
         .await?;
-    Ok(Json(serde_json::json!({"interactions": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"interactions": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn resolve_interaction(
@@ -5485,7 +5797,10 @@ async fn get_artifact_content(
         .await?
         .ok_or_else(|| DomainError::not_found("artifact content not found"))?;
     let mut headers = HeaderMap::new();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
     if let Ok(v) = HeaderValue::from_str(&digest) {
         headers.insert(header::ETAG, v);
     }
@@ -5506,7 +5821,9 @@ async fn list_org_machines(
         .resources
         .list(KIND_MACHINE, Some(&oid.encode()), None, None, false)
         .await?;
-    Ok(Json(serde_json::json!({"machines": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"machines": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn create_machine(
@@ -5575,8 +5892,8 @@ async fn patch_machine(
         "machine not found",
     )
     .await?;
-    let mut machine: Machine = serde_json::from_value(rec.payload)
-        .map_err(|e| DomainError::internal(e.to_string()))?;
+    let mut machine: Machine =
+        serde_json::from_value(rec.payload).map_err(|e| DomainError::internal(e.to_string()))?;
     if let Some(ref name) = req.name {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -5616,7 +5933,10 @@ async fn delete_machine(
         "machine not found",
     )
     .await?;
-    app.deps.resources.soft_delete(KIND_MACHINE, &machine_id).await?;
+    app.deps
+        .resources
+        .soft_delete(KIND_MACHINE, &machine_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -5638,7 +5958,9 @@ async fn list_daemon_tokens(
             false,
         )
         .await?;
-    Ok(Json(serde_json::json!({"tokens": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"tokens": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn create_daemon_token(
@@ -5648,7 +5970,10 @@ async fn create_daemon_token(
 ) -> ApiResult<impl IntoResponse> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let mid = PublicId::parse(IdKind::Machine, &machine_id)?;
-    let (tid, raw) = app.platform.mint_daemon_token(&ctx, oid, mid, "api").await?;
+    let (tid, raw) = app
+        .platform
+        .mint_daemon_token(&ctx, oid, mid, "api")
+        .await?;
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({"id": tid.encode(), "token": raw})),
@@ -5690,7 +6015,13 @@ async fn list_project_machines(
     let grants = app
         .deps
         .resources
-        .list(KIND_MACHINE_GRANT, Some(&oid.encode()), Some(&pid.encode()), None, false)
+        .list(
+            KIND_MACHINE_GRANT,
+            Some(&oid.encode()),
+            Some(&pid.encode()),
+            None,
+            false,
+        )
         .await?;
     let granted_ids: std::collections::BTreeSet<String> = grants
         .into_iter()
@@ -5728,9 +6059,17 @@ async fn list_machine_grants(
     let rows = app
         .deps
         .resources
-        .list(KIND_MACHINE_GRANT, Some(&oid.encode()), Some(&pid.encode()), None, false)
+        .list(
+            KIND_MACHINE_GRANT,
+            Some(&oid.encode()),
+            Some(&pid.encode()),
+            None,
+            false,
+        )
         .await?;
-    Ok(Json(serde_json::json!({"machine_grants": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"machine_grants": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -5807,7 +6146,10 @@ async fn delete_machine_grant(
         "machine grant not found",
     )
     .await?;
-    app.deps.resources.hard_delete(KIND_MACHINE_GRANT, &grant_id).await?;
+    app.deps
+        .resources
+        .hard_delete(KIND_MACHINE_GRANT, &grant_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -5832,7 +6174,9 @@ async fn list_machine_pools(
         .resources
         .list(KIND_MACHINE_POOL, Some(&oid.encode()), None, None, false)
         .await?;
-    Ok(Json(serde_json::json!({"machine_pools": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"machine_pools": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn create_machine_pool(
@@ -5851,7 +6195,10 @@ async fn create_machine_pool(
         .platform
         .create_machine_pool(&ctx, oid, &req.name, req.provider, req.provider_config, sec)
         .await?;
-    Ok((StatusCode::CREATED, Json(serde_json::json!({"machine_pool": pool}))))
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"machine_pool": pool})),
+    ))
 }
 
 async fn check_pool_connection(
@@ -5947,8 +6294,8 @@ async fn update_machine_pool(
         "machine pool not found",
     )
     .await?;
-    let mut pool: MachinePool = serde_json::from_value(rec.payload)
-        .map_err(|e| DomainError::internal(e.to_string()))?;
+    let mut pool: MachinePool =
+        serde_json::from_value(rec.payload).map_err(|e| DomainError::internal(e.to_string()))?;
     if let Some(ref name) = req.name {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -6022,7 +6369,10 @@ async fn delete_machine_pool(
         "machine pool not found",
     )
     .await?;
-    app.deps.resources.soft_delete(KIND_MACHINE_POOL, &pool_id).await?;
+    app.deps
+        .resources
+        .soft_delete(KIND_MACHINE_POOL, &pool_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -6037,9 +6387,17 @@ async fn list_pool_grants(
     let rows = app
         .deps
         .resources
-        .list(KIND_POOL_GRANT, Some(&oid.encode()), Some(&pid.encode()), None, false)
+        .list(
+            KIND_POOL_GRANT,
+            Some(&oid.encode()),
+            Some(&pid.encode()),
+            None,
+            false,
+        )
         .await?;
-    Ok(Json(serde_json::json!({"machine_pool_grants": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"machine_pool_grants": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -6180,7 +6538,10 @@ async fn delete_pool_grant(
         "pool grant not found",
     )
     .await?;
-    app.deps.resources.hard_delete(KIND_POOL_GRANT, &grant_id).await?;
+    app.deps
+        .resources
+        .hard_delete(KIND_POOL_GRANT, &grant_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -6381,7 +6742,12 @@ async fn daemon_register_runtime(
     // Mark machine online and persist machine-keyed runtime state
     let _ = app
         .platform
-        .register_daemon_runtime(&ctx, ctx.principal_id, instance_id, observed_platform.clone())
+        .register_daemon_runtime(
+            &ctx,
+            ctx.principal_id,
+            instance_id,
+            observed_platform.clone(),
+        )
         .await?;
 
     let rt_id = PublicId::new(IdKind::DaemonRuntime);
@@ -6396,7 +6762,10 @@ async fn daemon_register_runtime(
             "machine_id".to_owned(),
             serde_json::json!(ctx.principal_id.encode()),
         );
-        obj.insert("daemon_instance_id".to_owned(), serde_json::json!(instance_id));
+        obj.insert(
+            "daemon_instance_id".to_owned(),
+            serde_json::json!(instance_id),
+        );
         obj.insert("state".to_owned(), serde_json::json!("online"));
         obj.insert(
             "last_heartbeat_at".to_owned(),
@@ -6511,8 +6880,8 @@ async fn daemon_sleep_runtime(
         .get(KIND_MACHINE, &machine_id_s)
         .await?
         .ok_or_else(|| DomainError::not_found("machine not found"))?;
-    let mut machine: Machine = serde_json::from_value(m_rec.payload)
-        .map_err(|e| DomainError::internal(e.to_string()))?;
+    let mut machine: Machine =
+        serde_json::from_value(m_rec.payload).map_err(|e| DomainError::internal(e.to_string()))?;
     machine.status = MachineStatus::Sleeping;
     machine.updated_at = now;
     m_rec.state = Some("sleeping".to_owned());
@@ -6690,8 +7059,8 @@ async fn daemon_skill_archive(
         .get(KIND_SKILL, &sid.encode())
         .await?
         .ok_or_else(|| DomainError::not_found("skill not found"))?;
-    let skill: Skill = serde_json::from_value(rec.payload)
-        .map_err(|e| DomainError::internal(e.to_string()))?;
+    let skill: Skill =
+        serde_json::from_value(rec.payload).map_err(|e| DomainError::internal(e.to_string()))?;
 
     let rev_id = if let Some(ref rev_s) = q.revision_id {
         PublicId::parse(IdKind::SkillRevision, rev_s)?
@@ -6762,7 +7131,9 @@ async fn daemon_skill_archive(
             .into_iter()
             .filter(|g| {
                 g.parent_id.as_deref() == Some(machine_id_s.as_str())
-                    || g.payload.get("machine_id").and_then(serde_json::Value::as_str)
+                    || g.payload
+                        .get("machine_id")
+                        .and_then(serde_json::Value::as_str)
                         == Some(machine_id_s.as_str())
                     || g.payload
                         .pointer("/spec/machine_id")
@@ -6997,7 +7368,9 @@ async fn list_budgets(
         .resources
         .list(KIND_BUDGET, Some(&oid.encode()), None, None, false)
         .await?;
-    Ok(Json(serde_json::json!({"budgets": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"budgets": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn create_budget(
@@ -7007,12 +7380,33 @@ async fn create_budget(
     Json(req): Json<CreateBudgetReq>,
 ) -> ApiResult<impl IntoResponse> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
-    let pid = req.project_id.as_deref().map(|s| PublicId::parse(IdKind::Project, s)).transpose()?;
-    let prf = req.agent_profile_id.as_deref().map(|s| PublicId::parse(IdKind::AgentProfile, s)).transpose()?;
-    let aid = req.agent_id.as_deref().map(|s| PublicId::parse(IdKind::Agent, s)).transpose()?;
+    let pid = req
+        .project_id
+        .as_deref()
+        .map(|s| PublicId::parse(IdKind::Project, s))
+        .transpose()?;
+    let prf = req
+        .agent_profile_id
+        .as_deref()
+        .map(|s| PublicId::parse(IdKind::AgentProfile, s))
+        .transpose()?;
+    let aid = req
+        .agent_id
+        .as_deref()
+        .map(|s| PublicId::parse(IdKind::Agent, s))
+        .transpose()?;
     let b = app
         .platform
-        .create_budget(&ctx, oid, req.scope, pid, prf, aid, req.interval, &req.amount_usd)
+        .create_budget(
+            &ctx,
+            oid,
+            req.scope,
+            pid,
+            prf,
+            aid,
+            req.interval,
+            &req.amount_usd,
+        )
         .await?;
     Ok((StatusCode::CREATED, Json(serde_json::json!({"budget": b}))))
 }
@@ -7062,8 +7456,8 @@ async fn patch_budget(
         "budget not found",
     )
     .await?;
-    let mut budget: Budget = serde_json::from_value(rec.payload)
-        .map_err(|e| DomainError::internal(e.to_string()))?;
+    let mut budget: Budget =
+        serde_json::from_value(rec.payload).map_err(|e| DomainError::internal(e.to_string()))?;
     if let Some(ref amt_s) = req.amount_usd {
         budget.amount_usd = parse_positive_usd(amt_s)?;
     }
@@ -7096,7 +7490,10 @@ async fn delete_budget(
         "budget not found",
     )
     .await?;
-    app.deps.resources.soft_delete(KIND_BUDGET, &budget_id).await?;
+    app.deps
+        .resources
+        .soft_delete(KIND_BUDGET, &budget_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -7106,7 +7503,9 @@ async fn get_org_usage(
     Path(org_id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
-    Ok(Json(app.platform.usage_summary(&ctx, oid, None, None).await?))
+    Ok(Json(
+        app.platform.usage_summary(&ctx, oid, None, None).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -7140,7 +7539,11 @@ async fn get_project_usage(
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
-    Ok(Json(app.platform.usage_summary(&ctx, oid, Some(pid), None).await?))
+    Ok(Json(
+        app.platform
+            .usage_summary(&ctx, oid, Some(pid), None)
+            .await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -7167,9 +7570,17 @@ async fn list_cron_triggers(
     let rows = app
         .deps
         .resources
-        .list(KIND_CRON_TRIGGER, Some(&oid.encode()), Some(&pid.encode()), None, false)
+        .list(
+            KIND_CRON_TRIGGER,
+            Some(&oid.encode()),
+            Some(&pid.encode()),
+            None,
+            false,
+        )
         .await?;
-    Ok(Json(serde_json::json!({"cron_triggers": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"cron_triggers": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn create_cron_trigger(
@@ -7193,7 +7604,10 @@ async fn create_cron_trigger(
             req.target,
         )
         .await?;
-    Ok((StatusCode::CREATED, Json(serde_json::json!({"cron_trigger": ct}))))
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"cron_trigger": ct})),
+    ))
 }
 
 async fn get_cron_trigger(
@@ -7246,8 +7660,8 @@ async fn patch_cron_trigger(
         "cron trigger not found",
     )
     .await?;
-    let mut trigger: CronTrigger = serde_json::from_value(rec.payload)
-        .map_err(|e| DomainError::internal(e.to_string()))?;
+    let mut trigger: CronTrigger =
+        serde_json::from_value(rec.payload).map_err(|e| DomainError::internal(e.to_string()))?;
     if let Some(ref name) = req.name {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -7280,9 +7694,20 @@ async fn patch_cron_trigger(
         trigger.last_fired_at,
         &trigger.timezone,
     )?;
-    trigger.next_fire_at = if trigger.enabled { Some(next_fire) } else { None };
+    trigger.next_fire_at = if trigger.enabled {
+        Some(next_fire)
+    } else {
+        None
+    };
     trigger.updated_at = now;
-    rec.state = Some(if trigger.enabled { "enabled" } else { "disabled" }.to_owned());
+    rec.state = Some(
+        if trigger.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        }
+        .to_owned(),
+    );
     rec.payload =
         serde_json::to_value(&trigger).map_err(|e| DomainError::internal(e.to_string()))?;
     rec.updated_at = now;
@@ -7308,7 +7733,10 @@ async fn delete_cron_trigger(
         "cron trigger not found",
     )
     .await?;
-    app.deps.resources.soft_delete(KIND_CRON_TRIGGER, &cid).await?;
+    app.deps
+        .resources
+        .soft_delete(KIND_CRON_TRIGGER, &cid)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -7511,7 +7939,11 @@ async fn run_cron_trigger(
 
     // Durably persist last_fired_at & recomputed next_fire_at across all 3 target branches
     trigger.last_fired_at = Some(now);
-    trigger.next_fire_at = if trigger.enabled { Some(next_fire) } else { None };
+    trigger.next_fire_at = if trigger.enabled {
+        Some(next_fire)
+    } else {
+        None
+    };
     trigger.failure_report = None;
     trigger.updated_at = now;
     rec.payload =
@@ -7543,9 +7975,17 @@ async fn list_event_webhooks(
     let rows = app
         .deps
         .resources
-        .list(KIND_EVENT_WEBHOOK, Some(&oid.encode()), Some(&pid.encode()), None, false)
+        .list(
+            KIND_EVENT_WEBHOOK,
+            Some(&oid.encode()),
+            Some(&pid.encode()),
+            None,
+            false,
+        )
         .await?;
-    Ok(Json(serde_json::json!({"event_webhooks": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"event_webhooks": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn create_event_webhook(
@@ -7556,14 +7996,39 @@ async fn create_event_webhook(
 ) -> ApiResult<impl IntoResponse> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
-    let prf = req.agent_profile_id.as_deref().map(|s| PublicId::parse(IdKind::AgentProfile, s)).transpose()?;
-    let aid = req.agent_id.as_deref().map(|s| PublicId::parse(IdKind::Agent, s)).transpose()?;
-    let sec = req.signing_secret_id.as_deref().map(|s| PublicId::parse(IdKind::Secret, s)).transpose()?;
+    let prf = req
+        .agent_profile_id
+        .as_deref()
+        .map(|s| PublicId::parse(IdKind::AgentProfile, s))
+        .transpose()?;
+    let aid = req
+        .agent_id
+        .as_deref()
+        .map(|s| PublicId::parse(IdKind::Agent, s))
+        .transpose()?;
+    let sec = req
+        .signing_secret_id
+        .as_deref()
+        .map(|s| PublicId::parse(IdKind::Secret, s))
+        .transpose()?;
     let wh = app
         .platform
-        .create_event_webhook(&ctx, oid, pid, req.scope_type, prf, aid, &req.url, req.event_types, sec)
+        .create_event_webhook(
+            &ctx,
+            oid,
+            pid,
+            req.scope_type,
+            prf,
+            aid,
+            &req.url,
+            req.event_types,
+            sec,
+        )
         .await?;
-    Ok((StatusCode::CREATED, Json(serde_json::json!({"event_webhook": wh}))))
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"event_webhook": wh})),
+    ))
 }
 
 async fn get_event_webhook(
@@ -7615,8 +8080,8 @@ async fn patch_event_webhook(
         "event webhook not found",
     )
     .await?;
-    let mut wh: EventWebhook = serde_json::from_value(rec.payload)
-        .map_err(|e| DomainError::internal(e.to_string()))?;
+    let mut wh: EventWebhook =
+        serde_json::from_value(rec.payload).map_err(|e| DomainError::internal(e.to_string()))?;
     if let Some(ref url) = req.url {
         app.deps
             .config
@@ -7671,7 +8136,10 @@ async fn delete_event_webhook(
         "event webhook not found",
     )
     .await?;
-    app.deps.resources.soft_delete(KIND_EVENT_WEBHOOK, &wid).await?;
+    app.deps
+        .resources
+        .soft_delete(KIND_EVENT_WEBHOOK, &wid)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -7706,9 +8174,17 @@ async fn list_project_otel_exporters(
     let rows = app
         .deps
         .resources
-        .list(KIND_OTEL_EXPORTER, Some(&oid.encode()), Some(&pid.encode()), None, false)
+        .list(
+            KIND_OTEL_EXPORTER,
+            Some(&oid.encode()),
+            Some(&pid.encode()),
+            None,
+            false,
+        )
         .await?;
-    Ok(Json(serde_json::json!({"otel_exporters": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"otel_exporters": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn create_otel_exporter(
@@ -7719,7 +8195,11 @@ async fn create_otel_exporter(
 ) -> ApiResult<impl IntoResponse> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
-    let sec = req.credential_secret_id.as_deref().map(|s| PublicId::parse(IdKind::Secret, s)).transpose()?;
+    let sec = req
+        .credential_secret_id
+        .as_deref()
+        .map(|s| PublicId::parse(IdKind::Secret, s))
+        .transpose()?;
     let exp = app
         .platform
         .create_otel_exporter(
@@ -7736,7 +8216,10 @@ async fn create_otel_exporter(
             req.sample_percent,
         )
         .await?;
-    Ok((StatusCode::CREATED, Json(serde_json::json!({"otel_exporter": exp}))))
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"otel_exporter": exp})),
+    ))
 }
 
 async fn get_otel_exporter(
@@ -7793,8 +8276,8 @@ async fn patch_otel_exporter(
         "OTel exporter not found",
     )
     .await?;
-    let mut exp: OtelExporter = serde_json::from_value(rec.payload)
-        .map_err(|e| DomainError::internal(e.to_string()))?;
+    let mut exp: OtelExporter =
+        serde_json::from_value(rec.payload).map_err(|e| DomainError::internal(e.to_string()))?;
     if let Some(ref name) = req.name {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -7866,7 +8349,10 @@ async fn delete_otel_exporter(
         "OTel exporter not found",
     )
     .await?;
-    app.deps.resources.soft_delete(KIND_OTEL_EXPORTER, &eid).await?;
+    app.deps
+        .resources
+        .soft_delete(KIND_OTEL_EXPORTER, &eid)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -7900,9 +8386,17 @@ async fn list_project_integrations(
     let rows = app
         .deps
         .resources
-        .list(KIND_INTEGRATION, Some(&oid.encode()), Some(&pid.encode()), None, false)
+        .list(
+            KIND_INTEGRATION,
+            Some(&oid.encode()),
+            Some(&pid.encode()),
+            None,
+            false,
+        )
         .await?;
-    Ok(Json(serde_json::json!({"integrations": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"integrations": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn create_integration(
@@ -7917,7 +8411,10 @@ async fn create_integration(
         .platform
         .create_integration(&ctx, oid, pid, &req.name, req.kind, req.settings)
         .await?;
-    Ok((StatusCode::CREATED, Json(serde_json::json!({"integration": itg}))))
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"integration": itg})),
+    ))
 }
 
 async fn get_integration(
@@ -7986,8 +8483,8 @@ async fn update_integration(
         "integration not found",
     )
     .await?;
-    let mut itg: Integration = serde_json::from_value(rec.payload)
-        .map_err(|e| DomainError::internal(e.to_string()))?;
+    let mut itg: Integration =
+        serde_json::from_value(rec.payload).map_err(|e| DomainError::internal(e.to_string()))?;
     if let Some(ref name) = req.name {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -8045,7 +8542,10 @@ async fn delete_integration(
         "integration not found",
     )
     .await?;
-    app.deps.resources.soft_delete(KIND_INTEGRATION, &iid).await?;
+    app.deps
+        .resources
+        .soft_delete(KIND_INTEGRATION, &iid)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -8069,9 +8569,17 @@ async fn list_integration_subscriptions(
     let rows = app
         .deps
         .resources
-        .list(KIND_INTEGRATION_SUB, Some(&oid.encode()), Some(&pid.encode()), Some(&iid), false)
+        .list(
+            KIND_INTEGRATION_SUB,
+            Some(&oid.encode()),
+            Some(&pid.encode()),
+            Some(&iid),
+            false,
+        )
         .await?;
-    Ok(Json(serde_json::json!({"subscriptions": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"subscriptions": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn create_integration_subscription(
@@ -8083,8 +8591,16 @@ async fn create_integration_subscription(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     let int_id = PublicId::parse(IdKind::Integration, &iid)?;
-    let aid = req.agent_id.as_deref().map(|s| PublicId::parse(IdKind::Agent, s)).transpose()?;
-    let prf = req.agent_profile_id.as_deref().map(|s| PublicId::parse(IdKind::AgentProfile, s)).transpose()?;
+    let aid = req
+        .agent_id
+        .as_deref()
+        .map(|s| PublicId::parse(IdKind::Agent, s))
+        .transpose()?;
+    let prf = req
+        .agent_profile_id
+        .as_deref()
+        .map(|s| PublicId::parse(IdKind::AgentProfile, s))
+        .transpose()?;
     let sub = app
         .platform
         .create_integration_subscription(
@@ -8099,7 +8615,10 @@ async fn create_integration_subscription(
             req.conversation_key,
         )
         .await?;
-    Ok((StatusCode::CREATED, Json(serde_json::json!({"subscription": sub}))))
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"subscription": sub})),
+    ))
 }
 
 async fn get_integration_subscription(
@@ -8141,7 +8660,10 @@ async fn delete_integration_subscription(
         "subscription not found",
     )
     .await?;
-    app.deps.resources.hard_delete(KIND_INTEGRATION_SUB, &sid).await?;
+    app.deps
+        .resources
+        .hard_delete(KIND_INTEGRATION_SUB, &sid)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -8184,8 +8706,8 @@ async fn setup_integration_inner(
         "integration not found",
     )
     .await?;
-    let existing: Integration = serde_json::from_value(rec.payload)
-        .map_err(|e| DomainError::internal(e.to_string()))?;
+    let existing: Integration =
+        serde_json::from_value(rec.payload).map_err(|e| DomainError::internal(e.to_string()))?;
 
     if let Some(exp) = expected_kind
         && existing.kind != exp
@@ -8239,7 +8761,9 @@ async fn setup_integration_inner(
             _ if creds.contains_key("access_token") => SecretKind::OauthTokenSet,
             _ => SecretKind::Generic,
         };
-        let payload = if sec_kind == SecretKind::Generic && !(creds.len() == 1 && creds.contains_key("value")) {
+        let payload = if sec_kind == SecretKind::Generic
+            && !(creds.len() == 1 && creds.contains_key("value"))
+        {
             let mut wrapped = BTreeMap::new();
             wrapped.insert(
                 "value".to_owned(),
@@ -8394,8 +8918,8 @@ async fn list_github_repositories(
         "integration not found",
     )
     .await?;
-    let itg: Integration = serde_json::from_value(rec.payload)
-        .map_err(|e| DomainError::internal(e.to_string()))?;
+    let itg: Integration =
+        serde_json::from_value(rec.payload).map_err(|e| DomainError::internal(e.to_string()))?;
     if itg.kind != IntegrationKind::GithubPr {
         return Err(ApiError(DomainError::validation(
             "integration is not a GitHub integration",
@@ -8467,7 +8991,11 @@ async fn list_github_repositories(
     }
 
     // Fallback to persisted granted repositories on connected integration
-    if let Some(repos) = itg.settings.get("repositories").and_then(serde_json::Value::as_array) {
+    if let Some(repos) = itg
+        .settings
+        .get("repositories")
+        .and_then(serde_json::Value::as_array)
+    {
         return Ok(Json(serde_json::json!({
             "integration_id": int_id.encode(),
             "repositories": repos,
@@ -8528,7 +9056,9 @@ fn verify_github_hmac(headers: &HeaderMap, body: &[u8], secret: &str) -> DomainR
     mac.update(body);
     let expected = mac.finalize().into_bytes();
     if !bool::from(expected.as_slice().ct_eq(&provided)) {
-        return Err(DomainError::unauthorized("invalid GitHub webhook signature"));
+        return Err(DomainError::unauthorized(
+            "invalid GitHub webhook signature",
+        ));
     }
     Ok(())
 }
@@ -9024,7 +9554,9 @@ async fn slack_events_webhook(
         .await?;
     }
 
-    Ok(Json(serde_json::json!({"ok": true, "dispatched": dispatched})))
+    Ok(Json(
+        serde_json::json!({"ok": true, "dispatched": dispatched}),
+    ))
 }
 
 async fn slack_actions_webhook(
@@ -9069,11 +9601,7 @@ async fn slack_actions_webhook(
                 .and_then(serde_json::Value::as_str)
         })
         .or_else(|| action_id.split(':').find(|p| p.starts_with("int_")))
-        .or_else(|| {
-            action_value
-                .starts_with("int_")
-                .then_some(action_value)
-        });
+        .or_else(|| action_value.starts_with("int_").then_some(action_value));
 
     if let Some(int_str) = candidate_int_id
         && let Ok(int_id) = PublicId::parse(IdKind::AgentInteraction, int_str)
@@ -9148,7 +9676,9 @@ async fn slack_actions_webhook(
     )
     .await?;
 
-    Ok(Json(serde_json::json!({"ok": true, "dispatched": dispatched})))
+    Ok(Json(
+        serde_json::json!({"ok": true, "dispatched": dispatched}),
+    ))
 }
 
 async fn discord_interactions_webhook(
@@ -9264,12 +9794,7 @@ async fn discord_interactions_webhook(
         .and_then(serde_json::Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| {
-            format!(
-                "discord:sha256:{}",
-                hex::encode(Sha256::digest(&raw_body))
-            )
-        });
+        .unwrap_or_else(|| format!("discord:sha256:{}", hex::encode(Sha256::digest(&raw_body))));
     let channel_id = body
         .get("channel_id")
         .and_then(serde_json::Value::as_str)
@@ -9451,9 +9976,17 @@ async fn list_eval_suites(
     let rows = app
         .deps
         .resources
-        .list(KIND_EVAL_SUITE, Some(&oid.encode()), Some(&pid.encode()), None, false)
+        .list(
+            KIND_EVAL_SUITE,
+            Some(&oid.encode()),
+            Some(&pid.encode()),
+            None,
+            false,
+        )
         .await?;
-    Ok(Json(serde_json::json!({"eval_suites": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"eval_suites": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn create_eval_suite(
@@ -9478,7 +10011,10 @@ async fn create_eval_suite(
             req.pass_threshold_pct,
         )
         .await?;
-    Ok((StatusCode::CREATED, Json(serde_json::json!({"eval_suite": suite}))))
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"eval_suite": suite})),
+    ))
 }
 
 #[derive(Deserialize, Default)]
@@ -9498,9 +10034,17 @@ async fn list_eval_runs(
     let rows = app
         .deps
         .resources
-        .list(KIND_EVAL_RUN, Some(&oid.encode()), Some(&pid.encode()), Some(&suite_id), false)
+        .list(
+            KIND_EVAL_RUN,
+            Some(&oid.encode()),
+            Some(&pid.encode()),
+            Some(&suite_id),
+            false,
+        )
         .await?;
-    Ok(Json(serde_json::json!({"eval_runs": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"eval_runs": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn run_eval_suite(
@@ -9534,7 +10078,10 @@ async fn run_eval_suite(
         .eval_learning
         .run_eval_suite(&ctx, sid, override_cid, req.sandbox_mode)
         .await?;
-    Ok((StatusCode::CREATED, Json(serde_json::json!({"eval_run": run}))))
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"eval_run": run})),
+    ))
 }
 
 async fn get_eval_run(
@@ -9577,9 +10124,17 @@ async fn list_learning_cycles(
     let rows = app
         .deps
         .resources
-        .list(KIND_LEARNING_CYCLE, Some(&oid.encode()), Some(&pid.encode()), None, false)
+        .list(
+            KIND_LEARNING_CYCLE,
+            Some(&oid.encode()),
+            Some(&pid.encode()),
+            None,
+            false,
+        )
         .await?;
-    Ok(Json(serde_json::json!({"learning_cycles": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    Ok(Json(
+        serde_json::json!({"learning_cycles": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+    ))
 }
 
 async fn run_learning_cycle(
@@ -9605,7 +10160,10 @@ async fn run_learning_cycle(
         .eval_learning
         .run_recursive_learning_cycle(&ctx, req.eval_suite_id, req.policy, req.sandbox_mode)
         .await?;
-    Ok((StatusCode::CREATED, Json(serde_json::json!({"learning_cycle": cycle}))))
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({"learning_cycle": cycle})),
+    ))
 }
 
 async fn get_learning_cycle(
@@ -9738,5 +10296,8 @@ async fn run_swarm(
             req.sandbox_mode,
         )
         .await?;
-    Ok((StatusCode::CREATED, Json(serde_json::json!({ "report": report }))))
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "report": report })),
+    ))
 }

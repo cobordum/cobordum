@@ -120,12 +120,17 @@ mod tests {
 
     #[test]
     fn memory_path_and_cas_rules() {
-        assert_eq!(validate_memory_path("/a/b/c/d/file.md").unwrap(), "a/b/c/d/file.md");
+        assert_eq!(
+            validate_memory_path("/a/b/c/d/file.md").unwrap(),
+            "a/b/c/d/file.md"
+        );
         assert!(validate_memory_path("a/b/c/d/e/too-deep.md").is_err());
         assert!(validate_memory_path("../escape.txt").is_err());
         assert!(check_memory_write_cas(None, Some("sha256:abc"), "sha256:def").is_err());
         assert!(check_memory_write_cas(Some("sha256:abc"), None, "sha256:def").is_err());
         assert!(!check_memory_write_cas(Some("sha256:abc"), None, "sha256:abc").unwrap());
-        assert!(check_memory_write_cas(Some("sha256:abc"), Some("sha256:abc"), "sha256:def").unwrap());
+        assert!(
+            check_memory_write_cas(Some("sha256:abc"), Some("sha256:abc"), "sha256:def").unwrap()
+        );
     }
 }

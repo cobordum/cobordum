@@ -75,7 +75,11 @@ pub fn validate_cron_schedule(expr: &str, timezone: &str) -> DomainResult<(Sched
     Ok((schedule, tz))
 }
 
-pub fn next_fire_utc(expr: &str, timezone: &str, after: DateTime<Utc>) -> DomainResult<DateTime<Utc>> {
+pub fn next_fire_utc(
+    expr: &str,
+    timezone: &str,
+    after: DateTime<Utc>,
+) -> DomainResult<DateTime<Utc>> {
     let (schedule, tz) = validate_cron_schedule(expr, timezone)?;
     let local_after = after.with_timezone(&tz);
     let next = schedule
@@ -133,5 +137,9 @@ pub fn render_cron_template(
 }
 
 pub fn cron_idempotency_key(trigger_id: PublicId, due_at: DateTime<Utc>) -> String {
-    format!("cron_trigger:{}:{}", trigger_id.encode(), due_at.to_rfc3339())
+    format!(
+        "cron_trigger:{}:{}",
+        trigger_id.encode(),
+        due_at.to_rfc3339()
+    )
 }

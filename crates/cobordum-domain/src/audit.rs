@@ -214,10 +214,9 @@ pub fn ensure_valid_audit_chain(entries: &[AuditEntry]) -> DomainResult<AuditCha
     if res.valid {
         Ok(res)
     } else {
-        Err(DomainError::internal(
-            res.failure_reason
-                .unwrap_or_else(|| "audit chain verification failed".to_owned()),
-        ))
+        Err(DomainError::internal(res.failure_reason.unwrap_or_else(
+            || "audit chain verification failed".to_owned(),
+        )))
     }
 }
 

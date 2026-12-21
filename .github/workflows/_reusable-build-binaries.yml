@@ -1,0 +1,351 @@
+name: "Reusable Multi-OS Binary Build, Package & Smoke Evidence"
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: "Release version label (e.g. 0.1.0 or 0.1.0-edge.<sha>)"
+        required: true
+        type: string
+      artifact-prefix:
+        description: "Prefix for uploaded evidence artifacts"
+        required: false
+        type: string
+        default: "evidence"
+      upload-release-assets:
+        description: "Whether to upload release archives & raw daemon installers"
+        required: false
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  build-linux-gnu:
+    name: "Binary (${{ matrix.target }})"
+    runs-on: ${{ matrix.runner }}
+    # Build inside digest-pinned Debian 12 Bookworm container so glibc floor stays <= 2.36
+    container:
+      image: rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.1"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install python3 inside Bookworm builder
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends python3 ca-certificates
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          skip-toolchain-install: "true"
+          cache-key: "release-${{ matrix.target }}"
+
+      - name: Build release binaries
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src"
+          cargo build --release --locked --target "${TARGET_TRIPLE}" \
+            --bin cobordum --bin cobordum-daemon
+
+      - name: Package release archive & checksums
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          python3 scripts/ci/package_release.py package \
+            --target "${TARGET_TRIPLE}" \
+            --version "${RELEASE_VERSION}" \
+            --cobordum-bin "target/${TARGET_TRIPLE}/release/cobordum" \
+            --daemon-bin "target/${TARGET_TRIPLE}/release/cobordum-daemon" \
+            --out-dir "dist/${TARGET_TRIPLE}"
+
+      - name: Run binary smoke & evidence verification on extracted archive
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          python3 scripts/ci/collect_binary_smoke.py \
+            --output "target/evidence/suites/binary-${TARGET_TRIPLE}.json" \
+            --target "${TARGET_TRIPLE}" \
+            --archive "dist/${TARGET_TRIPLE}/cobordum-${RELEASE_VERSION}-${TARGET_TRIPLE}.tar.gz" \
+            --git-sha "${GITHUB_SHA}" \
+            --git-ref "${GITHUB_REF}" \
+            --workflow-run-id "${GITHUB_RUN_ID}"
+
+      - name: Upload binary evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-suite-binary-${{ matrix.target }}
+          path: target/evidence/suites/binary-${{ matrix.target }}.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload release assets
+        if: inputs.upload-release-assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets-${{ matrix.target }}
+          path: dist/${{ matrix.target }}/*
+          retention-days: 14
+
+  build-linux-musl:
+    name: "Binary (${{ matrix.target }})"
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            cc_env: CC_x86_64_unknown_linux_musl
+            linker_env: CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            cc_env: CC_aarch64_unknown_linux_musl
+            linker_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install musl-tools & link native Linux kernel UAPI headers for ring
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools linux-libc-dev
+          ARCH="$(uname -m)"
+          sudo ln -sfn /usr/include/linux "/usr/include/${ARCH}-linux-musl/linux"
+          sudo ln -sfn /usr/include/asm-generic "/usr/include/${ARCH}-linux-musl/asm-generic"
+          sudo ln -sfn "/usr/include/${ARCH}-linux-gnu/asm" "/usr/include/${ARCH}-linux-musl/asm"
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: ${{ matrix.target }}
+          cache-key: "release-${{ matrix.target }}"
+
+      - name: Build static musl release binaries
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          CC_ENV_NAME: ${{ matrix.cc_env }}
+          LINKER_ENV_NAME: ${{ matrix.linker_env }}
+        run: |
+          set -euo pipefail
+          export "${CC_ENV_NAME}=musl-gcc"
+          export "${LINKER_ENV_NAME}=musl-gcc"
+          export RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,stack-size=2097152 --remap-path-prefix=${GITHUB_WORKSPACE}=/src"
+          cargo build --release --locked --target "${TARGET_TRIPLE}" \
+            --bin cobordum --bin cobordum-daemon
+
+      - name: Package release archive & raw daemon installer binary
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          python3 scripts/ci/package_release.py package \
+            --target "${TARGET_TRIPLE}" \
+            --version "${RELEASE_VERSION}" \
+            --cobordum-bin "target/${TARGET_TRIPLE}/release/cobordum" \
+            --daemon-bin "target/${TARGET_TRIPLE}/release/cobordum-daemon" \
+            --out-dir "dist/${TARGET_TRIPLE}"
+
+      - name: Run static musl binary smoke & ELF static verification
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          python3 scripts/ci/collect_binary_smoke.py \
+            --output "target/evidence/suites/binary-${TARGET_TRIPLE}.json" \
+            --target "${TARGET_TRIPLE}" \
+            --archive "dist/${TARGET_TRIPLE}/cobordum-${RELEASE_VERSION}-${TARGET_TRIPLE}.tar.gz" \
+            --git-sha "${GITHUB_SHA}" \
+            --git-ref "${GITHUB_REF}" \
+            --workflow-run-id "${GITHUB_RUN_ID}"
+
+      - name: Upload binary evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-suite-binary-${{ matrix.target }}
+          path: target/evidence/suites/binary-${{ matrix.target }}.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload release assets
+        if: inputs.upload-release-assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets-${{ matrix.target }}
+          path: dist/${{ matrix.target }}/*
+          retention-days: 14
+
+  build-macos:
+    name: "Binary (macos arm64 + x86_64)"
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ensure Rosetta 2 is available for x86_64-apple-darwin smoke verification
+        run: |
+          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: "aarch64-apple-darwin,x86_64-apple-darwin"
+          cache-key: "release-macos-universal"
+
+      - name: Build, package & smoke-test aarch64-apple-darwin and x86_64-apple-darwin
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          for TARGET_TRIPLE in aarch64-apple-darwin x86_64-apple-darwin; do
+            if [[ "${TARGET_TRIPLE}" == "aarch64-apple-darwin" ]]; then
+              export MACOSX_DEPLOYMENT_TARGET="11.0"
+            else
+              export MACOSX_DEPLOYMENT_TARGET="10.15"
+            fi
+            export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src"
+            cargo build --release --locked --target "${TARGET_TRIPLE}" \
+              --bin cobordum --bin cobordum-daemon
+
+            python3 scripts/ci/package_release.py package \
+              --target "${TARGET_TRIPLE}" \
+              --version "${RELEASE_VERSION}" \
+              --cobordum-bin "target/${TARGET_TRIPLE}/release/cobordum" \
+              --daemon-bin "target/${TARGET_TRIPLE}/release/cobordum-daemon" \
+              --out-dir "dist/${TARGET_TRIPLE}"
+
+            python3 scripts/ci/collect_binary_smoke.py \
+              --output "target/evidence/suites/binary-${TARGET_TRIPLE}.json" \
+              --target "${TARGET_TRIPLE}" \
+              --archive "dist/${TARGET_TRIPLE}/cobordum-${RELEASE_VERSION}-${TARGET_TRIPLE}.tar.gz" \
+              --git-sha "${GITHUB_SHA}" \
+              --git-ref "${GITHUB_REF}" \
+              --workflow-run-id "${GITHUB_RUN_ID}"
+          done
+
+      - name: Upload macOS arm64 binary evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-suite-binary-aarch64-apple-darwin
+          path: target/evidence/suites/binary-aarch64-apple-darwin.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload macOS x86_64 binary evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-suite-binary-x86_64-apple-darwin
+          path: target/evidence/suites/binary-x86_64-apple-darwin.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      # Upload each macOS target from its own single directory so download-artifact --merge-multiple lands flat!
+      - name: Upload macOS arm64 release assets (flat)
+        if: inputs.upload-release-assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets-aarch64-apple-darwin
+          path: dist/aarch64-apple-darwin/*
+          retention-days: 14
+
+      - name: Upload macOS x86_64 release assets (flat)
+        if: inputs.upload-release-assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets-x86_64-apple-darwin
+          path: dist/x86_64-apple-darwin/*
+          retention-days: 14
+
+  build-windows:
+    name: "Binary (x86_64-pc-windows-msvc)"
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: "x86_64-pc-windows-msvc"
+          cache-key: "release-windows-x64"
+
+      - name: Build Windows release binaries
+        shell: bash
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc \
+            --bin cobordum --bin cobordum-daemon
+
+      - name: Package Windows release zip & checksum
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          python scripts/ci/package_release.py package \
+            --target x86_64-pc-windows-msvc \
+            --version "${RELEASE_VERSION}" \
+            --cobordum-bin "target/x86_64-pc-windows-msvc/release/cobordum.exe" \
+            --daemon-bin "target/x86_64-pc-windows-msvc/release/cobordum-daemon.exe" \
+            --out-dir "dist/x86_64-pc-windows-msvc"
+
+      - name: Run Windows binary smoke & evidence verification
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          python scripts/ci/collect_binary_smoke.py \
+            --output "target/evidence/suites/binary-x86_64-pc-windows-msvc.json" \
+            --target x86_64-pc-windows-msvc \
+            --archive "dist/x86_64-pc-windows-msvc/cobordum-${RELEASE_VERSION}-x86_64-pc-windows-msvc.zip" \
+            --git-sha "${GITHUB_SHA}" \
+            --git-ref "${GITHUB_REF}" \
+            --workflow-run-id "${GITHUB_RUN_ID}"
+
+      - name: Upload Windows binary evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-suite-binary-x86_64-pc-windows-msvc
+          path: target/evidence/suites/binary-x86_64-pc-windows-msvc.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload Windows release assets
+        if: inputs.upload-release-assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets-x86_64-pc-windows-msvc
+          path: dist/x86_64-pc-windows-msvc/*
+          retention-days: 14

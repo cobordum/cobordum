@@ -366,17 +366,32 @@ mod tests {
     #[test]
     fn last_owner_cannot_be_demoted_or_removed() {
         assert!(
-            validate_membership_change(OrgRole::Owner, Some(OrgRole::Owner), Some(OrgRole::Admin), 1)
-                .is_err()
+            validate_membership_change(
+                OrgRole::Owner,
+                Some(OrgRole::Owner),
+                Some(OrgRole::Admin),
+                1
+            )
+            .is_err()
         );
         assert!(validate_membership_change(OrgRole::Owner, Some(OrgRole::Owner), None, 1).is_err());
         assert!(
-            validate_membership_change(OrgRole::Owner, Some(OrgRole::Owner), Some(OrgRole::Admin), 2)
-                .is_ok()
+            validate_membership_change(
+                OrgRole::Owner,
+                Some(OrgRole::Owner),
+                Some(OrgRole::Admin),
+                2
+            )
+            .is_ok()
         );
         assert!(
-            validate_membership_change(OrgRole::Admin, Some(OrgRole::Member), Some(OrgRole::Owner), 2)
-                .is_err()
+            validate_membership_change(
+                OrgRole::Admin,
+                Some(OrgRole::Member),
+                Some(OrgRole::Owner),
+                2
+            )
+            .is_err()
         );
     }
 }

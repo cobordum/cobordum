@@ -377,7 +377,10 @@ pub fn evaluate_contract(
     match permission_mode {
         ToolPermissionMode::AlwaysDeny => {
             return ContractVerdict::Deny {
-                reason: format!("tool '{}' is blocked by always_deny policy", intent.tool_name),
+                reason: format!(
+                    "tool '{}' is blocked by always_deny policy",
+                    intent.tool_name
+                ),
                 contract_digest,
             };
         }
@@ -657,7 +660,11 @@ mod tests {
 
     #[test]
     fn taint_lattice_join_is_strictly_monotonic_and_untrusted_absorbing() {
-        let levels = [TaintLevel::Trusted, TaintLevel::Internal, TaintLevel::Untrusted];
+        let levels = [
+            TaintLevel::Trusted,
+            TaintLevel::Internal,
+            TaintLevel::Untrusted,
+        ];
         assert!(TaintLevel::Trusted < TaintLevel::Internal);
         assert!(TaintLevel::Internal < TaintLevel::Untrusted);
 
@@ -681,7 +688,10 @@ mod tests {
 
                 for &c in &levels {
                     // Associativity
-                    assert_eq!(join_taint(join_taint(a, b), c), join_taint(a, join_taint(b, c)));
+                    assert_eq!(
+                        join_taint(join_taint(a, b), c),
+                        join_taint(a, join_taint(b, c))
+                    );
                 }
             }
         }

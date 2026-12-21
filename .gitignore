@@ -9,3 +9,5 @@
 .env.local
 .DS_Store
 formal/evidence.json
+__pycache__/
+*.py[cod]

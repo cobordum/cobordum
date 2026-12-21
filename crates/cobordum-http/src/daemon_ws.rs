@@ -208,9 +208,7 @@ async fn load_owned_process(
     let proc: ProcessRecord = serde_json::from_value(rec.payload.clone())
         .map_err(|_| DomainError::validation("corrupt process record"))?;
     if proc.machine_id != machine_id {
-        return Err(DomainError::forbidden(
-            "process belongs to another machine",
-        ));
+        return Err(DomainError::forbidden("process belongs to another machine"));
     }
     Ok((rec, proc))
 }
@@ -241,9 +239,7 @@ async fn load_owned_non_terminal_tool_call(
         .ok_or_else(|| DomainError::not_found("tool call not found"))?;
     let tc: ToolCallRecord = serde_json::from_value(tc_rec.payload.clone())
         .map_err(|_| DomainError::validation("corrupt tool call record"))?;
-    if tc.org_id != proc.org_id
-        || tc.project_id != proc.project_id
-        || tc.agent_id != proc.agent_id
+    if tc.org_id != proc.org_id || tc.project_id != proc.project_id || tc.agent_id != proc.agent_id
     {
         return Err(DomainError::forbidden(
             "tool call belongs to another tenant or agent",
@@ -626,7 +622,12 @@ async fn handle_heartbeat(
         });
     if let Err(err) = app
         .platform
-        .heartbeat_daemon_runtime(ctx, machine_id, daemon_instance_id, observed_platform.clone())
+        .heartbeat_daemon_runtime(
+            ctx,
+            machine_id,
+            daemon_instance_id,
+            observed_platform.clone(),
+        )
         .await
     {
         tracing::warn!(
@@ -779,7 +780,9 @@ async fn handle_process_report(
     let final_output = proc.output_buffer.clone();
 
     // Validate linked tool call BEFORE persisting process update so rejected reports are atomic
-    let linked_tc = if let Some(tc_str) = event.get("tool_call_id").and_then(serde_json::Value::as_str)
+    let linked_tc = if let Some(tc_str) = event
+        .get("tool_call_id")
+        .and_then(serde_json::Value::as_str)
     {
         let tc_id = PublicId::parse(IdKind::ToolCall, tc_str)?;
         Some(load_owned_non_terminal_tool_call(app, &rec, &proc, tc_id).await?)
@@ -978,12 +981,14 @@ async fn handle_tool_call_report(
         };
         tc.state = next_tc_state;
         if next_tc_state == ToolCallState::Completed {
-            tc.outcome = Some(match outcome.unwrap_or(state).to_ascii_lowercase().as_str() {
-                "succeeded" | "ok" | "completed" => ToolCallOutcome::Succeeded,
-                "canceled" | "cancelled" => ToolCallOutcome::Canceled,
-                "denied" => ToolCallOutcome::Denied,
-                _ => ToolCallOutcome::Failed,
-            });
+            tc.outcome = Some(
+                match outcome.unwrap_or(state).to_ascii_lowercase().as_str() {
+                    "succeeded" | "ok" | "completed" => ToolCallOutcome::Succeeded,
+                    "canceled" | "cancelled" => ToolCallOutcome::Canceled,
+                    "denied" => ToolCallOutcome::Denied,
+                    _ => ToolCallOutcome::Failed,
+                },
+            );
             tc.completed_at = Some(now);
             if let Some(val) = content {
                 tc.structured_data = Some(val.clone());

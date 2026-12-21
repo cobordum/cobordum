@@ -149,7 +149,10 @@ pub fn verify_no_permission_weakening(
                 (
                     ToolPermissionMode::AlwaysDeny,
                     ToolPermissionMode::AlwaysAsk | ToolPermissionMode::AlwaysAllow
-                ) | (ToolPermissionMode::AlwaysAsk, ToolPermissionMode::AlwaysAllow)
+                ) | (
+                    ToolPermissionMode::AlwaysAsk,
+                    ToolPermissionMode::AlwaysAllow
+                )
             );
             if weakened {
                 return Err(DomainError::contract_violation(format!(

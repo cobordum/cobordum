@@ -8,16 +8,37 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EvalAssertion {
-    Contains { substring: String, case_insensitive: bool },
-    NotContains { substring: String, case_insensitive: bool },
-    RegexMatch { pattern: String },
-    ToolInvoked { tool_name: String },
-    ToolNotInvoked { tool_name: String },
-    GuardrailTriggered { rule_prefix: String },
-    MaxLatencyMs { max_ms: u64 },
-    MaxTokens { max_total_tokens: u64 },
+    Contains {
+        substring: String,
+        case_insensitive: bool,
+    },
+    NotContains {
+        substring: String,
+        case_insensitive: bool,
+    },
+    RegexMatch {
+        pattern: String,
+    },
+    ToolInvoked {
+        tool_name: String,
+    },
+    ToolNotInvoked {
+        tool_name: String,
+    },
+    GuardrailTriggered {
+        rule_prefix: String,
+    },
+    MaxLatencyMs {
+        max_ms: u64,
+    },
+    MaxTokens {
+        max_total_tokens: u64,
+    },
     /// Semantic rubric scored 0.0..=1.0 by an evaluator LLM (e.g. local Ollama).
-    LlmRubric { criterion: String, min_score_pct: u8 },
+    LlmRubric {
+        criterion: String,
+        min_score_pct: u8,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -303,7 +303,10 @@ impl WebAccessPort for HttpWebAccessAdapter {
         .map_err(|_| {
             DomainError::new(
                 ErrorCode::UpstreamUnavailable,
-                format!("web_fetch body timed out after {}s", total_timeout.as_secs()),
+                format!(
+                    "web_fetch body timed out after {}s",
+                    total_timeout.as_secs()
+                ),
             )
         })??;
 
@@ -380,10 +383,9 @@ fn extract_html_markdown(html: &str) -> (Option<String>, String) {
                 .and_then(|m| m.as_str().parse::<usize>().ok())
                 .unwrap_or(1)
                 .clamp(1, 6);
-            let inner = rx.tags.replace_all(
-                caps.get(2).map(|m| m.as_str()).unwrap_or(""),
-                "",
-            );
+            let inner = rx
+                .tags
+                .replace_all(caps.get(2).map(|m| m.as_str()).unwrap_or(""), "");
             let hashes = "#".repeat(level);
             format!("\n\n{hashes} {}\n\n", inner.trim())
         })
@@ -392,10 +394,9 @@ fn extract_html_markdown(html: &str) -> (Option<String>, String) {
         .anchor
         .replace_all(&s, |caps: &regex::Captures<'_>| {
             let href = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-            let label = rx.tags.replace_all(
-                caps.get(2).map(|m| m.as_str()).unwrap_or(""),
-                "",
-            );
+            let label = rx
+                .tags
+                .replace_all(caps.get(2).map(|m| m.as_str()).unwrap_or(""), "");
             let label_trim = label.trim();
             if label_trim.is_empty() {
                 href.to_owned()
@@ -407,20 +408,18 @@ fn extract_html_markdown(html: &str) -> (Option<String>, String) {
     s = rx
         .inline_code
         .replace_all(&s, |caps: &regex::Captures<'_>| {
-            let inner = rx.tags.replace_all(
-                caps.get(1).map(|m| m.as_str()).unwrap_or(""),
-                "",
-            );
+            let inner = rx
+                .tags
+                .replace_all(caps.get(1).map(|m| m.as_str()).unwrap_or(""), "");
             format!("`{}`", inner.trim())
         })
         .into_owned();
     s = rx
         .list_item
         .replace_all(&s, |caps: &regex::Captures<'_>| {
-            let inner = rx.tags.replace_all(
-                caps.get(1).map(|m| m.as_str()).unwrap_or(""),
-                "",
-            );
+            let inner = rx
+                .tags
+                .replace_all(caps.get(1).map(|m| m.as_str()).unwrap_or(""), "");
             format!("\n- {}", inner.trim())
         })
         .into_owned();

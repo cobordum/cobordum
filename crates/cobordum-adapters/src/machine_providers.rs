@@ -105,7 +105,11 @@ impl UnifiedMachinePoolProvider {
         }
     }
 
-    fn validated_base(&self, provider: SandboxProviderKind, cfg: &serde_json::Value) -> DomainResult<String> {
+    fn validated_base(
+        &self,
+        provider: SandboxProviderKind,
+        cfg: &serde_json::Value,
+    ) -> DomainResult<String> {
         let endpoint = Self::default_endpoint(provider, cfg);
         self.ssrf
             .validate_endpoint_url(&endpoint, "machine_pool_provider")?;
@@ -297,11 +301,11 @@ impl UnifiedMachinePoolProvider {
             map.insert(k.clone(), v.clone());
         }
         // Always inject daemon credentials and control plane URL into every provisioned sandbox.
-        map.insert("COBORDUM_MACHINE_TOKEN".to_owned(), req.daemon_token.clone());
         map.insert(
-            "COBORDUM_API_URL".to_owned(),
-            req.control_plane_url.clone(),
+            "COBORDUM_MACHINE_TOKEN".to_owned(),
+            req.daemon_token.clone(),
         );
+        map.insert("COBORDUM_API_URL".to_owned(), req.control_plane_url.clone());
         map
     }
 
@@ -356,7 +360,10 @@ impl UnifiedMachinePoolProvider {
         Ok(())
     }
 
-    fn parse_runtime_state(provider: SandboxProviderKind, body: &serde_json::Value) -> ProviderRuntimeState {
+    fn parse_runtime_state(
+        provider: SandboxProviderKind,
+        body: &serde_json::Value,
+    ) -> ProviderRuntimeState {
         if provider == SandboxProviderKind::Docker
             && let Some(state_obj) = body.get("State")
         {
@@ -370,11 +377,7 @@ impl UnifiedMachinePoolProvider {
             {
                 return ProviderRuntimeState::Running;
             }
-            if state_obj
-                .get("Paused")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-            {
+            if state_obj.get("Paused").and_then(serde_json::Value::as_bool) == Some(true) {
                 return ProviderRuntimeState::Inactive;
             }
             if state_obj.get("Dead").and_then(serde_json::Value::as_bool) == Some(true) {
@@ -402,7 +405,10 @@ impl UnifiedMachinePoolProvider {
             None => {
                 // E2B `GET /sandboxes/{id}` returns active sandbox metadata without always including a `state` key.
                 if provider == SandboxProviderKind::E2b
-                    && body.get("sandboxID").and_then(serde_json::Value::as_str).is_some()
+                    && body
+                        .get("sandboxID")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some()
                 {
                     ProviderRuntimeState::Running
                 } else {
@@ -809,7 +815,9 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
             )
         })?;
         let status = resp.status();
-        if status.is_success() || (provider == SandboxProviderKind::Docker && status == StatusCode::NOT_MODIFIED) {
+        if status.is_success()
+            || (provider == SandboxProviderKind::Docker && status == StatusCode::NOT_MODIFIED)
+        {
             let _ = crate::ssrf_http::read_bounded_response(resp, 64 * 1024).await;
             return Ok(());
         }
@@ -909,29 +917,47 @@ impl TokioLocalExecAdapter {
         cwd: Option<&str>,
         timeout_secs: u64,
     ) -> DomainResult<(i32, String)> {
-        let bin = match shell {
-            "bash" => "bash",
-            "zsh" => "zsh",
-            _ => "/bin/sh",
-        };
-        let parent_dir = std::env::temp_dir().join("cobordum-exec");
+        let parent_dir = std::env::temp_dir().join(format!("cobordum-exec-{}", std::process::id()));
+        if let Ok(meta) = std::fs::symlink_metadata(&parent_dir)
+            && (meta.file_type().is_symlink() || !meta.is_dir())
+        {
+            return Err(DomainError::internal(
+                "refusing symlink or non-directory exec parent path",
+            ));
+        }
         tokio::fs::create_dir_all(&parent_dir)
             .await
             .map_err(|e| DomainError::internal(format!("failed creating exec parent dir: {e}")))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&parent_dir, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(&parent_dir, std::fs::Permissions::from_mode(0o700)).map_err(
+                |e| DomainError::internal(format!("failed restricting exec parent dir perms: {e}")),
+            )?;
         }
 
         let isolated_dir = parent_dir.join(agent_id.encode());
+        if let Ok(meta) = std::fs::symlink_metadata(&isolated_dir)
+            && (meta.file_type().is_symlink() || !meta.is_dir())
+        {
+            return Err(DomainError::internal(
+                "refusing symlink or non-directory isolated exec path",
+            ));
+        }
         tokio::fs::create_dir_all(&isolated_dir)
             .await
-            .map_err(|e| DomainError::internal(format!("failed creating isolated exec dir: {e}")))?;
+            .map_err(|e| {
+                DomainError::internal(format!("failed creating isolated exec dir: {e}"))
+            })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&isolated_dir, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(&isolated_dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| {
+                    DomainError::internal(format!(
+                        "failed restricting isolated exec dir perms: {e}"
+                    ))
+                })?;
         }
 
         let effective_cwd = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
@@ -939,17 +965,54 @@ impl TokioLocalExecAdapter {
             None => isolated_dir.clone(),
         };
 
-        let mut cmd = tokio::process::Command::new(bin);
-        cmd.env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &isolated_dir)
-            .current_dir(&effective_cwd)
+        #[cfg(unix)]
+        let mut cmd = {
+            let bin = match shell {
+                "bash" => "bash",
+                "zsh" => "zsh",
+                _ => "/bin/sh",
+            };
+            let mut c = tokio::process::Command::new(bin);
+            c.env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &isolated_dir)
+                .arg("-c")
+                .arg(command);
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let sys_root = std::env::var("SYSTEMROOT").unwrap_or_else(|_| r"C:\Windows".to_owned());
+            let mut c = if matches!(shell, "powershell" | "pwsh") {
+                let ps_bin = format!(r"{sys_root}\System32\WindowsPowerShell\v1.0\powershell.exe");
+                let mut p = tokio::process::Command::new(ps_bin);
+                p.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+                p
+            } else {
+                let cmd_bin = format!(r"{sys_root}\System32\cmd.exe");
+                let mut p = tokio::process::Command::new(cmd_bin);
+                p.args(["/C", command]);
+                p
+            };
+            c.env_clear();
+            for sys_key in ["SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP"] {
+                if let Ok(val) = std::env::var(sys_key) {
+                    c.env(sys_key, val);
+                }
+            }
+            c.env(
+                "PATH",
+                format!(r"{sys_root}\System32;{sys_root};{sys_root}\System32\Wbem"),
+            )
+            .env("USERPROFILE", &isolated_dir);
+            c
+        };
+
+        cmd.current_dir(&effective_cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .arg("-c")
-            .arg(command);
+            .kill_on_drop(true);
 
         let mut child = cmd
             .spawn()
@@ -1090,7 +1153,12 @@ mod tests {
         assert_eq!(outcome.provider_resource_id, "cobordum-mch-test1");
         assert_eq!(
             allowed
-                .observe_runtime(SandboxProviderKind::Docker, &req.provider_config, None, "id1")
+                .observe_runtime(
+                    SandboxProviderKind::Docker,
+                    &req.provider_config,
+                    None,
+                    "id1"
+                )
                 .await
                 .unwrap(),
             ProviderRuntimeState::Running
@@ -1159,22 +1227,46 @@ mod tests {
             .unwrap();
         let create_json: serde_json::Value = serde_json::from_slice(&create_req.body).unwrap();
         let env_arr = create_json["Env"].as_array().unwrap();
-        assert!(env_arr.iter().any(|v| v == "COBORDUM_MACHINE_TOKEN=cbdm_test_token_123"));
-        assert!(env_arr.iter().any(|v| v == "COBORDUM_API_URL=https://cp.cobordum.dev/api/v1"));
+        assert!(
+            env_arr
+                .iter()
+                .any(|v| v == "COBORDUM_MACHINE_TOKEN=cbdm_test_token_123")
+        );
+        assert!(
+            env_arr
+                .iter()
+                .any(|v| v == "COBORDUM_API_URL=https://cp.cobordum.dev/api/v1")
+        );
 
         let st = provider
-            .observe_runtime(SandboxProviderKind::Docker, &cfg, creds.as_ref(), "ctr_abc123")
+            .observe_runtime(
+                SandboxProviderKind::Docker,
+                &cfg,
+                creds.as_ref(),
+                "ctr_abc123",
+            )
             .await
             .unwrap();
         assert_eq!(st, ProviderRuntimeState::Running);
 
         provider
-            .wake(SandboxProviderKind::Docker, &cfg, creds.as_ref(), "ctr_abc123", None)
+            .wake(
+                SandboxProviderKind::Docker,
+                &cfg,
+                creds.as_ref(),
+                "ctr_abc123",
+                None,
+            )
             .await
             .unwrap();
         // 404 delete is idempotent Ok
         provider
-            .delete(SandboxProviderKind::Docker, &cfg, creds.as_ref(), "ctr_abc123")
+            .delete(
+                SandboxProviderKind::Docker,
+                &cfg,
+                creds.as_ref(),
+                "ctr_abc123",
+            )
             .await
             .unwrap();
     }
@@ -1227,19 +1319,25 @@ mod tests {
         assert_eq!(code, 0);
         assert!(out.contains("hello_world"));
 
+        let sleep_cmd = if cfg!(windows) {
+            "ping -n 11 127.0.0.1 >NUL"
+        } else {
+            "sleep 10"
+        };
         let err = adapter
-            .run_command(aid, "sh", "sleep 10", 1)
+            .run_command(aid, "sh", sleep_cmd, 1)
             .await
             .unwrap_err();
         assert!(err.message.contains("timed out"));
 
         // Verify run_command_with_cwd honors custom working directory
         let custom_dir = tempfile::tempdir().unwrap();
+        let pwd_cmd = if cfg!(windows) { "cd" } else { "pwd" };
         let (code2, out2) = adapter
             .run_command_with_cwd(
                 aid,
                 "sh",
-                "pwd",
+                pwd_cmd,
                 Some(&custom_dir.path().display().to_string()),
                 5,
             )

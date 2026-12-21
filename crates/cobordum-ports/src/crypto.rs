@@ -25,7 +25,11 @@ pub struct HybridKemEncapsulation {
 pub trait PqcKemPort: Send + Sync {
     fn algorithm_name(&self) -> &'static str;
     fn public_encapsulation_key_b64(&self) -> String;
-    fn seal_for_peer(&self, peer_pk_b64: &str, plaintext: &[u8]) -> DomainResult<HybridKemEncapsulation>;
+    fn seal_for_peer(
+        &self,
+        peer_pk_b64: &str,
+        plaintext: &[u8],
+    ) -> DomainResult<HybridKemEncapsulation>;
     fn open_sealed(&self, encap: &HybridKemEncapsulation) -> DomainResult<Vec<u8>>;
 }
 

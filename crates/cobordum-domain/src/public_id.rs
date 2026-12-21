@@ -317,7 +317,9 @@ pub fn decode_base32_uuid(token: &str) -> Result<Uuid, DomainError> {
     // Trailing 2 padding bits must be zero (enforced via canonical round-trip check).
     let uuid = Uuid::from_bytes(bytes);
     if uuid.is_nil() {
-        return Err(DomainError::validation("public ID must not encode nil UUID"));
+        return Err(DomainError::validation(
+            "public ID must not encode nil UUID",
+        ));
     }
     if encode_base32_uuid(uuid) != token {
         return Err(DomainError::validation(

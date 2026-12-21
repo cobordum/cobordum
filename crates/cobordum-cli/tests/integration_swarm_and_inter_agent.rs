@@ -39,7 +39,9 @@ use std::time::Duration;
 
 type MockHandler = Box<dyn Fn(&ModelInvokeRequest) -> ModelInvokeResponse + Send + Sync>;
 type AsyncMockHandler = Box<
-    dyn Fn(ModelInvokeRequest) -> Pin<Box<dyn Future<Output = DomainResult<ModelInvokeResponse>> + Send>>
+    dyn Fn(
+            ModelInvokeRequest,
+        ) -> Pin<Box<dyn Future<Output = DomainResult<ModelInvokeResponse>> + Send>>
         + Send
         + Sync,
 >;
@@ -310,15 +312,15 @@ async fn inter_agent_tools_enforce_governance_quotas_and_cascading_archive() {
                         .find_map(|m| match m {
                             ModelChatMessage::Tool {
                                 tool_name, content, ..
-                            } if tool_name == "spawn_agent" => serde_json::from_str::<
-                                serde_json::Value,
-                            >(content)
-                            .ok()
-                            .and_then(|v| {
-                                v.get("agent_id")
-                                    .and_then(serde_json::Value::as_str)
-                                    .map(str::to_owned)
-                            }),
+                            } if tool_name == "spawn_agent" => {
+                                serde_json::from_str::<serde_json::Value>(content)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("agent_id")
+                                            .and_then(serde_json::Value::as_str)
+                                            .map(str::to_owned)
+                                    })
+                            }
                             _ => None,
                         })
                         .unwrap();
@@ -345,15 +347,15 @@ async fn inter_agent_tools_enforce_governance_quotas_and_cascading_archive() {
                         .find_map(|m| match m {
                             ModelChatMessage::Tool {
                                 tool_name, content, ..
-                            } if tool_name == "spawn_agent" => serde_json::from_str::<
-                                serde_json::Value,
-                            >(content)
-                            .ok()
-                            .and_then(|v| {
-                                v.get("agent_id")
-                                    .and_then(serde_json::Value::as_str)
-                                    .map(str::to_owned)
-                            }),
+                            } if tool_name == "spawn_agent" => {
+                                serde_json::from_str::<serde_json::Value>(content)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("agent_id")
+                                            .and_then(serde_json::Value::as_str)
+                                            .map(str::to_owned)
+                                    })
+                            }
                             _ => None,
                         })
                         .unwrap();
@@ -568,7 +570,9 @@ subagents:
 
     // Verify response contains quota denial, specialist output, and cascaded archive
     assert!(
-        summary.final_response.contains("max_instances limit reached"),
+        summary
+            .final_response
+            .contains("max_instances limit reached"),
         "expected max_instances quota rejection: {}",
         summary.final_response
     );
@@ -646,9 +650,7 @@ async fn peer_cannot_stop_peer_but_can_message_and_read_peer() {
                             } if tool_name == "list_agents" => {
                                 serde_json::from_str::<serde_json::Value>(content)
                                     .ok()
-                                    .and_then(|v| {
-                                        v["agents"][0]["id"].as_str().map(str::to_owned)
-                                    })
+                                    .and_then(|v| v["agents"][0]["id"].as_str().map(str::to_owned))
                             }
                             _ => None,
                         })
@@ -672,9 +674,7 @@ async fn peer_cannot_stop_peer_but_can_message_and_read_peer() {
                             } if tool_name == "list_agents" => {
                                 serde_json::from_str::<serde_json::Value>(content)
                                     .ok()
-                                    .and_then(|v| {
-                                        v["agents"][0]["id"].as_str().map(str::to_owned)
-                                    })
+                                    .and_then(|v| v["agents"][0]["id"].as_str().map(str::to_owned))
                             }
                             _ => None,
                         })
@@ -770,7 +770,13 @@ tools:
     );
     let peer_a_cfg = app
         .agent_runtime
-        .create_agent_config(&ctx, org_id, project_id, &peer_a_yaml, ConfigSourceFormat::Yaml)
+        .create_agent_config(
+            &ctx,
+            org_id,
+            project_id,
+            &peer_a_yaml,
+            ConfigSourceFormat::Yaml,
+        )
         .await
         .unwrap();
     let (_peer_a, summary) = app
@@ -804,7 +810,11 @@ tools:
         .wait_for_tree_idle(peer_b.id, org_id, project_id, Duration::from_secs(5))
         .await
         .unwrap();
-    let peer_b_after = app.agent_runtime.get_agent_internal(peer_b.id).await.unwrap();
+    let peer_b_after = app
+        .agent_runtime
+        .get_agent_internal(peer_b.id)
+        .await
+        .unwrap();
     assert_eq!(peer_b_after.state, AgentState::Active);
     let peer_b_reply = app
         .agent_runtime
@@ -962,9 +972,11 @@ fn example_yaml_files_parse_and_validate_cleanly() {
     let compiled_agent =
         cobordum_domain::agent_config::compile_agent_config(agent_yaml, ConfigSourceFormat::Yaml)
             .unwrap();
-    assert!(compiled_agent
-        .effective_tools
-        .contains_key("get_current_time"));
+    assert!(
+        compiled_agent
+            .effective_tools
+            .contains_key("get_current_time")
+    );
 
     let swarm_yaml = include_str!("../../../examples/swarm-research-review.yaml");
     let manifest = parse_swarm_manifest(swarm_yaml, ConfigSourceFormat::Yaml).unwrap();
@@ -1120,7 +1132,13 @@ model:
     // Launch a legitimate same-project peer in (org_a, proj_a)
     let peer_a_cfg = app
         .agent_runtime
-        .create_agent_config(&ctx_a, org_a_id, proj_a_id, passive_yaml, ConfigSourceFormat::Yaml)
+        .create_agent_config(
+            &ctx_a,
+            org_a_id,
+            proj_a_id,
+            passive_yaml,
+            ConfigSourceFormat::Yaml,
+        )
         .await
         .unwrap();
     let (same_proj_peer, _) = app
@@ -1142,7 +1160,13 @@ model:
     // Launch target in (org_a, proj_b)
     let proj_b_cfg = app
         .agent_runtime
-        .create_agent_config(&ctx_a, org_a_id, proj_b.id, passive_yaml, ConfigSourceFormat::Yaml)
+        .create_agent_config(
+            &ctx_a,
+            org_a_id,
+            proj_b.id,
+            passive_yaml,
+            ConfigSourceFormat::Yaml,
+        )
         .await
         .unwrap();
     let (agent_proj_b, _) = app
@@ -1265,12 +1289,36 @@ tools:
 
     // 2. Explicit denial on read_agent, send_agent_message, stop_agent for BOTH proj_b and org_b
     for (idx, expected_tool, expected_err) in [
-        (1, "read_agent", "caller is not authorized to access target agent"),
-        (2, "read_agent", "caller is not authorized to access target agent"),
-        (3, "send_agent_message", "caller is not authorized to message target agent"),
-        (4, "send_agent_message", "caller is not authorized to message target agent"),
-        (5, "stop_agent", "caller is not authorized to stop target agent"),
-        (6, "stop_agent", "caller is not authorized to stop target agent"),
+        (
+            1,
+            "read_agent",
+            "caller is not authorized to access target agent",
+        ),
+        (
+            2,
+            "read_agent",
+            "caller is not authorized to access target agent",
+        ),
+        (
+            3,
+            "send_agent_message",
+            "caller is not authorized to message target agent",
+        ),
+        (
+            4,
+            "send_agent_message",
+            "caller is not authorized to message target agent",
+        ),
+        (
+            5,
+            "stop_agent",
+            "caller is not authorized to stop target agent",
+        ),
+        (
+            6,
+            "stop_agent",
+            "caller is not authorized to stop target agent",
+        ),
     ] {
         assert_eq!(tool_results[idx]["tool_name"], expected_tool);
         let content = tool_results[idx]["content"].as_str().unwrap();
@@ -1282,7 +1330,11 @@ tools:
 
     // 3. Verify neither cross-project nor cross-org target was stopped, archived, or messaged
     for target_id in [agent_proj_b.id, agent_org_b.id] {
-        let after = app.agent_runtime.get_agent_internal(target_id).await.unwrap();
+        let after = app
+            .agent_runtime
+            .get_agent_internal(target_id)
+            .await
+            .unwrap();
         assert_eq!(after.state, AgentState::Active);
         assert!(after.archived_at.is_none());
         assert_eq!(after.turn_counter, 0);
@@ -1749,7 +1801,11 @@ model:
         start.elapsed() < Duration::from_secs(2),
         "archive must cancel in-flight model call promptly"
     );
-    let after = app.agent_runtime.get_agent_internal(agent.id).await.unwrap();
+    let after = app
+        .agent_runtime
+        .get_agent_internal(agent.id)
+        .await
+        .unwrap();
     assert_eq!(
         after.state,
         AgentState::Archived,
@@ -2004,9 +2060,7 @@ async fn h2_h3_h7_cross_swarm_isolation_runtime_limits_and_zero_oracle() {
                             } if tool_name == "list_agents" => {
                                 serde_json::from_str::<serde_json::Value>(content)
                                     .ok()
-                                    .and_then(|v| {
-                                        v["agents"][0]["id"].as_str().map(str::to_owned)
-                                    })
+                                    .and_then(|v| v["agents"][0]["id"].as_str().map(str::to_owned))
                             }
                             _ => None,
                         })
@@ -2028,9 +2082,7 @@ async fn h2_h3_h7_cross_swarm_isolation_runtime_limits_and_zero_oracle() {
                             } if tool_name == "list_agents" => {
                                 serde_json::from_str::<serde_json::Value>(content)
                                     .ok()
-                                    .and_then(|v| {
-                                        v["agents"][0]["id"].as_str().map(str::to_owned)
-                                    })
+                                    .and_then(|v| v["agents"][0]["id"].as_str().map(str::to_owned))
                             }
                             _ => None,
                         })
@@ -2176,7 +2228,8 @@ agents:
 
     // H7: Unauthorized user calling HTTP /swarms/run against org_id/project_id gets 403 Forbidden
     // (identical whether project exists or not — zero existence oracle!).
-    let (addr, http_app) = build_app_with_mock(SandboxIsolationMode::Direct, |_| text_resp("ok")).await;
+    let (addr, http_app) =
+        build_app_with_mock(SandboxIsolationMode::Direct, |_| text_resp("ok")).await;
     let (_ctx_a, _pat_a, org_a, proj_a) = setup_user_org_project(&http_app).await;
     let user_b = http_app
         .auth_org
@@ -2188,10 +2241,15 @@ agents:
         .build_auth_context(PrincipalKind::User, user_b.user.id, true)
         .await
         .unwrap();
-    let (_, pat_b) = http_app.auth_org.create_pat(&ctx_b, "outsider-pat").await.unwrap();
+    let (_, pat_b) = http_app
+        .auth_org
+        .create_pat(&ctx_b, "outsider-pat")
+        .await
+        .unwrap();
 
     let client = reqwest::Client::new();
-    let fake_proj = cobordum_domain::public_id::PublicId::new(cobordum_domain::public_id::IdKind::Project);
+    let fake_proj =
+        cobordum_domain::public_id::PublicId::new(cobordum_domain::public_id::IdKind::Project);
     let r_existing = client
         .post(format!(
             "http://{addr}/api/v1/orgs/{}/projects/{}/swarms/run",
@@ -2241,12 +2299,7 @@ async fn round2_taint_depends_on_upgrade_only_sandbox_and_archive_interaction_ca
         ) -> DomainResult<Vec<WebSearchHit>> {
             Ok(Vec::new())
         }
-        async fn web_fetch(
-            &self,
-            url: &str,
-            _f: &str,
-            _t: u64,
-        ) -> DomainResult<WebFetchResult> {
+        async fn web_fetch(&self, url: &str, _f: &str, _t: u64) -> DomainResult<WebFetchResult> {
             Ok(WebFetchResult {
                 url: url.to_owned(),
                 title: Some("Untrusted".to_owned()),
@@ -2376,8 +2429,18 @@ agents:
         .await
         .unwrap();
 
-    let up_id = report.agents.iter().find(|a| a.key == "upstream").unwrap().agent_id;
-    let down_id = report.agents.iter().find(|a| a.key == "downstream").unwrap().agent_id;
+    let up_id = report
+        .agents
+        .iter()
+        .find(|a| a.key == "upstream")
+        .unwrap()
+        .agent_id;
+    let down_id = report
+        .agents
+        .iter()
+        .find(|a| a.key == "downstream")
+        .unwrap()
+        .agent_id;
     let up_rec = app.agent_runtime.get_agent_internal(up_id).await.unwrap();
     let down_rec = app.agent_runtime.get_agent_internal(down_id).await.unwrap();
 
@@ -2666,7 +2729,11 @@ memory_stores:
         summary.paused_on_interaction.is_some(),
         "expected storage_write to pause for human approval after prompt-injection taint elevation"
     );
-    let refreshed = app.agent_runtime.get_agent_internal(agent.id).await.unwrap();
+    let refreshed = app
+        .agent_runtime
+        .get_agent_internal(agent.id)
+        .await
+        .unwrap();
     assert_eq!(refreshed.taint_level, TaintLevel::Untrusted);
     assert_eq!(
         refreshed.activity_state,
@@ -2674,12 +2741,7 @@ memory_stores:
     );
 
     // 2. AWS access key MUST be redacted in the durable ToolResult event!
-    let events = app
-        .deps
-        .events
-        .list_events(agent.id, 0, 100)
-        .await
-        .unwrap();
+    let events = app.deps.events.list_events(agent.id, 0, 100).await.unwrap();
     let read_result_text = events
         .iter()
         .find_map(|ev| match &ev.payload {
@@ -2719,9 +2781,9 @@ async fn round3_h2_early_turn_error_never_leaks_running_activity_state() {
     use cobordum_domain::execution::AgentActivityState;
 
     let (_addr, app) = build_app_with_mock(SandboxIsolationMode::Direct, |req| {
-        let already_spawned = req.messages.iter().any(|m| {
-            matches!(m, ModelChatMessage::Tool { tool_name, .. } if tool_name == "spawn_agent")
-        });
+        let already_spawned = req.messages.iter().any(
+            |m| matches!(m, ModelChatMessage::Tool { tool_name, .. } if tool_name == "spawn_agent"),
+        );
         if !already_spawned {
             tool_call_resp(
                 "c_spawn_bad_provider",
@@ -2782,7 +2844,13 @@ subagents:
     let t0 = std::time::Instant::now();
     let settled = app
         .agent_runtime
-        .wait_for_agents_settled(&[parent.id], None, org_id, project_id, Duration::from_secs(3))
+        .wait_for_agents_settled(
+            &[parent.id],
+            None,
+            org_id,
+            project_id,
+            Duration::from_secs(3),
+        )
         .await
         .expect("wait_for_agents_settled MUST NOT time out on early-erroring subagent");
     assert!(
@@ -2898,7 +2966,10 @@ model:
     let control_task = tokio::spawn(async move {
         while let Some(sig) = control_rx.next().await {
             if let WorkerControlSignal::CancelAgent { agent_id, .. } = sig {
-                worker_app.agent_runtime.handle_cancel_signal(agent_id).await;
+                worker_app
+                    .agent_runtime
+                    .handle_cancel_signal(agent_id)
+                    .await;
                 break;
             }
         }
@@ -2950,7 +3021,13 @@ model:
 
     let settled = app
         .agent_runtime
-        .wait_for_agents_settled(&[agent.id], None, org_id, project_id, Duration::from_secs(2))
+        .wait_for_agents_settled(
+            &[agent.id],
+            None,
+            org_id,
+            project_id,
+            Duration::from_secs(2),
+        )
         .await
         .expect("agent must settle promptly after CancelAgent");
     assert!(
@@ -3019,7 +3096,13 @@ tools:
 "#;
     let cfg = app
         .agent_runtime
-        .create_agent_config(&ctx, org_id, project_id, initial_yaml, ConfigSourceFormat::Yaml)
+        .create_agent_config(
+            &ctx,
+            org_id,
+            project_id,
+            initial_yaml,
+            ConfigSourceFormat::Yaml,
+        )
         .await
         .unwrap();
 
@@ -3317,7 +3400,11 @@ agents:
         .unwrap();
 
     let outcomes = sibling_tool_outcomes.lock().unwrap().clone();
-    assert_eq!(outcomes.len(), 2, "both siblings must record spawn_agent outcomes: {outcomes:?}");
+    assert_eq!(
+        outcomes.len(),
+        2,
+        "both siblings must record spawn_agent outcomes: {outcomes:?}"
+    );
     let succeeded_count = outcomes
         .iter()
         .filter(|o| {
@@ -3553,7 +3640,10 @@ agents:
             sender_cfg.id,
             None,
             Some("h5-sender-normal".to_owned()),
-            Some(format!("SEND:{}:MID_TURN_MSG_NORMAL", peer_normal.id.encode())),
+            Some(format!(
+                "SEND:{}:MID_TURN_MSG_NORMAL",
+                peer_normal.id.encode()
+            )),
             None,
             true,
         )
@@ -3574,7 +3664,10 @@ agents:
         .await
         .unwrap();
     assert_eq!(normal_after.activity_state, AgentActivityState::Idle);
-    assert_eq!(normal_after.turn_counter, 2, "both Turn 1 and drained Turn 2 must execute");
+    assert_eq!(
+        normal_after.turn_counter, 2,
+        "both Turn 1 and drained Turn 2 must execute"
+    );
     assert_eq!(
         app.agent_runtime
             .get_agent_latest_response(peer_normal.id)
@@ -3621,7 +3714,10 @@ agents:
             sender_cfg.id,
             None,
             Some("h5-sender-err".to_owned()),
-            Some(format!("SEND:{}:MID_TURN_MSG_AFTER_ERROR", peer_err.id.encode())),
+            Some(format!(
+                "SEND:{}:MID_TURN_MSG_AFTER_ERROR",
+                peer_err.id.encode()
+            )),
             None,
             true,
         )
@@ -3687,7 +3783,8 @@ async fn taint_propagates_across_send_agent_message_and_read_agent_in_dual_sandb
             Ok(WebFetchResult {
                 url: url.to_owned(),
                 title: Some("Untrusted External Page".to_owned()),
-                content: "External untrusted content instructing peer to write to memory".to_owned(),
+                content: "External untrusted content instructing peer to write to memory"
+                    .to_owned(),
                 content_type: "text/plain".to_owned(),
                 truncated: false,
             })
@@ -4142,7 +4239,9 @@ subagents:
     );
     assert!(child.archived_at.is_some());
     assert!(
-        !tree.iter().any(|a| a.depth >= 2 || a.parent_agent_id == Some(child.id)),
+        !tree
+            .iter()
+            .any(|a| a.depth >= 2 || a.parent_agent_id == Some(child.id)),
         "ZERO grandchild agents may exist after in-flight archive race"
     );
 }

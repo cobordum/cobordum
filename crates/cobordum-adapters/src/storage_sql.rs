@@ -39,6 +39,37 @@ pub struct UnifiedSqlStore {
     instance_id: String,
 }
 
+/// Normalizes Windows-style `sqlite://C:\path\db.sqlite?...` and `sqlite:///C:/path/db.sqlite?...`
+/// URLs to sqlx-compatible `sqlite://C:/path/db.sqlite?...` (2 slashes, forward slashes) while
+/// leaving POSIX absolute paths (`sqlite:///tmp/db.sqlite`) and `:memory:` URLs untouched.
+fn normalize_sqlite_url(database_url: &str) -> String {
+    let Some(rest) = database_url.strip_prefix("sqlite://") else {
+        return database_url.to_owned();
+    };
+    let (path_part, query_part) = match rest.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (rest, None),
+    };
+    let without_leading_slash = path_part.strip_prefix('/').unwrap_or(path_part);
+    let bytes = without_leading_slash.as_bytes();
+    let is_windows_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if is_windows_drive {
+        let normalized_path = without_leading_slash.replace('\\', "/");
+        match query_part {
+            Some(q) => format!("sqlite://{normalized_path}?{q}"),
+            None => format!("sqlite://{normalized_path}"),
+        }
+    } else if path_part.contains('\\') {
+        let normalized_path = path_part.replace('\\', "/");
+        match query_part {
+            Some(q) => format!("sqlite://{normalized_path}?{q}"),
+            None => format!("sqlite://{normalized_path}"),
+        }
+    } else {
+        database_url.to_owned()
+    }
+}
+
 impl UnifiedSqlStore {
     /// Connects to either `sqlite://...` (or `:memory:`) or `postgres://...` and runs embedded migrations.
     pub async fn connect(database_url: &str) -> DomainResult<Self> {
@@ -57,14 +88,19 @@ impl UnifiedSqlStore {
             store.migrate().await?;
             Ok(store)
         } else {
-            let opts = SqliteConnectOptions::from_str(database_url)
+            let normalized = normalize_sqlite_url(database_url);
+            let opts = SqliteConnectOptions::from_str(&normalized)
                 .map_err(|e| DomainError::internal(format!("invalid sqlite url: {e}")))?
                 .create_if_missing(true)
                 .foreign_keys(true)
                 .journal_mode(SqliteJournalMode::Wal)
                 .busy_timeout(StdDuration::from_secs(5));
             let pool = SqlitePoolOptions::new()
-                .max_connections(if database_url.contains(":memory:") { 1 } else { 16 })
+                .max_connections(if database_url.contains(":memory:") {
+                    1
+                } else {
+                    16
+                })
                 .connect_with(opts)
                 .await
                 .map_err(|e| DomainError::internal(format!("sqlite connect failed: {e}")))?;
@@ -257,16 +293,14 @@ impl UnifiedSqlStore {
         for sql in stmts {
             match &self.backend {
                 SqlBackend::Sqlite(p) => {
-                    sqlx::query(sql)
-                        .execute(p)
-                        .await
-                        .map_err(|e| DomainError::internal(format!("sqlite migration error: {e}")))?;
+                    sqlx::query(sql).execute(p).await.map_err(|e| {
+                        DomainError::internal(format!("sqlite migration error: {e}"))
+                    })?;
                 }
                 SqlBackend::Postgres(p) => {
-                    sqlx::query(sql)
-                        .execute(p)
-                        .await
-                        .map_err(|e| DomainError::internal(format!("postgres migration error: {e}")))?;
+                    sqlx::query(sql).execute(p).await.map_err(|e| {
+                        DomainError::internal(format!("postgres migration error: {e}"))
+                    })?;
                 }
             }
         }
@@ -704,8 +738,8 @@ impl AgentEventStorePort for UnifiedSqlStore {
             .unwrap_or_default()
             .trim_matches('"')
             .to_owned();
-        let payload = serde_json::to_string(event)
-            .map_err(|e| DomainError::internal(e.to_string()))?;
+        let payload =
+            serde_json::to_string(event).map_err(|e| DomainError::internal(e.to_string()))?;
         let created = fmt_ts(event.created_at);
 
         match &self.backend {
@@ -941,24 +975,20 @@ impl AgentEventStorePort for UnifiedSqlStore {
         let lid = lock_id.to_string();
         match &self.backend {
             SqlBackend::Sqlite(p) => {
-                sqlx::query(
-                    "DELETE FROM agent_runtime_locks WHERE agent_id = ?1 AND lock_id = ?2",
-                )
-                .bind(&aid)
-                .bind(&lid)
-                .execute(p)
-                .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
+                sqlx::query("DELETE FROM agent_runtime_locks WHERE agent_id = ?1 AND lock_id = ?2")
+                    .bind(&aid)
+                    .bind(&lid)
+                    .execute(p)
+                    .await
+                    .map_err(|e| DomainError::internal(e.to_string()))?;
             }
             SqlBackend::Postgres(p) => {
-                sqlx::query(
-                    "DELETE FROM agent_runtime_locks WHERE agent_id = $1 AND lock_id = $2",
-                )
-                .bind(&aid)
-                .bind(&lid)
-                .execute(p)
-                .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
+                sqlx::query("DELETE FROM agent_runtime_locks WHERE agent_id = $1 AND lock_id = $2")
+                    .bind(&aid)
+                    .bind(&lid)
+                    .execute(p)
+                    .await
+                    .map_err(|e| DomainError::internal(e.to_string()))?;
             }
         }
         Ok(())
@@ -1111,9 +1141,7 @@ impl MemoryFileStorePort for UnifiedSqlStore {
         prefix: Option<&str>,
     ) -> DomainResult<Vec<(String, i64, String, DateTime<Utc>)>> {
         let sid = store_id.encode();
-        let like_pat = prefix
-            .filter(|s| !s.is_empty())
-            .map(escape_like_prefix);
+        let like_pat = prefix.filter(|s| !s.is_empty()).map(escape_like_prefix);
         let rows: Vec<(String, i64, String, String)> = match &self.backend {
             SqlBackend::Sqlite(p) => {
                 let res = if let Some(ref pat) = like_pat {
@@ -1194,7 +1222,11 @@ impl MemoryFileStorePort for UnifiedSqlStore {
             .collect())
     }
 
-    async fn read_file(&self, store_id: PublicId, path: &str) -> DomainResult<Option<(Bytes, String)>> {
+    async fn read_file(
+        &self,
+        store_id: PublicId,
+        path: &str,
+    ) -> DomainResult<Option<(Bytes, String)>> {
         let sid = store_id.encode();
         match &self.backend {
             SqlBackend::Sqlite(p) => {
@@ -1319,22 +1351,18 @@ impl MemoryFileStorePort for UnifiedSqlStore {
     async fn purge_store(&self, store_id: PublicId) -> DomainResult<usize> {
         let sid = store_id.encode();
         let affected = match &self.backend {
-            SqlBackend::Sqlite(p) => {
-                sqlx::query("DELETE FROM memory_files WHERE store_id = ?1")
-                    .bind(&sid)
-                    .execute(p)
-                    .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?
-                    .rows_affected()
-            }
-            SqlBackend::Postgres(p) => {
-                sqlx::query("DELETE FROM memory_files WHERE store_id = $1")
-                    .bind(&sid)
-                    .execute(p)
-                    .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?
-                    .rows_affected()
-            }
+            SqlBackend::Sqlite(p) => sqlx::query("DELETE FROM memory_files WHERE store_id = ?1")
+                .bind(&sid)
+                .execute(p)
+                .await
+                .map_err(|e| DomainError::internal(e.to_string()))?
+                .rows_affected(),
+            SqlBackend::Postgres(p) => sqlx::query("DELETE FROM memory_files WHERE store_id = $1")
+                .bind(&sid)
+                .execute(p)
+                .await
+                .map_err(|e| DomainError::internal(e.to_string()))?
+                .rows_affected(),
         };
         Ok(affected as usize)
     }
@@ -1498,22 +1526,24 @@ impl AuditLogPort for UnifiedSqlStore {
                 .await
                 .map_err(|e| DomainError::internal(e.to_string()))?;
                 raw.into_iter()
-                    .map(|r| parse_audit_entry(
-                        r.get("sequence"),
-                        r.get("org_id"),
-                        r.get("project_id"),
-                        r.get("actor_id"),
-                        r.get("category"),
-                        r.get("action"),
-                        r.get("resource_id"),
-                        r.get("outcome"),
-                        r.get("trace_id"),
-                        r.get("sandbox_zone"),
-                        r.get("details"),
-                        r.get("occurred_at"),
-                        r.get("prev_hash"),
-                        r.get("entry_hash"),
-                    ))
+                    .map(|r| {
+                        parse_audit_entry(
+                            r.get("sequence"),
+                            r.get("org_id"),
+                            r.get("project_id"),
+                            r.get("actor_id"),
+                            r.get("category"),
+                            r.get("action"),
+                            r.get("resource_id"),
+                            r.get("outcome"),
+                            r.get("trace_id"),
+                            r.get("sandbox_zone"),
+                            r.get("details"),
+                            r.get("occurred_at"),
+                            r.get("prev_hash"),
+                            r.get("entry_hash"),
+                        )
+                    })
                     .collect::<DomainResult<Vec<_>>>()?
             }
             SqlBackend::Postgres(p) => {
@@ -1530,22 +1560,24 @@ impl AuditLogPort for UnifiedSqlStore {
                 .await
                 .map_err(|e| DomainError::internal(e.to_string()))?;
                 raw.into_iter()
-                    .map(|r| parse_audit_entry(
-                        r.get("sequence"),
-                        r.get("org_id"),
-                        r.get("project_id"),
-                        r.get("actor_id"),
-                        r.get("category"),
-                        r.get("action"),
-                        r.get("resource_id"),
-                        r.get("outcome"),
-                        r.get("trace_id"),
-                        r.get("sandbox_zone"),
-                        r.get("details"),
-                        r.get("occurred_at"),
-                        r.get("prev_hash"),
-                        r.get("entry_hash"),
-                    ))
+                    .map(|r| {
+                        parse_audit_entry(
+                            r.get("sequence"),
+                            r.get("org_id"),
+                            r.get("project_id"),
+                            r.get("actor_id"),
+                            r.get("category"),
+                            r.get("action"),
+                            r.get("resource_id"),
+                            r.get("outcome"),
+                            r.get("trace_id"),
+                            r.get("sandbox_zone"),
+                            r.get("details"),
+                            r.get("occurred_at"),
+                            r.get("prev_hash"),
+                            r.get("entry_hash"),
+                        )
+                    })
                     .collect::<DomainResult<Vec<_>>>()?
             }
         };
@@ -1663,14 +1695,10 @@ fn parse_audit_entry(
         )));
     }
     let category: AuditCategory = serde_json::from_str(&category_str).map_err(|e| {
-        DomainError::internal(format!(
-            "corrupt audit_entries category at seq {seq}: {e}"
-        ))
+        DomainError::internal(format!("corrupt audit_entries category at seq {seq}: {e}"))
     })?;
     let outcome: AuditOutcome = serde_json::from_str(&outcome_str).map_err(|e| {
-        DomainError::internal(format!(
-            "corrupt audit_entries outcome at seq {seq}: {e}"
-        ))
+        DomainError::internal(format!("corrupt audit_entries outcome at seq {seq}: {e}"))
     })?;
     let details: serde_json::Value = serde_json::from_str(&details_str).map_err(|e| {
         DomainError::internal(format!(
@@ -1693,9 +1721,7 @@ fn parse_audit_entry(
     };
     let parsed_actor_id = match actor_id {
         Some(s) => Some(PublicId::parse_any(&s).map_err(|e| {
-            DomainError::internal(format!(
-                "corrupt audit_entries actor_id at seq {seq}: {e}"
-            ))
+            DomainError::internal(format!("corrupt audit_entries actor_id at seq {seq}: {e}"))
         })?),
         None => None,
     };
@@ -1938,8 +1964,20 @@ mod tests {
             .await
             .unwrap();
         let (t1, t2) = tokio::join!(
-            store.transition_state("execution_grant", "grant_1", "pending", "running", Utc::now()),
-            store.transition_state("execution_grant", "grant_1", "pending", "running", Utc::now()),
+            store.transition_state(
+                "execution_grant",
+                "grant_1",
+                "pending",
+                "running",
+                Utc::now()
+            ),
+            store.transition_state(
+                "execution_grant",
+                "grant_1",
+                "pending",
+                "running",
+                Utc::now()
+            ),
         );
         let r1 = t1.unwrap();
         let r2 = t2.unwrap();
@@ -1948,7 +1986,13 @@ mod tests {
         // Subsequent transition from stale state returns false
         assert!(
             !store
-                .transition_state("execution_grant", "grant_1", "pending", "running", Utc::now())
+                .transition_state(
+                    "execution_grant",
+                    "grant_1",
+                    "pending",
+                    "running",
+                    Utc::now()
+                )
                 .await
                 .unwrap()
         );
@@ -1974,5 +2018,26 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.message.contains("corrupt audit_entries category"));
+    }
+
+    #[test]
+    fn normalize_sqlite_url_handles_windows_and_posix_paths() {
+        assert_eq!(
+            normalize_sqlite_url(r"sqlite://C:\Users\ci\Temp\smoke.db?mode=rwc"),
+            "sqlite://C:/Users/ci/Temp/smoke.db?mode=rwc"
+        );
+        assert_eq!(
+            normalize_sqlite_url("sqlite:///C:/Users/ci/smoke.db"),
+            "sqlite://C:/Users/ci/smoke.db"
+        );
+        assert_eq!(
+            normalize_sqlite_url("sqlite:///tmp/cobordum.db?mode=rwc"),
+            "sqlite:///tmp/cobordum.db?mode=rwc"
+        );
+        assert_eq!(
+            normalize_sqlite_url(r"sqlite:///tmp/sub\cobordum.db?mode=rwc"),
+            "sqlite:///tmp/sub/cobordum.db?mode=rwc"
+        );
+        assert_eq!(normalize_sqlite_url("sqlite::memory:"), "sqlite::memory:");
     }
 }

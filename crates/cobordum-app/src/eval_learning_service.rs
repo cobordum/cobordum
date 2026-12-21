@@ -75,7 +75,10 @@ impl EvalLearningService {
         pass_threshold_pct: u8,
     ) -> DomainResult<EvalSuite> {
         ctx.require_project(org_id, project_id, Action::ProjectManage)?;
-        let cfg = self.runtime.get_agent_config(target_agent_config_id).await?;
+        let cfg = self
+            .runtime
+            .get_agent_config(target_agent_config_id)
+            .await?;
         if cfg.org_id != org_id || cfg.project_id != project_id {
             return Err(DomainError::not_found(
                 "target_agent_config_id not found in project",
@@ -378,9 +381,7 @@ impl EvalLearningService {
 
         let total_cases = case_results.len();
         let passed_cases = case_results.iter().filter(|c| c.passed).count();
-        let pass_rate_pct = (passed_cases * 100)
-            .checked_div(total_cases)
-            .unwrap_or(100) as u8;
+        let pass_rate_pct = (passed_cases * 100).checked_div(total_cases).unwrap_or(100) as u8;
         let mean_score_pct = case_results
             .iter()
             .map(|c| usize::from(c.score_pct))
@@ -473,9 +474,7 @@ impl EvalLearningService {
                 return AssertionOutcome {
                     assertion,
                     passed: false,
-                    detail: format!(
-                        "LLM judge provider '{provider_config_name}' unavailable: {e}"
-                    ),
+                    detail: format!("LLM judge provider '{provider_config_name}' unavailable: {e}"),
                 };
             }
         };
@@ -551,7 +550,12 @@ impl EvalLearningService {
         let started_at = self.deps.clock.now();
         let mut current_config_id = suite.target_agent_config_id;
         let mut current_eval = self
-            .run_eval_suite(ctx, suite_id, Some(current_config_id), sandbox_mode_override)
+            .run_eval_suite(
+                ctx,
+                suite_id,
+                Some(current_config_id),
+                sandbox_mode_override,
+            )
             .await?;
         let baseline_score_pct = current_eval.mean_score_pct;
         let mut generations = Vec::new();
@@ -778,7 +782,11 @@ impl EvalLearningService {
                 format!(
                     "Case '{}': observed_response='{}', failures=[{}]",
                     c.case_name,
-                    c.observed.final_response.chars().take(300).collect::<String>(),
+                    c.observed
+                        .final_response
+                        .chars()
+                        .take(300)
+                        .collect::<String>(),
                     details
                 )
             })

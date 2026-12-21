@@ -295,7 +295,9 @@ fn validate_swarm_manifest_structure(manifest: &SwarmManifest) -> DomainResult<V
         )));
     }
     if manifest.name.trim().is_empty() {
-        return Err(DomainError::validation("swarm manifest name cannot be empty"));
+        return Err(DomainError::validation(
+            "swarm manifest name cannot be empty",
+        ));
     }
     validate_limits(&manifest.limits)?;
 
@@ -487,10 +489,9 @@ pub fn compile_swarm_manifest(
     let entrypoint = if let Some(ep) = &manifest.entrypoint {
         ep.clone()
     } else if manifest.agents.len() == 1 {
-        execution_order
-            .first()
-            .cloned()
-            .ok_or_else(|| DomainError::validation("swarm manifest must define at least one agent"))?
+        execution_order.first().cloned().ok_or_else(|| {
+            DomainError::validation("swarm manifest must define at least one agent")
+        })?
     } else {
         let mut depended_upon: BTreeSet<&str> = BTreeSet::new();
         for spec in manifest.agents.values() {
@@ -946,7 +947,10 @@ agents:
 
         let reviewer = compiled.agents.get("reviewer").unwrap();
         assert_eq!(reviewer.resolved_peers, vec!["researcher"]);
-        assert_eq!(reviewer.sandbox_mode, Some(SandboxIsolationMode::DualSandbox));
+        assert_eq!(
+            reviewer.sandbox_mode,
+            Some(SandboxIsolationMode::DualSandbox)
+        );
         for tool in [
             "list_agents",
             "read_agent",
@@ -1005,9 +1009,21 @@ model:
         assert_eq!(compiled.execution_order, vec!["lead", "worker"]);
         let lead = compiled.agents.get("lead").unwrap();
         assert_eq!(lead.resolved_peers, vec!["worker"]);
-        assert!(lead.compiled_config.effective_tools.contains_key("list_agents"));
-        assert!(lead.compiled_config.effective_tools.contains_key("read_agent"));
-        assert!(lead.compiled_config.effective_tools.contains_key("send_agent_message"));
+        assert!(
+            lead.compiled_config
+                .effective_tools
+                .contains_key("list_agents")
+        );
+        assert!(
+            lead.compiled_config
+                .effective_tools
+                .contains_key("read_agent")
+        );
+        assert!(
+            lead.compiled_config
+                .effective_tools
+                .contains_key("send_agent_message")
+        );
         let lead_peers = lead.compiled_config.definition.agents.as_ref().unwrap();
         assert!(
             !lead_peers.all_project_agents,
@@ -1361,8 +1377,14 @@ agents:
 
         // Direct child & descendant can be stopped
         assert_eq!(
-            authorize_inter_agent_action(&root_view, &child_view, None, true, InterAgentAction::Stop)
-                .unwrap(),
+            authorize_inter_agent_action(
+                &root_view,
+                &child_view,
+                None,
+                true,
+                InterAgentAction::Stop
+            )
+            .unwrap(),
             AgentRelation::DirectChild
         );
         assert_eq!(
@@ -1379,8 +1401,14 @@ agents:
 
         // Self cannot be stopped
         assert!(
-            authorize_inter_agent_action(&root_view, &root_view, Some(&all_peers), false, InterAgentAction::Stop)
-                .is_err()
+            authorize_inter_agent_action(
+                &root_view,
+                &root_view,
+                Some(&all_peers),
+                false,
+                InterAgentAction::Stop
+            )
+            .is_err()
         );
 
         // Authorized peer can Read/List/SendMessage, NEVER Stop

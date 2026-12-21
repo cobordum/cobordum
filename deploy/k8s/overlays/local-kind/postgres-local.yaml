@@ -16,18 +16,50 @@ spec:
         app.kubernetes.io/name: postgres
         cobordum.io/zone: control-plane
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: postgres
-          image: postgres:17-alpine
+          image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           ports:
             - containerPort: 5432
           env:
             - name: POSTGRES_USER
               value: cobordum
             - name: POSTGRES_PASSWORD
-              value: CHANGE_ME
+              valueFrom:
+                secretKeyRef:
+                  name: cobordum-secrets
+                  key: POSTGRES_LOCAL_PASSWORD
             - name: POSTGRES_DB
               value: cobordum
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          volumeMounts:
+            - name: pg-data
+              mountPath: /var/lib/postgresql/data
+            - name: pg-run
+              mountPath: /var/run/postgresql
+            - name: pg-tmp
+              mountPath: /tmp
+      volumes:
+        - name: pg-data
+          emptyDir: {}
+        - name: pg-run
+          emptyDir: {}
+        - name: pg-tmp
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service

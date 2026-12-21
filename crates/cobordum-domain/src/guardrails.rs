@@ -108,9 +108,15 @@ fn secret_patterns() -> &'static Vec<(&'static str, Regex)> {
                 "secret.private_key_pem",
                 r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
             ),
-            ("secret.cobordum_bearer", r"cobordum_(?:pat|org|daemon|oauth)_v1_[A-Za-z0-9]{43}_[A-Za-z0-9]{6}"),
+            (
+                "secret.cobordum_bearer",
+                r"cobordum_(?:pat|org|daemon|oauth)_v1_[A-Za-z0-9]{43}_[A-Za-z0-9]{6}",
+            ),
             ("secret.aws_access_key", r"\bAKIA[0-9A-Z]{16}\b"),
-            ("secret.github_pat", r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
+            (
+                "secret.github_pat",
+                r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b",
+            ),
             ("secret.openai_key", r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b"),
             ("secret.anthropic_key", r"\bsk-ant-[A-Za-z0-9_-]{20,}\b"),
         ]
@@ -151,10 +157,19 @@ fn dangerous_command_patterns() -> &'static Vec<(&'static str, Regex)> {
     static PATTERNS: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
         [
-            ("cmd.root_wipe", r"(?i)\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+/\s*(?:$|[;&|])"),
+            (
+                "cmd.root_wipe",
+                r"(?i)\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+/\s*(?:$|[;&|])",
+            ),
             ("cmd.fork_bomb", r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"),
-            ("cmd.curl_pipe_shell", r"(?i)(?:curl|wget)\s+[^|]*\|\s*(?:ba|z|da)?sh\b"),
-            ("cmd.raw_disk_dd", r"(?i)\bdd\s+[^\n]*\bof=/dev/(?:sd|nvme|vd|hd)"),
+            (
+                "cmd.curl_pipe_shell",
+                r"(?i)(?:curl|wget)\s+[^|]*\|\s*(?:ba|z|da)?sh\b",
+            ),
+            (
+                "cmd.raw_disk_dd",
+                r"(?i)\bdd\s+[^\n]*\bof=/dev/(?:sd|nvme|vd|hd)",
+            ),
             ("cmd.imds_access", r"169\.254\.169\.254|fd00:ec2::254"),
             ("cmd.etc_shadow", r"/etc/shadow\b"),
         ]
@@ -319,11 +334,10 @@ pub fn evaluate_tool_execution_guardrails(
         && let Some(host) = parsed.host_str()
     {
         let host_lower = host.to_ascii_lowercase();
-        if policy
-            .blocked_domains
-            .iter()
-            .any(|d| host_lower == d.to_ascii_lowercase() || host_lower.ends_with(&format!(".{}", d.to_ascii_lowercase())))
-        {
+        if policy.blocked_domains.iter().any(|d| {
+            host_lower == d.to_ascii_lowercase()
+                || host_lower.ends_with(&format!(".{}", d.to_ascii_lowercase()))
+        }) {
             eval.violations.push(GuardrailViolation {
                 rule_id: "domain.blocklist".to_owned(),
                 category: GuardrailCategory::DomainPolicy,
@@ -333,10 +347,10 @@ pub fn evaluate_tool_execution_guardrails(
             });
             eval.allowed = false;
         } else if !policy.allowed_domains.is_empty()
-            && !policy
-                .allowed_domains
-                .iter()
-                .any(|d| host_lower == d.to_ascii_lowercase() || host_lower.ends_with(&format!(".{}", d.to_ascii_lowercase())))
+            && !policy.allowed_domains.iter().any(|d| {
+                host_lower == d.to_ascii_lowercase()
+                    || host_lower.ends_with(&format!(".{}", d.to_ascii_lowercase()))
+            })
         {
             eval.violations.push(GuardrailViolation {
                 rule_id: "domain.not_in_allowlist".to_owned(),

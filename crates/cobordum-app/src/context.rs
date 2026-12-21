@@ -55,9 +55,8 @@ impl Default for AppConfig {
                 allow_loopback: true,
             },
             skill_download_signing_key: b"cobordum-dev-skill-signing-key-32b!".to_vec(),
-            daemon_release_url:
-                "https://github.com/cobordum/cobordum/releases/download/cobordum-daemon-stable"
-                    .to_owned(),
+            daemon_release_url: "https://github.com/cobordum/cobordum/releases/latest/download"
+                .to_owned(),
             ollama_base_url: "http://127.0.0.1:11434".to_owned(),
             allow_local_host_exec: false,
             remote_exec_zone_b: false,

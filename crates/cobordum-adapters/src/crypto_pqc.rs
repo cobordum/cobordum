@@ -12,9 +12,7 @@ use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL};
 use cobordum_domain::error::{DomainError, DomainResult};
-use cobordum_domain::secret::{
-    EncryptedSecretEnvelope, SECRET_ENVELOPE_SCHEME, SecretEnvelopeAad,
-};
+use cobordum_domain::secret::{EncryptedSecretEnvelope, SECRET_ENVELOPE_SCHEME, SecretEnvelopeAad};
 use cobordum_ports::crypto::{
     HybridKemEncapsulation, PasswordHasherPort, PqcKemPort, PqcSignerPort, SecretEnvelopePort,
 };
@@ -172,9 +170,9 @@ impl HybridPqcSigner {
             .try_into()
             .map_err(|_| DomainError::contract_violation("invalid Ed25519 signature length"))?;
         let ed_sig = EdSignature::from_bytes(&ed_arr);
-        ed_pk
-            .verify_strict(message, &ed_sig)
-            .map_err(|_| DomainError::contract_violation("Ed25519 signature verification failed"))?;
+        ed_pk.verify_strict(message, &ed_sig).map_err(|_| {
+            DomainError::contract_violation("Ed25519 signature verification failed")
+        })?;
 
         // 2. Verify NIST FIPS 204 ML-DSA-65 post-quantum signature
         let pq_bytes = B64
@@ -532,10 +530,9 @@ impl Aes256GcmEnvelopeCrypto {
     }
 
     fn derive_kek(&self, key_id: &str) -> DomainResult<Zeroizing<[u8; 32]>> {
-        let raw = self
-            .keys
-            .get(key_id)
-            .ok_or_else(|| DomainError::internal(format!("unknown encryption key_id '{key_id}'")))?;
+        let raw = self.keys.get(key_id).ok_or_else(|| {
+            DomainError::internal(format!("unknown encryption key_id '{key_id}'"))
+        })?;
         let hk = Hkdf::<Sha3_256>::new(Some(b"cobordum-kek-v1"), raw.as_ref());
         let mut out = Zeroizing::new([0u8; 32]);
         hk.expand(key_id.as_bytes(), out.as_mut())
@@ -543,7 +540,12 @@ impl Aes256GcmEnvelopeCrypto {
         Ok(out)
     }
 
-    fn wrap_dek(&self, key_id: &str, dek: &[u8; 32], aad: &[u8]) -> DomainResult<(Vec<u8>, [u8; 12])> {
+    fn wrap_dek(
+        &self,
+        key_id: &str,
+        dek: &[u8; 32],
+        aad: &[u8],
+    ) -> DomainResult<(Vec<u8>, [u8; 12])> {
         let kek = self.derive_kek(key_id)?;
         let cipher = Aes256Gcm::new_from_slice(kek.as_ref())
             .map_err(|_| DomainError::internal("KEK cipher init failed"))?;
@@ -721,8 +723,7 @@ impl SecretEnvelopePort for Aes256GcmEnvelopeCrypto {
         let aad = format!("cobordum-sealed-token/v1/{purpose}");
         let mut dek = Zeroizing::new([0u8; 32]);
         rand::rngs::OsRng.fill_bytes(dek.as_mut());
-        let (wrapped_dek, dek_nonce) =
-            self.wrap_dek(&self.active_key_id, &dek, aad.as_bytes())?;
+        let (wrapped_dek, dek_nonce) = self.wrap_dek(&self.active_key_id, &dek, aad.as_bytes())?;
         let cipher = Aes256Gcm::new_from_slice(dek.as_ref())
             .map_err(|_| DomainError::internal("sealed token cipher init failed"))?;
         let mut nonce = [0u8; 12];
@@ -775,7 +776,9 @@ impl SecretEnvelopePort for Aes256GcmEnvelopeCrypto {
         let s: Sealed = serde_json::from_slice(&raw)
             .map_err(|_| DomainError::unauthorized("malformed sealed token"))?;
         if s.v != 1 {
-            return Err(DomainError::unauthorized("unsupported sealed token version"));
+            return Err(DomainError::unauthorized(
+                "unsupported sealed token version",
+            ));
         }
         let wrapped_dek = B64URL
             .decode(&s.wd)

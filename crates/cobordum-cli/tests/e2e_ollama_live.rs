@@ -38,8 +38,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 async fn discover_local_ollama_model() -> Option<(String, String)> {
-    let base = std::env::var("OLLAMA_BASE_URL")
-        .unwrap_or_else(|_| "http://127.0.0.1:11434".to_owned());
+    let base =
+        std::env::var("OLLAMA_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".to_owned());
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
         .build()
@@ -141,7 +141,14 @@ async fn boot_live_server(
         let _ = axum::serve(metrics_listener, metrics_router).await;
     });
 
-    (addr, metrics_addr, app, pat, org.id.encode(), proj.id.encode())
+    (
+        addr,
+        metrics_addr,
+        app,
+        pat,
+        org.id.encode(),
+        proj.id.encode(),
+    )
 }
 
 #[tokio::test]
@@ -163,7 +170,9 @@ async fn e2e_ollama_direct_tool_calling_and_dual_sandbox_pqc_contract() {
 
     // 1. Register local Ollama provider via HTTP API
     let prov = client
-        .post(format!("{base}/api/v1/orgs/{org_id}/model-provider-configs"))
+        .post(format!(
+            "{base}/api/v1/orgs/{org_id}/model-provider-configs"
+        ))
         .bearer_auth(&pat)
         .json(&serde_json::json!({
             "name": "local-ollama",
@@ -313,7 +322,9 @@ async fn e2e_ollama_eval_suite_and_self_recursive_learning() {
 
     // Register local Ollama provider
     let _ = client
-        .post(format!("{base}/api/v1/orgs/{org_id}/model-provider-configs"))
+        .post(format!(
+            "{base}/api/v1/orgs/{org_id}/model-provider-configs"
+        ))
         .bearer_auth(&pat)
         .json(&serde_json::json!({
             "name": "local-ollama",
@@ -433,7 +444,9 @@ model:
         cycle_resp["learning_cycle"]["baseline_score_pct"],
         cycle_resp["learning_cycle"]["final_score_pct"],
         cycle_resp["learning_cycle"]["converged"],
-        cycle_resp["learning_cycle"]["generations"].as_array().map_or(0, Vec::len),
+        cycle_resp["learning_cycle"]["generations"]
+            .as_array()
+            .map_or(0, Vec::len),
     );
     let baseline = cycle_resp["learning_cycle"]["baseline_score_pct"]
         .as_u64()
@@ -747,9 +760,7 @@ agents:
         assert!(
             ao.passed,
             "deterministic eval assertion failed: {:?} ({}) | response={}",
-            ao.assertion,
-            ao.detail,
-            case_res.observed.final_response
+            ao.assertion, ao.detail, case_res.observed.final_response
         );
     }
     assert!(eval_run.passed, "expected full eval suite pass");

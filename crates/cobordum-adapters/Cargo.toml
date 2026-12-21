@@ -2,6 +2,7 @@
 name = "cobordum-adapters"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Driven infrastructure adapters (SQLite/Postgres, NIST PQC, Ollama/OpenAI/Anthropic, Dual-Sandbox, 14 machine providers, Observability)"
 

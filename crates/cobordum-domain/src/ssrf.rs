@@ -135,8 +135,7 @@ impl SsrfPolicy {
                     .map_err(|e| DomainError::validation(format!("invalid IP '{item}': {e}")))?;
                 match ip {
                     IpAddr::V4(v4) => IpNet::V4(
-                        Ipv4Net::new(v4, 32)
-                            .map_err(|e| DomainError::validation(e.to_string()))?,
+                        Ipv4Net::new(v4, 32).map_err(|e| DomainError::validation(e.to_string()))?,
                     ),
                     IpAddr::V6(v6) => IpNet::V6(
                         Ipv6Net::new(v6, 128)
@@ -235,7 +234,9 @@ impl SsrfPolicy {
                     || host
                         .trim_matches(|c| c == '[' || c == ']')
                         .parse::<IpAddr>()
-                        .is_ok_and(|ip| self.is_ip_allowed(ip, port) && classify_ip(ip) == IpClass::Private);
+                        .is_ok_and(|ip| {
+                            self.is_ip_allowed(ip, port) && classify_ip(ip) == IpClass::Private
+                        });
                 if !(is_local && (self.allow_loopback || !self.allowlist.is_empty())) {
                     return Err(DomainError::validation(format!(
                         "{label} URL must use https unless allowlisted for local/private HTTP"
@@ -248,7 +249,9 @@ impl SsrfPolicy {
                 )));
             }
         }
-        if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>()
+        if let Ok(ip) = host
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse::<IpAddr>()
             && !self.is_ip_allowed(ip, port)
         {
             return Err(DomainError::validation(format!(

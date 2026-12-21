@@ -227,9 +227,7 @@ impl InteractionForm {
 
 /// Returns true iff a permission interaction resolution selected Allow (option index 0).
 pub fn is_permission_approved(res: &InteractionResolution) -> bool {
-    res.answers
-        .first()
-        .is_some_and(|a| a.option_indices == [0])
+    res.answers.first().is_some_and(|a| a.option_indices == [0])
 }
 
 #[cfg(test)]

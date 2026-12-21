@@ -104,11 +104,11 @@ impl StreamableHttpMcpClient {
             .unwrap_or("application/json")
             .to_ascii_lowercase();
 
-        let bytes = match crate::ssrf_http::read_bounded_response(resp, MAX_MCP_RESPONSE_BYTES).await
-        {
-            Ok(b) => b,
-            Err(e) => return RpcOutcome::Fatal(e),
-        };
+        let bytes =
+            match crate::ssrf_http::read_bounded_response(resp, MAX_MCP_RESPONSE_BYTES).await {
+                Ok(b) => b,
+                Err(e) => return RpcOutcome::Fatal(e),
+            };
 
         if !status.is_success() {
             let redacted =
@@ -163,7 +163,10 @@ impl StreamableHttpMcpClient {
         }
 
         RpcOutcome::Result {
-            value: val.get("result").cloned().unwrap_or(serde_json::Value::Null),
+            value: val
+                .get("result")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
             session_id: resp_session_id,
         }
     }
@@ -532,7 +535,9 @@ mod tests {
         // 1. 2026-07-28 server/discover returns -32601 Method not found
         Mock::given(method("POST"))
             .and(header("Mcp-Protocol-Version", "2026-07-28"))
-            .and(body_partial_json(serde_json::json!({"method": "server/discover"})))
+            .and(body_partial_json(
+                serde_json::json!({"method": "server/discover"}),
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -545,7 +550,9 @@ mod tests {
         let init_sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\"}}\n\n";
         Mock::given(method("POST"))
             .and(header("Mcp-Protocol-Version", "2025-11-25"))
-            .and(body_partial_json(serde_json::json!({"method": "initialize"})))
+            .and(body_partial_json(
+                serde_json::json!({"method": "initialize"}),
+            ))
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("Mcp-Session-Id", "sess-abc")
@@ -612,7 +619,10 @@ mod tests {
             .await;
 
         let client = loopback_client();
-        let err = client.discover_tools(&server.uri(), None).await.unwrap_err();
+        let err = client
+            .discover_tools(&server.uri(), None)
+            .await
+            .unwrap_err();
         assert!(err.message.contains("401"));
         // Verify only 1 request was made (no fallback attempt after 401!)
         let reqs = server.received_requests().await.unwrap();

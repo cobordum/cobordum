@@ -231,7 +231,9 @@ impl MetricsPort for PrometheusMetrics {
     }
 
     fn record_audit_entry(&self, category: &str) {
-        self.audit_entries_total.with_label_values(&[category]).inc();
+        self.audit_entries_total
+            .with_label_values(&[category])
+            .inc();
     }
 
     fn inc_active_sse_streams(&self) {
@@ -295,7 +297,9 @@ pub fn redact_secrets_for_log(input: &str) -> String {
         return "[REDACTED]".to_owned();
     };
     let s1 = rx.bearer.replace_all(input, "Bearer [REDACTED]");
-    let s2 = rx.cobordum_tokens.replace_all(&s1, "[REDACTED_COBORDUM_TOKEN]");
+    let s2 = rx
+        .cobordum_tokens
+        .replace_all(&s1, "[REDACTED_COBORDUM_TOKEN]");
     let s3 = rx.provider_keys.replace_all(&s2, "[REDACTED_API_KEY]");
     rx.kv_secrets
         .replace_all(&s3, "$1$2[REDACTED]")
@@ -314,9 +318,7 @@ pub fn init_tracing(json_format: bool, level: &str) {
             .with_span_list(true)
             .try_init();
     } else {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .try_init();
+        let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
     }
 }
 
@@ -328,10 +330,7 @@ pub struct ConsoleEmailAdapter;
 #[async_trait]
 impl EmailPort for ConsoleEmailAdapter {
     async fn send_email(&self, to: &str, subject: &str, body_text: &str) -> DomainResult<()> {
-        let log_raw = std::env::var("COBORDUM_LOG_EMAIL_BODIES")
-            .ok()
-            .as_deref()
-            == Some("1");
+        let log_raw = std::env::var("COBORDUM_LOG_EMAIL_BODIES").ok().as_deref() == Some("1");
         let logged_body = if log_raw {
             body_text.to_owned()
         } else {

@@ -80,7 +80,9 @@ impl SecretSkillMemoryService {
             SecretOwnerKind::Org => ctx.require_org(org_id, Action::OrgSecretsManage)?,
             SecretOwnerKind::Project => {
                 let pid = owner_project_id.ok_or_else(|| {
-                    DomainError::validation("owner_project_id is required for project-owned secrets")
+                    DomainError::validation(
+                        "owner_project_id is required for project-owned secrets",
+                    )
                 })?;
                 ctx.require_project(org_id, pid, Action::ProjectSecretsManage)?;
                 let proj = self
@@ -358,10 +360,7 @@ impl SecretSkillMemoryService {
         let proj = self
             .deps
             .resources
-            .get(
-                crate::auth_org_service::KIND_PROJECT,
-                &project_id.encode(),
-            )
+            .get(crate::auth_org_service::KIND_PROJECT, &project_id.encode())
             .await?
             .ok_or_else(|| DomainError::not_found("project not found"))?;
         if proj.org_id.as_deref() != Some(org_id.encode().as_str()) {
@@ -429,7 +428,9 @@ impl SecretSkillMemoryService {
             .resources
             .get(KIND_SECRET, &sid_s)
             .await?
-            .ok_or_else(|| DomainError::not_found("secret not found or not accessible to project"))?;
+            .ok_or_else(|| {
+                DomainError::not_found("secret not found or not accessible to project")
+            })?;
         if sec.org_id.as_deref() != Some(oid_s.as_str()) {
             return Err(DomainError::not_found(
                 "secret not found or not accessible to project",
@@ -883,10 +884,7 @@ impl SecretSkillMemoryService {
         let proj = self
             .deps
             .resources
-            .get(
-                crate::auth_org_service::KIND_PROJECT,
-                &project_id.encode(),
-            )
+            .get(crate::auth_org_service::KIND_PROJECT, &project_id.encode())
             .await?
             .ok_or_else(|| DomainError::not_found("project not found"))?;
         if proj.org_id.as_deref() != Some(org_id.encode().as_str()) {
@@ -1162,7 +1160,10 @@ impl SecretSkillMemoryService {
     ) -> DomainResult<()> {
         let path = validate_memory_path(raw_path)?;
         let Some((_, current)) = self.deps.memory_files.read_file(store_id, &path).await? else {
-            return Err(DomainError::new(ErrorCode::PathNotFound, "memory file not found"));
+            return Err(DomainError::new(
+                ErrorCode::PathNotFound,
+                "memory file not found",
+            ));
         };
         match expected_digest {
             Some(exp) if exp == current => {

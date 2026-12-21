@@ -1,0 +1,245 @@
+name: "Reusable Core Verification & Evidence Suites"
+
+on:
+  workflow_call:
+    inputs:
+      artifact-prefix:
+        description: "Prefix for uploaded evidence artifacts"
+        required: false
+        type: string
+        default: "evidence"
+
+permissions: {}
+
+jobs:
+  evidence-selftest:
+    name: "Evidence Harness Self-Test & Workflow Hygiene"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run fail-closed evidence verifier unit tests
+        run: python3 -m unittest discover -s scripts/ci -p 'test_*.py' -v
+
+      - name: Verify workflow SHA pinning, permissions, digest pinning & injection hygiene
+        run: python3 scripts/ci/check_workflows.py
+
+  rust-quality:
+    name: "Rust Quality (fmt, clippy, purity, unsafe_code=forbid, tests)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: "clippy,rustfmt"
+          cache-key: "rust-quality"
+
+      - name: Collect Rust quality & per-crate test evidence
+        run: |
+          python3 scripts/ci/collect_rust_quality.py \
+            --output target/evidence/suites/rust-quality.json \
+            --git-sha "${GITHUB_SHA}" \
+            --git-ref "${GITHUB_REF}" \
+            --workflow-run-id "${GITHUB_RUN_ID}"
+
+      - name: Upload rust-quality evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-suite-rust-quality
+          path: target/evidence/suites/rust-quality.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  formal-proofs:
+    name: "Z3 Formal Proofs (8 files, 55/55 unsat)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Z3 SMT solver
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends z3
+
+      - name: Run Z3 proofs and collect formal-proofs evidence
+        run: |
+          python3 scripts/ci/collect_formal_proofs.py \
+            --output target/evidence/suites/formal-proofs.json \
+            --git-sha "${GITHUB_SHA}" \
+            --git-ref "${GITHUB_REF}" \
+            --workflow-run-id "${GITHUB_RUN_ID}"
+
+      - name: Upload formal-proofs suite evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-suite-formal-proofs
+          path: target/evidence/suites/formal-proofs.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload raw Z3 formal/evidence.json
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-extra-formal-raw
+          path: formal/evidence.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  infra-contracts:
+    name: "K8s Kustomize, Zero-Nginx, Gateway API, OpenAPI & Examples"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: "infra-contracts"
+
+      - name: Install pinned kustomize (checksum-verified via install-action)
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: kustomize@5.8.3
+
+      - name: Build cobordum CLI for manifest validation
+        run: cargo build --locked --bin cobordum
+
+      - name: Collect infra & API contract evidence
+        run: |
+          python3 scripts/ci/collect_infra_contracts.py \
+            --output target/evidence/suites/infra-contracts.json \
+            --cobordum-bin target/debug/cobordum \
+            --git-sha "${GITHUB_SHA}" \
+            --git-ref "${GITHUB_REF}" \
+            --workflow-run-id "${GITHUB_RUN_ID}"
+
+      - name: Upload infra-contracts evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-suite-infra-contracts
+          path: target/evidence/suites/infra-contracts.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  postgres-integration:
+    name: "PostgreSQL 17 Production-Mode E2E & Audit-Verify"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+        env:
+          POSTGRES_USER: cobordum
+          POSTGRES_PASSWORD: cobordum
+          POSTGRES_DB: cobordum
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U cobordum -d cobordum"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: "postgres-integration"
+
+      - name: Build cobordum binary
+        run: cargo build --locked --bin cobordum
+
+      - name: Run PostgreSQL 17 integration evidence suite
+        env:
+          COBORDUM_DATABASE_URL: postgres://cobordum:cobordum@127.0.0.1:5432/cobordum?sslmode=disable
+        run: |
+          python3 scripts/ci/collect_postgres_integration.py \
+            --output target/evidence/suites/postgres-integration.json \
+            --cobordum-bin target/debug/cobordum \
+            --git-sha "${GITHUB_SHA}" \
+            --git-ref "${GITHUB_REF}" \
+            --workflow-run-id "${GITHUB_RUN_ID}"
+
+      - name: Upload postgres-integration evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-suite-postgres-integration
+          path: target/evidence/suites/postgres-integration.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  security:
+    name: "Supply-Chain Security (cargo-audit, cargo-deny, CycloneDX SBOM)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: "security"
+
+      - name: Install pinned cargo-audit and cargo-deny
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-audit@0.23.0,cargo-deny@0.22.3
+
+      - name: Collect security & CycloneDX SBOM evidence
+        run: |
+          python3 scripts/ci/collect_security.py \
+            --output target/evidence/suites/security.json \
+            --sbom-output target/evidence/sbom/cobordum-cyclonedx.json \
+            --git-sha "${GITHUB_SHA}" \
+            --git-ref "${GITHUB_REF}" \
+            --workflow-run-id "${GITHUB_RUN_ID}"
+
+      - name: Upload security suite evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-suite-security
+          path: target/evidence/suites/security.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload Rust CycloneDX SBOM
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-extra-rust-sbom
+          path: target/evidence/sbom/cobordum-cyclonedx.json
+          if-no-files-found: warn
+          retention-days: 30

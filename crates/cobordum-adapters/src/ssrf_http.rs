@@ -42,7 +42,8 @@ impl Resolve for SsrfValidatingResolver {
                             addr.ip(),
                             host
                         ),
-                    )) as Box<dyn std::error::Error + Send + Sync>);
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
                 }
                 safe_addrs.push(addr);
             }
@@ -50,7 +51,8 @@ impl Resolve for SsrfValidatingResolver {
                 return Err(Box::new(io::Error::new(
                     io::ErrorKind::AddrNotAvailable,
                     format!("DNS resolution returned no addresses for '{host}'"),
-                )) as Box<dyn std::error::Error + Send + Sync>);
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
             let addrs: Addrs = Box::new(safe_addrs.into_iter());
             Ok(addrs)
@@ -96,7 +98,8 @@ impl Resolve for PortScopedSsrfResolver {
                             target_port,
                             host
                         ),
-                    )) as Box<dyn std::error::Error + Send + Sync>);
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
                 }
                 safe_addrs.push(addr);
             }
@@ -104,7 +107,8 @@ impl Resolve for PortScopedSsrfResolver {
                 return Err(Box::new(io::Error::new(
                     io::ErrorKind::AddrNotAvailable,
                     format!("DNS resolution returned no addresses for '{host}'"),
-                )) as Box<dyn std::error::Error + Send + Sync>);
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
             let addrs: Addrs = Box::new(safe_addrs.into_iter());
             Ok(addrs)
@@ -159,7 +163,9 @@ pub fn build_ssrf_safe_client_for_url_with_ua(
         )));
     }
     if let Some(host) = url.host_str()
-        && let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>()
+        && let Ok(ip) = host
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse::<IpAddr>()
         && !policy.is_ip_allowed(ip, target_port)
     {
         return Err(DomainError::validation(format!(

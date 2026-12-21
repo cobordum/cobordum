@@ -1,11 +1,14 @@
-.PHONY: dev verify test clippy proofs e2e-ollama k8s-check docker
+.PHONY: dev verify fmt-check test clippy proofs k8s-check e2e-ollama docker evidence-test evidence
 
 # Zero-infrastructure local run (embedded SQLite, zero Redis/S3/Nginx)
 dev:
 	cargo run --bin cobordum -- serve
 
-# Full quality gate: clippy (-D warnings), unit/proptest/integration tests, Z3 formal proofs, K8s kustomize check
-verify: clippy test proofs k8s-check
+# Full quality gate: rustfmt, clippy (-D warnings), unit/proptest/integration tests, Z3 formal proofs, K8s kustomize check
+verify: fmt-check clippy test proofs k8s-check
+
+fmt-check:
+	cargo fmt --all -- --check
 
 clippy:
 	cargo clippy --workspace --all-targets -- -D warnings
@@ -17,7 +20,7 @@ test:
 e2e-ollama:
 	cargo test --workspace e2e_ollama_ -- --nocapture --test-threads=1
 
-# Run all 43 Z3 SMT-LIB2 formal safety & liveness proofs
+# Run all 55 Z3 SMT-LIB2 formal safety & liveness proofs across 8 proof files
 proofs:
 	./formal/run_proofs.sh
 
@@ -34,3 +37,11 @@ k8s-check:
 
 docker:
 	docker build -t cobordum:latest .
+
+# Run self-tests for the fail-closed CI/CD evidence harness (Python 3 stdlib only)
+evidence-test:
+	python3 -m unittest discover -s scripts/ci -p 'test_*.py' -v
+
+# Run local fail-closed evidence verification suite -> target/evidence/evidence-manifest.json & SUMMARY.md
+evidence: evidence-test
+	./scripts/ci/run_local_evidence.sh

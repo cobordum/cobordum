@@ -1,0 +1,54 @@
+name: "Setup Rust Toolchain & Cache"
+description: "Installs the repository-pinned Rust toolchain (rust-toolchain.toml) and configures Swatinem/rust-cache."
+
+inputs:
+  targets:
+    description: "Optional comma-separated Rust target triples to install"
+    required: false
+    default: ""
+  components:
+    description: "Optional comma-separated rustup components (e.g. clippy,rustfmt)"
+    required: false
+    default: ""
+  cache-key:
+    description: "Cache namespace to segregate debug/clippy/release profiles"
+    required: true
+  cache-on-failure:
+    description: "Persist cargo cache even if job fails"
+    required: false
+    default: "true"
+  skip-toolchain-install:
+    description: "Skip dtolnay/rust-toolchain when running inside a pre-baked rust container"
+    required: false
+    default: "false"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install pinned Rust toolchain
+      if: inputs.skip-toolchain-install != 'true'
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+      with:
+        targets: ${{ inputs.targets }}
+        components: ${{ inputs.components }}
+
+    - name: Add requested Rust targets (pre-baked container)
+      if: inputs.skip-toolchain-install == 'true' && inputs.targets != ''
+      shell: bash
+      env:
+        RUST_TARGETS: ${{ inputs.targets }}
+      run: |
+        set -euo pipefail
+        IFS=',' read -ra TARGET_ARR <<< "${RUST_TARGETS}"
+        for t in "${TARGET_ARR[@]}"; do
+          t_trim="${t//[[:space:]]/}"
+          if [[ -n "${t_trim}" ]]; then
+            rustup target add "${t_trim}"
+          fi
+        done
+
+    - name: Cache Cargo artifacts
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        shared-key: ${{ inputs.cache-key }}
+        cache-on-failure: ${{ inputs.cache-on-failure }}

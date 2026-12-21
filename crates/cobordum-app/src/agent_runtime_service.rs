@@ -10,9 +10,7 @@ use cobordum_domain::agent_config::{
     derive_subagent_config,
 };
 use cobordum_domain::audit::{AuditCategory, AuditOutcome};
-use cobordum_domain::budget::{
-    Budget, BudgetScope, ModelPricing, check_budget_enforcement,
-};
+use cobordum_domain::budget::{Budget, BudgetScope, ModelPricing, check_budget_enforcement};
 use cobordum_domain::compaction::{
     AtomicGroup, CompactionCandidateEvent, estimate_text_tokens, plan_compaction,
     recent_tail_target_tokens, usable_input_tokens,
@@ -23,18 +21,16 @@ use cobordum_domain::cron::{
 use cobordum_domain::error::{DomainError, DomainResult, ErrorCode};
 use cobordum_domain::events::{
     AgentEvent, AgentEventKind, AgentEventPayload, ContentBlock, InteractionUpdatePayload,
-    MAX_TOOL_RESULT_INLINE_BYTES, ModelOutputDeltaEvent, ModelUsage,
-    SseStreamEvent, TOOL_RESULT_PREVIEW_BYTES, ToolCallUpdateEvent, validate_input_content_blocks,
+    MAX_TOOL_RESULT_INLINE_BYTES, ModelOutputDeltaEvent, ModelUsage, SseStreamEvent,
+    TOOL_RESULT_PREVIEW_BYTES, ToolCallUpdateEvent, validate_input_content_blocks,
 };
 use cobordum_domain::execution::{
     AgentActivityState, AgentControlType, AgentInputDeliveryMode, AgentInputKind, AgentInputState,
     AgentState, DEFAULT_LEASE_DURATION_SECONDS, MAX_PENDING_AGENT_CONTENT_INPUTS,
-    MAX_SCHEDULED_AGENT_CONTENT_INPUTS, MAX_SELF_SCHEDULED_CRONS, ToolCallCaller,
-    ToolCallOutcome, ToolCallState, ToolCallType, model_retry_backoff,
+    MAX_SCHEDULED_AGENT_CONTENT_INPUTS, MAX_SELF_SCHEDULED_CRONS, ToolCallCaller, ToolCallOutcome,
+    ToolCallState, ToolCallType, model_retry_backoff,
 };
-use cobordum_domain::guardrails::{
-    evaluate_text_guardrails, evaluate_tool_execution_guardrails,
-};
+use cobordum_domain::guardrails::{evaluate_text_guardrails, evaluate_tool_execution_guardrails};
 use cobordum_domain::integration::{Integration, IntegrationKind};
 use cobordum_domain::interaction::{
     AgentInteraction, AgentInteractionKind, AgentInteractionState, InteractionForm,
@@ -53,8 +49,8 @@ use cobordum_domain::sandbox_contract::{
 };
 use cobordum_domain::swarm::{
     AgentIdentityView, AgentRelation, InterAgentAction, MAX_SWARM_AGENTS,
-    MAX_SWARM_MESSAGES_PER_AGENT, SpawnQuotaInput, authorize_inter_agent_action,
-    check_spawn_quota, classify_agent_relation, collect_descendant_ids, is_descendant_of,
+    MAX_SWARM_MESSAGES_PER_AGENT, SpawnQuotaInput, authorize_inter_agent_action, check_spawn_quota,
+    classify_agent_relation, collect_descendant_ids, is_descendant_of,
 };
 use cobordum_domain::tool_catalog::{builtin_tool_catalog, capability_for_tool};
 use cobordum_domain::webhook::{EventWebhook, OtelExporter, WebhookEventType, WebhookScopeType};
@@ -811,7 +807,8 @@ impl AgentRuntimeService {
                 if let Ok(existing) = serde_json::from_value::<AgentInputRecord>(r.payload.clone())
                     && existing.idempotency_key.as_deref() == Some(key.as_str())
                 {
-                    if existing.content_blocks == blocks && existing.delivery_mode == delivery_mode {
+                    if existing.content_blocks == blocks && existing.delivery_mode == delivery_mode
+                    {
                         return Ok(existing);
                     }
                     return Err(DomainError::new(
@@ -1269,7 +1266,10 @@ impl AgentRuntimeService {
     ) -> DomainResult<ToolCallRecord> {
         ctx.require_project(org_id, project_id, Action::AgentOperate)?;
         let _ = self.get_agent(ctx, org_id, project_id, agent_id).await?;
-        if !matches!(outcome, ToolCallOutcome::Succeeded | ToolCallOutcome::Failed) {
+        if !matches!(
+            outcome,
+            ToolCallOutcome::Succeeded | ToolCallOutcome::Failed
+        ) {
             return Err(DomainError::validation(
                 "custom tool result submission only accepts succeeded or failed outcome",
             ));
@@ -1512,7 +1512,9 @@ impl AgentRuntimeService {
         &self,
         agent_id: PublicId,
         opening_input: AgentInputRecord,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = DomainResult<TurnRunSummary>> + Send + '_>> {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = DomainResult<TurnRunSummary>> + Send + '_>,
+    > {
         Box::pin(async move {
             let start = Instant::now();
             let worker_id = format!("worker-{}", self.deps.ids.next_uuid());
@@ -1545,7 +1547,11 @@ impl AgentRuntimeService {
             let was_cancelled = *cancel_rx.borrow();
             lease_renew_handle.abort();
             self.unregister_cancel_signal(agent_id, &cancel_tx).await;
-            let _ = self.deps.events.release_runtime_lock(agent_id, lock_id).await;
+            let _ = self
+                .deps
+                .events
+                .release_runtime_lock(agent_id, lock_id)
+                .await;
 
             // Round 2 H2 / M1: Close check-then-unlock lost-wakeup race!
             // If a new input was enqueued right between our last drain check and `release_runtime_lock`,
@@ -1874,7 +1880,10 @@ impl AgentRuntimeService {
 
         for _step in 0..max_steps {
             // C1: Abort immediately if agent was cancelled or archived before invoking model.
-            if self.is_turn_cancelled_or_archived(agent.id, cancel_rx).await? {
+            if self
+                .is_turn_cancelled_or_archived(agent.id, cancel_rx)
+                .await?
+            {
                 self.save_agent_idle_if_active(agent).await?;
                 return Ok(TurnRunSummary {
                     turn_id,
@@ -1901,10 +1910,7 @@ impl AgentRuntimeService {
             .await?;
 
             let (api_format, api_variant, base_url, auth_header) = self
-                .resolve_model_endpoint(
-                    agent.org_id,
-                    &compiled.definition.model.provider_config,
-                )
+                .resolve_model_endpoint(agent.org_id, &compiled.definition.model.provider_config)
                 .await?;
 
             // Compact old conversation events into a durable ContextCheckpoint when exceeding context budget
@@ -2033,7 +2039,10 @@ impl AgentRuntimeService {
             };
 
             // C1: Re-check cancelled/archived after LLM returns before emitting output or running tools.
-            if self.is_turn_cancelled_or_archived(agent.id, cancel_rx).await? {
+            if self
+                .is_turn_cancelled_or_archived(agent.id, cancel_rx)
+                .await?
+            {
                 self.save_agent_idle_if_active(agent).await?;
                 return Ok(TurnRunSummary {
                     turn_id,
@@ -2205,7 +2214,10 @@ impl AgentRuntimeService {
 
             for mut tc in pending_calls {
                 // C1: Re-check cancelled/archived before executing every tool call!
-                if self.is_turn_cancelled_or_archived(agent.id, cancel_rx).await? {
+                if self
+                    .is_turn_cancelled_or_archived(agent.id, cancel_rx)
+                    .await?
+                {
                     self.save_agent_idle_if_active(agent).await?;
                     return Ok(TurnRunSummary {
                         turn_id,
@@ -2256,7 +2268,10 @@ impl AgentRuntimeService {
                 }
 
                 // `ask_question` opens a human Question interaction and pauses
-                if tc.name == "ask_question" && tool_enabled && perm_mode != ToolPermissionMode::AlwaysDeny {
+                if tc.name == "ask_question"
+                    && tool_enabled
+                    && perm_mode != ToolPermissionMode::AlwaysDeny
+                {
                     let interaction = self.open_question_interaction(agent, &tc).await?;
                     tc.state = ToolCallState::Waiting;
                     self.save_tool_call(&tc).await?;
@@ -2315,14 +2330,18 @@ impl AgentRuntimeService {
                                 BrokerDecision::Granted(grant) => {
                                     // HTTP C1: Support distributed Zone A -> Zone B ExecutionGrant/Receipt handoff
                                     // when `remote_exec_zone_b` is enabled, or in-process verified Zone B execution.
-                                    let receipt_outcome: DomainResult<(ExecutionResultReceipt, TaintLevel)> = if self.deps.config.remote_exec_zone_b {
+                                    let receipt_outcome: DomainResult<(
+                                        ExecutionResultReceipt,
+                                        TaintLevel,
+                                    )> = if self.deps.config.remote_exec_zone_b {
                                         self.dispatch_and_await_zone_b_receipt(
                                             agent, &contract, &intent, &grant, cancel_rx,
                                         )
                                         .await
                                     } else {
-                                        self.contract_broker
-                                            .verify_grant_in_exec_sandbox(&contract, &intent, &grant)?;
+                                        self.contract_broker.verify_grant_in_exec_sandbox(
+                                            &contract, &intent, &grant,
+                                        )?;
                                         let t0 = Instant::now();
                                         let raw = self
                                             .dispatch_builtin_or_mcp_tool(
@@ -2335,15 +2354,16 @@ impl AgentRuntimeService {
                                         let dur = t0.elapsed().as_millis() as u64;
                                         match raw {
                                             Ok((text, structured, observed_taint)) => {
-                                                let receipt = self.contract_broker.seal_execution_receipt(
-                                                    &contract,
-                                                    &grant,
-                                                    true,
-                                                    &text,
-                                                    structured,
-                                                    Vec::new(),
-                                                    dur,
-                                                )?;
+                                                let receipt =
+                                                    self.contract_broker.seal_execution_receipt(
+                                                        &contract,
+                                                        &grant,
+                                                        true,
+                                                        &text,
+                                                        structured,
+                                                        Vec::new(),
+                                                        dur,
+                                                    )?;
                                                 Ok((receipt, observed_taint))
                                             }
                                             Err(err) => Err(err),
@@ -2352,7 +2372,9 @@ impl AgentRuntimeService {
                                     match receipt_outcome {
                                         Ok((receipt, observed_taint)) => {
                                             use cobordum_ports::sandbox_zone::ContractBrokerPort as _;
-                                            self.contract_broker.verify_receipt(&grant, &receipt).await?;
+                                            self.contract_broker
+                                                .verify_receipt(&grant, &receipt)
+                                                .await?;
                                             let out_gr = evaluate_text_guardrails(
                                                 &self.deps.config.default_guardrails,
                                                 &receipt.output_text,
@@ -2361,11 +2383,14 @@ impl AgentRuntimeService {
                                             for v in &out_gr.violations {
                                                 triggered_guardrails.push(v.rule_id.clone());
                                             }
-                                            let tool_taint = observed_taint.join(out_gr.resulting_taint);
+                                            let tool_taint =
+                                                observed_taint.join(out_gr.resulting_taint);
                                             if !receipt.succeeded {
                                                 Ok((
                                                     ToolCallOutcome::Failed,
-                                                    out_gr.sanitized_text.unwrap_or(receipt.output_text),
+                                                    out_gr
+                                                        .sanitized_text
+                                                        .unwrap_or(receipt.output_text),
                                                     receipt.structured_data,
                                                     tool_taint,
                                                 ))
@@ -2380,7 +2405,9 @@ impl AgentRuntimeService {
                                             } else {
                                                 Ok((
                                                     ToolCallOutcome::Succeeded,
-                                                    out_gr.sanitized_text.unwrap_or(receipt.output_text),
+                                                    out_gr
+                                                        .sanitized_text
+                                                        .unwrap_or(receipt.output_text),
                                                     receipt.structured_data,
                                                     tool_taint,
                                                 ))
@@ -2409,12 +2436,7 @@ impl AgentRuntimeService {
                                 }
                                 BrokerDecision::Denied { reason } => {
                                     contract_violations += 1;
-                                    Ok((
-                                        ToolCallOutcome::Denied,
-                                        reason,
-                                        None,
-                                        TaintLevel::Trusted,
-                                    ))
+                                    Ok((ToolCallOutcome::Denied, reason, None, TaintLevel::Trusted))
                                 }
                             }
                         }
@@ -2435,7 +2457,10 @@ impl AgentRuntimeService {
                         }
                         let tainted_privileged = current_taint == TaintLevel::Untrusted
                             && capability_for_tool(&tc.name).is_privileged_side_effect();
-                        if !tool_enabled || !gr.allowed || perm_mode == ToolPermissionMode::AlwaysDeny {
+                        if !tool_enabled
+                            || !gr.allowed
+                            || perm_mode == ToolPermissionMode::AlwaysDeny
+                        {
                             let reason = if !tool_enabled {
                                 format!("tool '{}' is not enabled in agent config", tc.name)
                             } else if !gr.allowed {
@@ -2447,12 +2472,7 @@ impl AgentRuntimeService {
                             } else {
                                 format!("tool '{}' is denied by always_deny permission", tc.name)
                             };
-                            Ok((
-                                ToolCallOutcome::Denied,
-                                reason,
-                                None,
-                                TaintLevel::Trusted,
-                            ))
+                            Ok((ToolCallOutcome::Denied, reason, None, TaintLevel::Trusted))
                         } else if gr.require_approval
                             || perm_mode == ToolPermissionMode::AlwaysAsk
                             || tainted_privileged
@@ -2460,9 +2480,8 @@ impl AgentRuntimeService {
                             let reason = tainted_privileged.then_some(
                                 "tainted context requires human approval for privileged side effect",
                             );
-                            let interaction = self
-                                .open_permission_interaction(agent, &tc, reason)
-                                .await?;
+                            let interaction =
+                                self.open_permission_interaction(agent, &tc, reason).await?;
                             tc.state = ToolCallState::AwaitingPermission;
                             self.save_tool_call(&tc).await?;
                             self.emit_tool_call_update(agent, &tc, Some(&interaction))
@@ -2473,12 +2492,7 @@ impl AgentRuntimeService {
                             continue;
                         } else {
                             match self
-                                .dispatch_builtin_or_mcp_tool(
-                                    agent,
-                                    compiled,
-                                    &tc,
-                                    current_taint,
-                                )
+                                .dispatch_builtin_or_mcp_tool(agent, compiled, &tc, current_taint)
                                 .await
                             {
                                 Ok((text, structured, observed_taint)) => {
@@ -2539,7 +2553,10 @@ impl AgentRuntimeService {
                             Bytes::from(output_text.clone()),
                         )
                         .await?;
-                    let preview: String = output_text.chars().take(TOOL_RESULT_PREVIEW_BYTES).collect();
+                    let preview: String = output_text
+                        .chars()
+                        .take(TOOL_RESULT_PREVIEW_BYTES)
+                        .collect();
                     output_text = format!(
                         "{preview}\n\n[Output truncated: full {} bytes saved to /artifacts/{}]",
                         art.size_bytes,
@@ -2716,7 +2733,12 @@ impl AgentRuntimeService {
         human_approved: bool,
         turn_tool_calls: u32,
         consecutive_errors: u32,
-    ) -> DomainResult<(ToolCallOutcome, String, Option<serde_json::Value>, TaintLevel)> {
+    ) -> DomainResult<(
+        ToolCallOutcome,
+        String,
+        Option<serde_json::Value>,
+        TaintLevel,
+    )> {
         // Round 3 M1 & C4: Respect live-updated disabled tools and `AlwaysDeny` permissions for
         // BOTH built-in/custom AND MCP tools even on human-approved interactions!
         let (tool_enabled, perm_mode) = if tc.name.starts_with("mcp__") {
@@ -2821,7 +2843,9 @@ impl AgentRuntimeService {
                         (receipt, obs_taint)
                     };
                     use cobordum_ports::sandbox_zone::ContractBrokerPort as _;
-                    self.contract_broker.verify_receipt(&grant, &receipt).await?;
+                    self.contract_broker
+                        .verify_receipt(&grant, &receipt)
+                        .await?;
                     let out_gr = evaluate_text_guardrails(
                         &self.deps.config.default_guardrails,
                         &receipt.output_text,
@@ -2852,12 +2876,9 @@ impl AgentRuntimeService {
                     }
                 }
                 BrokerDecision::Denied { reason }
-                | BrokerDecision::RequireHumanApproval { reason } => Ok((
-                    ToolCallOutcome::Denied,
-                    reason,
-                    None,
-                    TaintLevel::Trusted,
-                )),
+                | BrokerDecision::RequireHumanApproval { reason } => {
+                    Ok((ToolCallOutcome::Denied, reason, None, TaintLevel::Trusted))
+                }
             }
         } else {
             if perm_mode == ToolPermissionMode::AlwaysDeny {
@@ -2928,7 +2949,9 @@ impl AgentRuntimeService {
                 .mcp
                 .as_ref()
                 .and_then(|m| m.get(server_key))
-                .ok_or_else(|| DomainError::not_found(format!("MCP server '{server_key}' not configured")))?;
+                .ok_or_else(|| {
+                    DomainError::not_found(format!("MCP server '{server_key}' not configured"))
+                })?;
             let auth_header = self
                 .resolve_mcp_auth_header(agent.org_id, agent.project_id, srv)
                 .await?;
@@ -2943,7 +2966,11 @@ impl AgentRuntimeService {
                 )
                 .await?;
             let text = serde_json::to_string(&res.content).unwrap_or_else(|_| "[]".to_owned());
-            return Ok((text, Some(serde_json::json!(res.content)), TaintLevel::Untrusted));
+            return Ok((
+                text,
+                Some(serde_json::json!(res.content)),
+                TaintLevel::Untrusted,
+            ));
         }
 
         match tc.name.as_str() {
@@ -3000,10 +3027,7 @@ impl AgentRuntimeService {
                             let full = format!("/artifacts/{}", art.id.encode());
                             if prefix.is_empty()
                                 || art.id.encode().starts_with(prefix)
-                                || art
-                                    .filename
-                                    .as_deref()
-                                    .is_some_and(|f| f.contains(prefix))
+                                || art.filename.as_deref().is_some_and(|f| f.contains(prefix))
                             {
                                 entries.push(serde_json::json!({
                                     "path": full,
@@ -3050,7 +3074,11 @@ impl AgentRuntimeService {
                             .get_memory_store_by_name(agent.org_id, agent.project_id, &ms.name)
                             .await?
                         {
-                            for f in self.secret_skill_memory.list_memory_files(store.id, None).await? {
+                            for f in self
+                                .secret_skill_memory
+                                .list_memory_files(store.id, None)
+                                .await?
+                            {
                                 entries.push(serde_json::json!({
                                     "path": format!("/memory/{}/{}", store.name, f.path),
                                     "size_bytes": f.size_bytes,
@@ -3099,7 +3127,9 @@ impl AgentRuntimeService {
                     .map(|n| n as usize);
                 let (full_text, digest) = if let Some(rest) = path.strip_prefix("/memory/") {
                     let Some((store_name, rel_path)) = rest.split_once('/') else {
-                        return Err(DomainError::validation("invalid /memory/<store>/<file> path"));
+                        return Err(DomainError::validation(
+                            "invalid /memory/<store>/<file> path",
+                        ));
                     };
                     let mounted = compiled
                         .definition
@@ -3164,9 +3194,9 @@ impl AgentRuntimeService {
                     .get("path")
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| DomainError::validation("storage_write requires 'path'"))?;
-                let rest = path
-                    .strip_prefix("/memory/")
-                    .ok_or_else(|| DomainError::validation("storage_write path must start with /memory/"))?;
+                let rest = path.strip_prefix("/memory/").ok_or_else(|| {
+                    DomainError::validation("storage_write path must start with /memory/")
+                })?;
                 let (store_name, rel_path) = rest
                     .split_once('/')
                     .ok_or_else(|| DomainError::validation("expected /memory/<store>/<path>"))?;
@@ -3301,8 +3331,9 @@ impl AgentRuntimeService {
                     } else {
                         pattern.to_owned()
                     };
-                    let re = regex::Regex::new(&re_str)
-                        .map_err(|e| DomainError::validation(format!("invalid search regex: {e}")))?;
+                    let re = regex::Regex::new(&re_str).map_err(|e| {
+                        DomainError::validation(format!("invalid search regex: {e}"))
+                    })?;
                     let target_id = path.strip_prefix("/artifacts/").filter(|s| !s.is_empty());
                     let arts = self
                         .deps
@@ -3361,7 +3392,12 @@ impl AgentRuntimeService {
                     {
                         for mut m in self
                             .secret_skill_memory
-                            .search_memory_store(store.id, pattern, case_i, limit.saturating_add(offset_line))
+                            .search_memory_store(
+                                store.id,
+                                pattern,
+                                case_i,
+                                limit.saturating_add(offset_line),
+                            )
                             .await?
                         {
                             let line_no = m
@@ -3409,7 +3445,8 @@ impl AgentRuntimeService {
                                     let line_no = m
                                         .get("line")
                                         .and_then(serde_json::Value::as_u64)
-                                        .unwrap_or(0) as usize;
+                                        .unwrap_or(0)
+                                        as usize;
                                     if line_no < offset_line {
                                         continue;
                                     }
@@ -3498,8 +3535,9 @@ impl AgentRuntimeService {
                     .get("pattern")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or(".*");
-                let re = regex::Regex::new(&format!("(?i){pat}"))
-                    .map_err(|e| DomainError::validation(format!("invalid tool_search regex: {e}")))?;
+                let re = regex::Regex::new(&format!("(?i){pat}")).map_err(|e| {
+                    DomainError::validation(format!("invalid tool_search regex: {e}"))
+                })?;
                 let max_res = tc
                     .input
                     .get("max_results")
@@ -3551,9 +3589,8 @@ impl AgentRuntimeService {
                                     .and_then(|o| o.enabled)
                                     .or(srv.default_enabled)
                                     .unwrap_or(true);
-                                let deferred = override_cfg
-                                    .map(|o| o.deferred)
-                                    .unwrap_or(srv.deferred);
+                                let deferred =
+                                    override_cfg.map(|o| o.deferred).unwrap_or(srv.deferred);
                                 if !enabled || !deferred {
                                     continue;
                                 }
@@ -3582,20 +3619,26 @@ impl AgentRuntimeService {
                     .and_then(serde_json::Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| DomainError::validation("spawn_agent requires non-empty 'agent'"))?;
+                    .ok_or_else(|| {
+                        DomainError::validation("spawn_agent requires non-empty 'agent'")
+                    })?;
                 let task = tc
                     .input
                     .get("task")
                     .and_then(serde_json::Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| DomainError::validation("spawn_agent requires non-empty 'task'"))?;
+                    .ok_or_else(|| {
+                        DomainError::validation("spawn_agent requires non-empty 'task'")
+                    })?;
                 let sub_def = compiled
                     .definition
                     .subagents
                     .as_ref()
                     .and_then(|s| s.get(key))
-                    .ok_or_else(|| DomainError::not_found(format!("subagent '{key}' not defined")))?;
+                    .ok_or_else(|| {
+                        DomainError::not_found(format!("subagent '{key}' not defined"))
+                    })?;
 
                 // C1 & H4: Serialize spawn quota check + child creation with cascade archive per project.
                 let spawn_lock = self.get_spawn_lock(agent.project_id).await;
@@ -4074,7 +4117,8 @@ impl AgentRuntimeService {
                     let max_msgs = fresh_target
                         .swarm_max_messages_per_agent
                         .unwrap_or(MAX_SWARM_MESSAGES_PER_AGENT)
-                        .min(MAX_SWARM_MESSAGES_PER_AGENT) as usize;
+                        .min(MAX_SWARM_MESSAGES_PER_AGENT)
+                        as usize;
                     let target_inputs = self
                         .deps
                         .resources
@@ -4202,9 +4246,17 @@ impl AgentRuntimeService {
                     cascaded_stopped_ids = desc_ids.into_iter().map(|id| id.encode()).collect();
                 } else {
                     let has_in_flight = self.trigger_cancel_signal(target.id).await;
-                    let _ = self.deps.events.request_cancel_runtime_lock(target.id).await;
-                    self.cancel_pending_inputs_internal(target.org_id, target.project_id, target.id)
-                        .await?;
+                    let _ = self
+                        .deps
+                        .events
+                        .request_cancel_runtime_lock(target.id)
+                        .await;
+                    self.cancel_pending_inputs_internal(
+                        target.org_id,
+                        target.project_id,
+                        target.id,
+                    )
+                    .await?;
                     let _ = self
                         .deps
                         .event_bus
@@ -4423,7 +4475,9 @@ impl AgentRuntimeService {
                     .input
                     .get("process_id")
                     .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| DomainError::validation("watch_process requires 'process_id'"))?;
+                    .ok_or_else(|| {
+                        DomainError::validation("watch_process requires 'process_id'")
+                    })?;
                 let pid = PublicId::parse(IdKind::Process, pid_s)?;
                 let proc_rec = self.load_agent_process(agent, pid).await?;
                 let offset_byte = tc
@@ -4442,13 +4496,19 @@ impl AgentRuntimeService {
                     }
                     &proc_rec.output_buffer[idx..]
                 };
-                let matched = if let Some(pat) = tc.input.get("pattern").and_then(serde_json::Value::as_str) {
+                let matched = if let Some(pat) =
+                    tc.input.get("pattern").and_then(serde_json::Value::as_str)
+                {
                     let re = regex::Regex::new(pat).map_err(|e| {
                         DomainError::validation(format!("invalid watch_process regex: {e}"))
                     })?;
                     re.is_match(tail)
                 } else {
-                    !tail.is_empty() || matches!(proc_rec.state, ProcessState::Exited | ProcessState::Failed | ProcessState::Killed)
+                    !tail.is_empty()
+                        || matches!(
+                            proc_rec.state,
+                            ProcessState::Exited | ProcessState::Failed | ProcessState::Killed
+                        )
                 };
                 let val = serde_json::json!({
                     "process_id": proc_rec.id.encode(),
@@ -4465,7 +4525,9 @@ impl AgentRuntimeService {
                     .input
                     .get("process_id")
                     .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| DomainError::validation("write_process requires 'process_id'"))?;
+                    .ok_or_else(|| {
+                        DomainError::validation("write_process requires 'process_id'")
+                    })?;
                 let data = tc
                     .input
                     .get("data")
@@ -4590,14 +4652,11 @@ impl AgentRuntimeService {
                     .secret_skill_memory
                     .list_project_skills_with_grants_internal(agent.org_id, agent.project_id)
                     .await?;
-                let skill = skills
-                    .into_iter()
-                    .find(|s| s.name == name)
-                    .ok_or_else(|| {
-                        DomainError::not_found(format!(
-                            "skill '{name}' not found or not granted to project"
-                        ))
-                    })?;
+                let skill = skills.into_iter().find(|s| s.name == name).ok_or_else(|| {
+                    DomainError::not_found(format!(
+                        "skill '{name}' not found or not granted to project"
+                    ))
+                })?;
                 let val = serde_json::json!({
                     "id": skill.id.encode(),
                     "name": skill.name,
@@ -4682,7 +4741,9 @@ impl AgentRuntimeService {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
-                        DomainError::validation("create_scheduled_message requires non-empty 'message'")
+                        DomainError::validation(
+                            "create_scheduled_message requires non-empty 'message'",
+                        )
                     })?;
                 let now = self.deps.clock.now();
                 let oid_s = agent.org_id.encode();
@@ -4885,7 +4946,9 @@ impl AgentRuntimeService {
                     .input
                     .get("id")
                     .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| DomainError::validation("delete_scheduled_message requires 'id'"))?;
+                    .ok_or_else(|| {
+                        DomainError::validation("delete_scheduled_message requires 'id'")
+                    })?;
                 let parsed = PublicId::parse_any(id_s)?;
                 match parsed.kind() {
                     IdKind::CronTrigger => {
@@ -4905,7 +4968,10 @@ impl AgentRuntimeService {
                         }
                         self.deps
                             .resources
-                            .soft_delete(crate::platform_service::KIND_CRON_TRIGGER, &parsed.encode())
+                            .soft_delete(
+                                crate::platform_service::KIND_CRON_TRIGGER,
+                                &parsed.encode(),
+                            )
                             .await?;
                     }
                     IdKind::AgentInput => {
@@ -4961,16 +5027,15 @@ impl AgentRuntimeService {
             }
             "inspect_machine" => {
                 let machines = self.resolve_agent_granted_machines(agent, compiled).await?;
-                let target = if let Some(mid_s) =
-                    tc.input.get("machine_id").and_then(serde_json::Value::as_str)
+                let target = if let Some(mid_s) = tc
+                    .input
+                    .get("machine_id")
+                    .and_then(serde_json::Value::as_str)
                 {
                     let mid = PublicId::parse(IdKind::Machine, mid_s)?;
-                    machines
-                        .into_iter()
-                        .find(|m| m.id == mid)
-                        .ok_or_else(|| {
-                            DomainError::not_found("machine not found or not granted to agent")
-                        })?
+                    machines.into_iter().find(|m| m.id == mid).ok_or_else(|| {
+                        DomainError::not_found("machine not found or not granted to agent")
+                    })?
                 } else {
                     machines.into_iter().next().ok_or_else(|| {
                         DomainError::not_found("no machines attached to this agent")
@@ -4985,7 +5050,9 @@ impl AgentRuntimeService {
                     .resolve_agent_granted_pool(
                         agent,
                         compiled,
-                        tc.input.get("machine_pool_id").and_then(serde_json::Value::as_str),
+                        tc.input
+                            .get("machine_pool_id")
+                            .and_then(serde_json::Value::as_str),
                     )
                     .await?;
                 let cpu = tc
@@ -5038,10 +5105,16 @@ impl AgentRuntimeService {
                 };
 
                 // M2: Resolve env_overlay & project-accessible secret_env_overlay from matching machine_source
-                let matching_source = compiled.definition.machine_sources.as_ref().and_then(|srcs| {
-                    srcs.iter()
-                        .find(|s| s.machine_pool_name.as_deref() == Some(pool.name.as_str()))
-                });
+                let matching_source =
+                    compiled
+                        .definition
+                        .machine_sources
+                        .as_ref()
+                        .and_then(|srcs| {
+                            srcs.iter().find(|s| {
+                                s.machine_pool_name.as_deref() == Some(pool.name.as_str())
+                            })
+                        });
                 let mut env_pairs: Vec<(String, String)> = Vec::new();
                 if let Some(src) = matching_source {
                     for (k, v_opt) in &src.env_overlay {
@@ -5068,9 +5141,8 @@ impl AgentRuntimeService {
                                     meta.id,
                                 )
                                 .await?;
-                            if let Some(val) = decrypted
-                                .get("value")
-                                .or_else(|| decrypted.values().next())
+                            if let Some(val) =
+                                decrypted.get("value").or_else(|| decrypted.values().next())
                             {
                                 env_pairs.push((env_key.clone(), val.clone()));
                             }
@@ -5122,7 +5194,12 @@ impl AgentRuntimeService {
                             .await?
                             .into_iter()
                             .filter_map(|r| serde_json::from_value::<Machine>(r.payload).ok())
-                            .filter(|m| !matches!(m.status, MachineStatus::Deleted | MachineStatus::Deleting))
+                            .filter(|m| {
+                                !matches!(
+                                    m.status,
+                                    MachineStatus::Deleted | MachineStatus::Deleting
+                                )
+                            })
                             .count() as u32;
                         if active_pool_machines >= max_m {
                             return Err(DomainError::conflict(format!(
@@ -5259,15 +5336,14 @@ impl AgentRuntimeService {
                     .input
                     .get("machine_id")
                     .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| DomainError::validation("delete_machine requires 'machine_id'"))?;
+                    .ok_or_else(|| {
+                        DomainError::validation("delete_machine requires 'machine_id'")
+                    })?;
                 let mid = PublicId::parse(IdKind::Machine, mid_s)?;
                 let machines = self.resolve_agent_granted_machines(agent, compiled).await?;
-                let target = machines
-                    .into_iter()
-                    .find(|m| m.id == mid)
-                    .ok_or_else(|| {
-                        DomainError::not_found("machine not found or not granted to agent")
-                    })?;
+                let target = machines.into_iter().find(|m| m.id == mid).ok_or_else(|| {
+                    DomainError::not_found("machine not found or not granted to agent")
+                })?;
                 if target.kind != MachineKind::Pool {
                     return Err(DomainError::forbidden(
                         "agents may only delete pool-provisioned machines",
@@ -5277,7 +5353,10 @@ impl AgentRuntimeService {
                     && let Some(pool_rec) = self
                         .deps
                         .resources
-                        .get(crate::platform_service::KIND_MACHINE_POOL, &pool_id.encode())
+                        .get(
+                            crate::platform_service::KIND_MACHINE_POOL,
+                            &pool_id.encode(),
+                        )
                         .await?
                     && let Ok(pool) = serde_json::from_value::<MachinePool>(pool_rec.payload)
                     && let Some(res_id) = target.provider_resource_id.as_deref()
@@ -5353,8 +5432,10 @@ impl AgentRuntimeService {
                     ));
                 }
                 let machines = self.resolve_agent_granted_machines(agent, compiled).await?;
-                let target = if let Some(mid_s) =
-                    tc.input.get("machine_id").and_then(serde_json::Value::as_str)
+                let target = if let Some(mid_s) = tc
+                    .input
+                    .get("machine_id")
+                    .and_then(serde_json::Value::as_str)
                 {
                     let mid = PublicId::parse(IdKind::Machine, mid_s)?;
                     machines.into_iter().find(|m| m.id == mid).ok_or_else(|| {
@@ -5429,8 +5510,10 @@ impl AgentRuntimeService {
                     ));
                 }
                 let machines = self.resolve_agent_granted_machines(agent, compiled).await?;
-                let target = if let Some(mid_s) =
-                    tc.input.get("machine_id").and_then(serde_json::Value::as_str)
+                let target = if let Some(mid_s) = tc
+                    .input
+                    .get("machine_id")
+                    .and_then(serde_json::Value::as_str)
                 {
                     let mid = PublicId::parse(IdKind::Machine, mid_s)?;
                     machines.into_iter().find(|m| m.id == mid).ok_or_else(|| {
@@ -5826,7 +5909,12 @@ impl AgentRuntimeService {
         &self,
         org_id: PublicId,
         provider_config_name: &str,
-    ) -> DomainResult<(ModelApiFormat, ModelApiVariant, String, Option<(String, String)>)> {
+    ) -> DomainResult<(
+        ModelApiFormat,
+        ModelApiVariant,
+        String,
+        Option<(String, String)>,
+    )> {
         if let Some(rec) = self
             .deps
             .resources
@@ -5939,7 +6027,11 @@ impl AgentRuntimeService {
         tc: &ToolCallRecord,
     ) -> DomainResult<AgentInteraction> {
         let mut questions = Vec::new();
-        if let Some(arr) = tc.input.get("questions").and_then(serde_json::Value::as_array) {
+        if let Some(arr) = tc
+            .input
+            .get("questions")
+            .and_then(serde_json::Value::as_array)
+        {
             for q in arr {
                 let prompt = q
                     .get("prompt")
@@ -6846,10 +6938,7 @@ impl AgentRuntimeService {
                     .get("provider_model_slug")
                     .and_then(serde_json::Value::as_str)
                     == Some(model_name)
-                || r.payload
-                    .get("name")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(model_name);
+                || r.payload.get("name").and_then(serde_json::Value::as_str) == Some(model_name);
             if matches_name
                 && let Some(pricing_v) = r.payload.get("pricing")
                 && !pricing_v.is_null()
@@ -6926,8 +7015,7 @@ impl AgentRuntimeService {
                 let in_scope = match budget.scope {
                     BudgetScope::Org => true,
                     BudgetScope::Project => {
-                        ur.project_id.as_deref()
-                            == budget.project_id.map(|p| p.encode()).as_deref()
+                        ur.project_id.as_deref() == budget.project_id.map(|p| p.encode()).as_deref()
                     }
                     BudgetScope::Profile => {
                         ur.payload
@@ -6936,8 +7024,7 @@ impl AgentRuntimeService {
                             == budget.agent_profile_id.map(|p| p.encode()).as_deref()
                     }
                     BudgetScope::Agent => {
-                        ur.parent_id.as_deref()
-                            == budget.agent_id.map(|a| a.encode()).as_deref()
+                        ur.parent_id.as_deref() == budget.agent_id.map(|a| a.encode()).as_deref()
                     }
                 };
                 if in_scope
@@ -7208,13 +7295,14 @@ impl AgentRuntimeService {
                 .get(KIND_EXEC_RECEIPT, &grant_id_s)
                 .await?
             {
-                let receipt: ExecutionResultReceipt = if let Some(r_val) = rec.payload.get("receipt") {
-                    serde_json::from_value(r_val.clone())
-                        .map_err(|e| DomainError::internal(e.to_string()))?
-                } else {
-                    serde_json::from_value(rec.payload.clone())
-                        .map_err(|e| DomainError::internal(e.to_string()))?
-                };
+                let receipt: ExecutionResultReceipt =
+                    if let Some(r_val) = rec.payload.get("receipt") {
+                        serde_json::from_value(r_val.clone())
+                            .map_err(|e| DomainError::internal(e.to_string()))?
+                    } else {
+                        serde_json::from_value(rec.payload.clone())
+                            .map_err(|e| DomainError::internal(e.to_string()))?
+                    };
                 let observed_taint: TaintLevel = rec
                     .payload
                     .get("observed_taint")
@@ -7375,7 +7463,12 @@ impl AgentRuntimeService {
             .await?
             .ok_or_else(|| DomainError::not_found("claimed execution grant disappeared"))?;
 
-        let exec_outcome: DomainResult<(ExecutionGrant, SandboxContract, ExecutionResultReceipt, TaintLevel)> = async {
+        let exec_outcome: DomainResult<(
+            ExecutionGrant,
+            SandboxContract,
+            ExecutionResultReceipt,
+            TaintLevel,
+        )> = async {
             let grant: ExecutionGrant = serde_json::from_value(
                 rec.payload
                     .get("grant")
@@ -7678,8 +7771,7 @@ impl AgentRuntimeService {
                 let scope_matches = match wh.scope_type {
                     WebhookScopeType::Project => true,
                     WebhookScopeType::Profile => {
-                        wh.agent_profile_id.is_some()
-                            && wh.agent_profile_id == ev.agent_profile_id
+                        wh.agent_profile_id.is_some() && wh.agent_profile_id == ev.agent_profile_id
                     }
                     WebhookScopeType::Agent => wh.agent_id == Some(ev.agent_id),
                 };
@@ -7709,13 +7801,7 @@ impl AgentRuntimeService {
                 if let Err(err) = svc
                     .deps
                     .webhook_delivery
-                    .send_webhook(
-                        &wh.url,
-                        &delivery_id,
-                        ts,
-                        signing_secret.as_deref(),
-                        &body,
-                    )
+                    .send_webhook(&wh.url, &delivery_id, ts, signing_secret.as_deref(), &body)
                     .await
                 {
                     tracing::warn!(
@@ -7778,11 +7864,7 @@ impl AgentRuntimeService {
                 }
                 let signing_secret = if let Some(sec_id) = wh.signing_secret_id {
                     svc.secret_skill_memory
-                        .decrypt_project_accessible_secret(
-                            update.org_id,
-                            update.project_id,
-                            sec_id,
-                        )
+                        .decrypt_project_accessible_secret(update.org_id, update.project_id, sec_id)
                         .await
                         .ok()
                         .and_then(|m| m.get("value").cloned())
@@ -7794,13 +7876,7 @@ impl AgentRuntimeService {
                 if let Err(err) = svc
                     .deps
                     .webhook_delivery
-                    .send_webhook(
-                        &wh.url,
-                        &delivery_id,
-                        ts,
-                        signing_secret.as_deref(),
-                        &body,
-                    )
+                    .send_webhook(&wh.url, &delivery_id, ts, signing_secret.as_deref(), &body)
                     .await
                 {
                     tracing::warn!(
@@ -7975,7 +8051,9 @@ fn estimate_event_tokens(ev: &AgentEvent) -> u64 {
             })
             .sum::<u64>()
             .max(1),
-        AgentEventPayload::ContextCheckpoint { summary, .. } => estimate_text_tokens(summary).max(1),
+        AgentEventPayload::ContextCheckpoint { summary, .. } => {
+            estimate_text_tokens(summary).max(1)
+        }
     }
 }
 
@@ -7994,7 +8072,8 @@ fn summarize_event_brief(ev: &AgentEvent) -> Option<String> {
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
-            (!txt.is_empty()).then(|| format!("User: {}", txt.chars().take(240).collect::<String>()))
+            (!txt.is_empty())
+                .then(|| format!("User: {}", txt.chars().take(240).collect::<String>()))
         }
         AgentEventPayload::ModelOutput { content_blocks, .. } => {
             let txt = content_blocks
@@ -8028,7 +8107,11 @@ fn build_messages_from_events(events: &[AgentEvent]) -> Vec<ModelChatMessage> {
                 summarized_through_event_sequence,
                 summary,
                 ..
-            } => Some((ev.sequence, *summarized_through_event_sequence, summary.as_str())),
+            } => Some((
+                ev.sequence,
+                *summarized_through_event_sequence,
+                summary.as_str(),
+            )),
             _ => None,
         })
         .max_by_key(|(seq, _, _)| *seq);

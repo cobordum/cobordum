@@ -3,9 +3,9 @@
 //! Maintenance Runner (30 jobs with advisory leader election), and Cobordum `/mcp` Server (75 tools).
 
 use crate::agent_runtime_service::{
-    AgentInputRecord, AgentProfile, AgentRecord, AgentRuntimeService, KIND_AGENT,
-    KIND_AGENT_INPUT, KIND_AGENT_PROFILE, KIND_CONFIGURED_MODEL, KIND_INTERACTION,
-    KIND_MODEL_PROVIDER, KIND_PROCESS, KIND_TOOL_CALL, KIND_USAGE_RECORD, ToolCallRecord,
+    AgentInputRecord, AgentProfile, AgentRecord, AgentRuntimeService, KIND_AGENT, KIND_AGENT_INPUT,
+    KIND_AGENT_PROFILE, KIND_CONFIGURED_MODEL, KIND_INTERACTION, KIND_MODEL_PROVIDER, KIND_PROCESS,
+    KIND_TOOL_CALL, KIND_USAGE_RECORD, ToolCallRecord,
 };
 use crate::audit_service::AuditService;
 use crate::auth_org_service::{
@@ -116,7 +116,10 @@ pub const COBORDUM_MCP_SERVER_TOOLS: &[(&str, &str)] = &[
     ("model_providers_create", "Create a model provider config"),
     ("model_providers_update", "Update a model provider config"),
     ("model_providers_delete", "Delete a model provider config"),
-    ("model_providers_catalog", "Discover models from provider catalog"),
+    (
+        "model_providers_catalog",
+        "Discover models from provider catalog",
+    ),
     ("models_list", "List configured models"),
     ("models_create", "Create a configured model"),
     ("models_update", "Update a configured model"),
@@ -461,7 +464,9 @@ impl PlatformService {
                 deleted_at: None,
             })
             .await?;
-        let (tok_id, raw_tok) = self.mint_daemon_token(ctx, org_id, machine_id, "initial").await?;
+        let (tok_id, raw_tok) = self
+            .mint_daemon_token(ctx, org_id, machine_id, "initial")
+            .await?;
         Ok((machine, tok_id, raw_tok))
     }
 
@@ -480,9 +485,7 @@ impl PlatformService {
             .await?
             .ok_or_else(|| DomainError::not_found("machine not found"))?;
         if machine.org_id.as_deref() != Some(org_id.encode().as_str()) {
-            return Err(DomainError::not_found(
-                "machine not found in organization",
-            ));
+            return Err(DomainError::not_found("machine not found in organization"));
         }
         let now = self.deps.clock.now();
         let token_id = PublicId::new(IdKind::MachineDaemonToken);
@@ -657,7 +660,9 @@ impl PlatformService {
             }
             BudgetScope::Profile => {
                 let prof_id = agent_profile_id.ok_or_else(|| {
-                    DomainError::validation("agent_profile_id is required for profile-scoped budget")
+                    DomainError::validation(
+                        "agent_profile_id is required for profile-scoped budget",
+                    )
                 })?;
                 let rec = self
                     .deps
@@ -977,9 +982,7 @@ impl PlatformService {
                     .resources
                     .get(KIND_AGENT_PROFILE, &agent_profile_id.encode())
                     .await?
-                    .ok_or_else(|| {
-                        DomainError::not_found("cron target agent profile not found")
-                    })?;
+                    .ok_or_else(|| DomainError::not_found("cron target agent profile not found"))?;
                 if rec.org_id.as_deref() != Some(oid_s.as_str())
                     || rec.project_id.as_deref() != Some(pid_s.as_str())
                 {
@@ -998,9 +1001,7 @@ impl PlatformService {
                     .resources
                     .get(KIND_INTEGRATION, &integration_id.encode())
                     .await?
-                    .ok_or_else(|| {
-                        DomainError::not_found("cron target integration not found")
-                    })?;
+                    .ok_or_else(|| DomainError::not_found("cron target integration not found"))?;
                 if itg_rec.org_id.as_deref() != Some(oid_s.as_str())
                     || itg_rec.project_id.as_deref() != Some(pid_s.as_str())
                 {
@@ -1094,13 +1095,7 @@ impl PlatformService {
         let existing_count = self
             .deps
             .resources
-            .list(
-                KIND_EVENT_WEBHOOK,
-                Some(&oid_s),
-                Some(&pid_s),
-                None,
-                false,
-            )
+            .list(KIND_EVENT_WEBHOOK, Some(&oid_s), Some(&pid_s), None, false)
             .await?
             .len();
         if existing_count >= MAX_WEBHOOKS_PER_PROJECT {
@@ -1112,7 +1107,9 @@ impl PlatformService {
             WebhookScopeType::Project => {}
             WebhookScopeType::Profile => {
                 let prof_id = agent_profile_id.ok_or_else(|| {
-                    DomainError::validation("agent_profile_id is required for profile-scoped webhook")
+                    DomainError::validation(
+                        "agent_profile_id is required for profile-scoped webhook",
+                    )
                 })?;
                 let rec = self
                     .deps
@@ -1203,13 +1200,7 @@ impl PlatformService {
         let existing_count = self
             .deps
             .resources
-            .list(
-                KIND_OTEL_EXPORTER,
-                Some(&oid_s),
-                Some(&pid_s),
-                None,
-                false,
-            )
+            .list(KIND_OTEL_EXPORTER, Some(&oid_s), Some(&pid_s), None, false)
             .await?
             .len();
         if existing_count >= MAX_OTEL_EXPORTERS_PER_PROJECT {
@@ -1560,13 +1551,7 @@ impl PlatformService {
         let existing = self
             .deps
             .resources
-            .list(
-                grant_kind,
-                Some(&oid_s),
-                Some(&pid_s),
-                Some(&rid_s),
-                false,
-            )
+            .list(grant_kind, Some(&oid_s), Some(&pid_s), Some(&rid_s), false)
             .await?;
         if let Some(prev) = existing.into_iter().next() {
             return Ok(prev);
@@ -1802,9 +1787,10 @@ impl PlatformService {
         let pool_id = machine.machine_pool_id.ok_or_else(|| {
             DomainError::validation("only pool-provisioned machines support wake")
         })?;
-        let res_id = machine.provider_resource_id.as_deref().ok_or_else(|| {
-            DomainError::conflict("machine is missing provider_resource_id")
-        })?;
+        let res_id = machine
+            .provider_resource_id
+            .as_deref()
+            .ok_or_else(|| DomainError::conflict("machine is missing provider_resource_id"))?;
         let pool_rec = self
             .deps
             .resources
@@ -1814,7 +1800,9 @@ impl PlatformService {
         let pool: MachinePool = serde_json::from_value(pool_rec.payload)
             .map_err(|e| DomainError::internal(e.to_string()))?;
         if pool.org_id != org_id {
-            return Err(DomainError::not_found("machine pool not found in organization"));
+            return Err(DomainError::not_found(
+                "machine pool not found in organization",
+            ));
         }
         let creds_val = if let Some(sec_id) = pool.provider_auth_secret_id {
             let sec_rec = self
@@ -1879,10 +1867,7 @@ impl PlatformService {
     }
 
     /// App M4: Opens a hybrid X25519 + ML-KEM-768 post-quantum sealed payload addressed to this node.
-    pub fn open_pqc_sealed_payload(
-        &self,
-        encap: &HybridKemEncapsulation,
-    ) -> DomainResult<Vec<u8>> {
+    pub fn open_pqc_sealed_payload(&self, encap: &HybridKemEncapsulation) -> DomainResult<Vec<u8>> {
         self.deps.pqc_kem.open_sealed(encap)
     }
 
@@ -1932,8 +1917,12 @@ impl PlatformService {
         let reaped_program_calls = self.maint_reap_program_tool_calls(now).await?;
         let expired_custom_tools = self.maint_expire_custom_tools(now).await?;
         let updated_assistants = self.maint_update_assistants().await?;
-        let deleted_webhook_deliveries = self.maint_delete_expired_deliveries("webhook_delivery", now).await?;
-        let deleted_otel_deliveries = self.maint_delete_expired_deliveries("otel_export_delivery", now).await?;
+        let deleted_webhook_deliveries = self
+            .maint_delete_expired_deliveries("webhook_delivery", now)
+            .await?;
+        let deleted_otel_deliveries = self
+            .maint_delete_expired_deliveries("otel_export_delivery", now)
+            .await?;
         let cleaned_auth_records = self.maint_cleanup_auth_state(now).await?;
         let cleaned_integration_states = self.maint_cleanup_integration_states(now).await?;
         let cleaned_completed_inbox = self.maint_cleanup_inbox_by_state("consumed", now).await?;
@@ -2375,8 +2364,8 @@ impl PlatformService {
             trigger.next_fire_at = next_fire_utc(&trigger.schedule, &trigger.timezone, now).ok();
             trigger.failure_report = None;
             trigger.updated_at = now;
-            rec.payload = serde_json::to_value(&trigger)
-                .map_err(|e| DomainError::internal(e.to_string()))?;
+            rec.payload =
+                serde_json::to_value(&trigger).map_err(|e| DomainError::internal(e.to_string()))?;
             rec.updated_at = now;
             self.deps.resources.upsert(rec).await?;
             fired += 1;
@@ -2615,8 +2604,7 @@ impl PlatformService {
             let Ok(agent) = serde_json::from_value::<AgentRecord>(rec.payload) else {
                 continue;
             };
-            if agent.state != AgentState::Active
-                || agent.activity_state != AgentActivityState::Idle
+            if agent.state != AgentState::Active || agent.activity_state != AgentActivityState::Idle
             {
                 continue;
             }
@@ -2624,7 +2612,10 @@ impl PlatformService {
             let idle_mins = if let Some(parent_id) = agent.parent_agent_id
                 && let Some(sub_key) = agent.subagent_key.as_deref()
                 && let Ok(parent) = self.runtime.get_agent_internal(parent_id).await
-                && let Ok(pcfg) = self.runtime.get_agent_config(parent.current_config_id).await
+                && let Ok(pcfg) = self
+                    .runtime
+                    .get_agent_config(parent.current_config_id)
+                    .await
             {
                 pcfg.compiled
                     .definition
@@ -2830,7 +2821,11 @@ impl PlatformService {
         now: DateTime<Utc>,
     ) -> DomainResult<usize> {
         let cutoff = now - chrono::Duration::days(14);
-        let rows = self.deps.resources.list(kind, None, None, None, false).await?;
+        let rows = self
+            .deps
+            .resources
+            .list(kind, None, None, None, false)
+            .await?;
         let mut deleted = 0usize;
         for rec in rows {
             if rec.updated_at < cutoff
@@ -3088,7 +3083,10 @@ impl PlatformService {
                     .pointer("/params/name")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
-                if !COBORDUM_MCP_SERVER_TOOLS.iter().any(|(n, _)| *n == tool_name) {
+                if !COBORDUM_MCP_SERVER_TOOLS
+                    .iter()
+                    .any(|(n, _)| *n == tool_name)
+                {
                     return serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -3138,7 +3136,9 @@ impl PlatformService {
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| DomainError::validation(format!("missing required argument '{key}'")))
+                .ok_or_else(|| {
+                    DomainError::validation(format!("missing required argument '{key}'"))
+                })
         };
         let req_id = |kind: IdKind, key: &str| -> DomainResult<PublicId> {
             PublicId::parse(kind, req_str(key)?)
@@ -3226,7 +3226,17 @@ impl PlatformService {
                     .unwrap_or(false);
                 let (agent, summary) = self
                     .runtime
-                    .launch_agent(ctx, oid, pid, cid, prof_id, name, initial_message, None, sync)
+                    .launch_agent(
+                        ctx,
+                        oid,
+                        pid,
+                        cid,
+                        prof_id,
+                        name,
+                        initial_message,
+                        None,
+                        sync,
+                    )
                     .await?;
                 Ok(serde_json::json!({"agent": agent, "turn_summary": summary}))
             }
@@ -3395,7 +3405,9 @@ impl PlatformService {
                     .resources
                     .list(KIND_MACHINE, Some(&oid.encode()), None, None, false)
                     .await?;
-                Ok(serde_json::json!({"machines": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}))
+                Ok(
+                    serde_json::json!({"machines": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+                )
             }
             "machines_get" => {
                 let oid = req_id(IdKind::Organization, "org_id")?;
@@ -3415,7 +3427,9 @@ impl PlatformService {
                 let name = req_str("name")?;
                 let (m, tok_id, raw_tok) =
                     self.create_machine_and_daemon_token(ctx, oid, name).await?;
-                Ok(serde_json::json!({"machine": m, "daemon_token_id": tok_id.encode(), "daemon_token": raw_tok}))
+                Ok(
+                    serde_json::json!({"machine": m, "daemon_token_id": tok_id.encode(), "daemon_token": raw_tok}),
+                )
             }
             "machines_update" => {
                 let oid = req_id(IdKind::Organization, "org_id")?;
@@ -3435,8 +3449,8 @@ impl PlatformService {
                 m.name = new_name.to_owned();
                 m.updated_at = now;
                 rec.name = Some(m.name.clone());
-                rec.payload = serde_json::to_value(&m)
-                    .map_err(|e| DomainError::internal(e.to_string()))?;
+                rec.payload =
+                    serde_json::to_value(&m).map_err(|e| DomainError::internal(e.to_string()))?;
                 rec.updated_at = now;
                 self.deps.resources.upsert(rec).await?;
                 Ok(serde_json::to_value(m).map_err(|e| DomainError::internal(e.to_string()))?)
@@ -3468,7 +3482,9 @@ impl PlatformService {
                     .resources
                     .list(KIND_MACHINE_POOL, Some(&oid.encode()), None, None, false)
                     .await?;
-                Ok(serde_json::json!({"machine_pools": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}))
+                Ok(
+                    serde_json::json!({"machine_pools": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+                )
             }
             "pools_get" => {
                 let oid = req_id(IdKind::Organization, "org_id")?;
@@ -3487,8 +3503,10 @@ impl PlatformService {
                 let oid = req_id(IdKind::Organization, "org_id")?;
                 let name = req_str("name")?;
                 let prov_str = req_str("provider")?;
-                let provider: SandboxProviderKind = serde_json::from_value(serde_json::json!(prov_str))
-                    .map_err(|_| DomainError::validation(format!("invalid provider '{prov_str}'")))?;
+                let provider: SandboxProviderKind =
+                    serde_json::from_value(serde_json::json!(prov_str)).map_err(|_| {
+                        DomainError::validation(format!("invalid provider '{prov_str}'"))
+                    })?;
                 let provider_config = args
                     .get("provider_config")
                     .cloned()
@@ -3589,7 +3607,9 @@ impl PlatformService {
                     .resources
                     .list(KIND_MODEL_PROVIDER, Some(&oid.encode()), None, None, false)
                     .await?;
-                Ok(serde_json::json!({"model_providers": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}))
+                Ok(
+                    serde_json::json!({"model_providers": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+                )
             }
             "model_providers_get" => {
                 let oid = req_id(IdKind::Organization, "org_id")?;
@@ -3609,9 +3629,8 @@ impl PlatformService {
                 let name = req_str("name")?;
                 let base_url = req_str("base_url")?;
                 let fmt: ModelApiFormat = match args.get("api_format") {
-                    Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
-                        DomainError::validation(format!("invalid api_format: {e}"))
-                    })?,
+                    Some(v) => serde_json::from_value(v.clone())
+                        .map_err(|e| DomainError::validation(format!("invalid api_format: {e}")))?,
                     None => ModelApiFormat::OpenaiChatCompletions,
                 };
                 let variant: ModelApiVariant = match args.get("api_variant") {
@@ -3668,8 +3687,8 @@ impl PlatformService {
                 }
                 let now = self.deps.clock.now();
                 cfg.updated_at = now;
-                rec.payload = serde_json::to_value(&cfg)
-                    .map_err(|e| DomainError::internal(e.to_string()))?;
+                rec.payload =
+                    serde_json::to_value(&cfg).map_err(|e| DomainError::internal(e.to_string()))?;
                 rec.updated_at = now;
                 self.deps.resources.upsert(rec).await?;
                 Ok(serde_json::to_value(cfg).map_err(|e| DomainError::internal(e.to_string()))?)
@@ -3704,10 +3723,8 @@ impl PlatformService {
                     .ok_or_else(|| DomainError::not_found("model provider not found"))?;
                 let cfg: ModelProviderConfig = serde_json::from_value(rec.payload)
                     .map_err(|e| DomainError::internal(e.to_string()))?;
-                let (fmt, _var, base_url, auth) = self
-                    .runtime
-                    .resolve_model_endpoint(oid, &cfg.name)
-                    .await?;
+                let (fmt, _var, base_url, auth) =
+                    self.runtime.resolve_model_endpoint(oid, &cfg.name).await?;
                 let auth_ref = auth.as_ref().map(|(k, v)| (k.as_str(), v.as_str()));
                 let models = self
                     .deps
@@ -3722,9 +3739,17 @@ impl PlatformService {
                 let rows = self
                     .deps
                     .resources
-                    .list(KIND_CONFIGURED_MODEL, Some(&oid.encode()), None, None, false)
+                    .list(
+                        KIND_CONFIGURED_MODEL,
+                        Some(&oid.encode()),
+                        None,
+                        None,
+                        false,
+                    )
                     .await?;
-                Ok(serde_json::json!({"models": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}))
+                Ok(
+                    serde_json::json!({"models": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+                )
             }
             "models_create" => {
                 let oid = req_id(IdKind::Organization, "org_id")?;
@@ -3743,10 +3768,11 @@ impl PlatformService {
                     .and_then(serde_json::Value::as_u64)
                     .map(|v| v as u32);
                 let pricing: Option<ModelPricing> = match args.get("pricing") {
-                    Some(v) if !v.is_null() => Some(
-                        serde_json::from_value(v.clone())
-                            .map_err(|e| DomainError::validation(format!("invalid pricing: {e}")))?,
-                    ),
+                    Some(v) if !v.is_null() => {
+                        Some(serde_json::from_value(v.clone()).map_err(|e| {
+                            DomainError::validation(format!("invalid pricing: {e}"))
+                        })?)
+                    }
                     _ => None,
                 };
                 let m = self
@@ -3786,24 +3812,25 @@ impl PlatformService {
                     m.name = trimmed.to_owned();
                     rec.name = Some(m.name.clone());
                 }
-                if let Some(st) = args.get("supports_tools").and_then(serde_json::Value::as_bool) {
+                if let Some(st) = args
+                    .get("supports_tools")
+                    .and_then(serde_json::Value::as_bool)
+                {
                     m.supports_tools = st;
                 }
                 if let Some(p_val) = args.get("pricing") {
                     m.pricing = if p_val.is_null() {
                         None
                     } else {
-                        Some(
-                            serde_json::from_value(p_val.clone()).map_err(|e| {
-                                DomainError::validation(format!("invalid pricing: {e}"))
-                            })?,
-                        )
+                        Some(serde_json::from_value(p_val.clone()).map_err(|e| {
+                            DomainError::validation(format!("invalid pricing: {e}"))
+                        })?)
                     };
                 }
                 let now = self.deps.clock.now();
                 m.updated_at = now;
-                rec.payload = serde_json::to_value(&m)
-                    .map_err(|e| DomainError::internal(e.to_string()))?;
+                rec.payload =
+                    serde_json::to_value(&m).map_err(|e| DomainError::internal(e.to_string()))?;
                 rec.updated_at = now;
                 self.deps.resources.upsert(rec).await?;
                 Ok(serde_json::to_value(m).map_err(|e| DomainError::internal(e.to_string()))?)
@@ -3896,14 +3923,14 @@ impl PlatformService {
                 let oid = req_id(IdKind::Organization, "org_id")?;
                 let name = req_str("name")?;
                 let kind: SecretKind = match args.get("kind") {
-                    Some(v) => serde_json::from_value(v.clone())
-                        .map_err(|e| DomainError::validation(format!("invalid secret kind: {e}")))?,
+                    Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+                        DomainError::validation(format!("invalid secret kind: {e}"))
+                    })?,
                     None => SecretKind::Generic,
                 };
                 let owner_kind: SecretOwnerKind = match args.get("owner_kind") {
-                    Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
-                        DomainError::validation(format!("invalid owner_kind: {e}"))
-                    })?,
+                    Some(v) => serde_json::from_value(v.clone())
+                        .map_err(|e| DomainError::validation(format!("invalid owner_kind: {e}")))?,
                     None => SecretOwnerKind::Org,
                 };
                 let project_id = args
@@ -4093,7 +4120,9 @@ impl PlatformService {
                         false,
                     )
                     .await?;
-                Ok(serde_json::json!({"profiles": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}))
+                Ok(
+                    serde_json::json!({"profiles": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+                )
             }
             "profiles_get" => {
                 let oid = req_id(IdKind::Organization, "org_id")?;
@@ -4228,7 +4257,9 @@ impl PlatformService {
                         false,
                     )
                     .await?;
-                Ok(serde_json::json!({"cron_triggers": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}))
+                Ok(
+                    serde_json::json!({"cron_triggers": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()}),
+                )
             }
             "crons_get" => {
                 let oid = req_id(IdKind::Organization, "org_id")?;
@@ -4316,8 +4347,7 @@ impl PlatformService {
                 }
                 if recompute_next {
                     validate_cron_schedule(&trig.schedule, &trig.timezone)?;
-                    trig.next_fire_at =
-                        Some(next_fire_utc(&trig.schedule, &trig.timezone, now)?);
+                    trig.next_fire_at = Some(next_fire_utc(&trig.schedule, &trig.timezone, now)?);
                 }
                 if let Some(tmpl) = args
                     .get("message_template")
@@ -4363,9 +4393,7 @@ impl PlatformService {
             }
 
             // ---------- Project Grants (18) ----------
-            "grant_skills_list" => {
-                self.mcp_list_grants(ctx, args, KIND_SKILL_GRANT).await
-            }
+            "grant_skills_list" => self.mcp_list_grants(ctx, args, KIND_SKILL_GRANT).await,
             "grant_skills_add" => {
                 let oid = req_id(IdKind::Organization, "org_id")?;
                 let pid = req_id(IdKind::Project, "project_id")?;
@@ -4380,9 +4408,7 @@ impl PlatformService {
                 self.mcp_delete_grant(ctx, args, KIND_SKILL_GRANT, "grant_id")
                     .await
             }
-            "grant_secrets_list" => {
-                self.mcp_list_grants(ctx, args, KIND_SECRET_GRANT).await
-            }
+            "grant_secrets_list" => self.mcp_list_grants(ctx, args, KIND_SECRET_GRANT).await,
             "grant_secrets_add" => {
                 let oid = req_id(IdKind::Organization, "org_id")?;
                 let pid = req_id(IdKind::Project, "project_id")?;
@@ -4397,9 +4423,7 @@ impl PlatformService {
                 self.mcp_delete_grant(ctx, args, KIND_SECRET_GRANT, "grant_id")
                     .await
             }
-            "grant_machines_list" => {
-                self.mcp_list_grants(ctx, args, KIND_MACHINE_GRANT).await
-            }
+            "grant_machines_list" => self.mcp_list_grants(ctx, args, KIND_MACHINE_GRANT).await,
             "grant_machines_add" => {
                 let oid = req_id(IdKind::Organization, "org_id")?;
                 let pid = req_id(IdKind::Project, "project_id")?;
@@ -4420,9 +4444,7 @@ impl PlatformService {
                 self.mcp_delete_grant(ctx, args, KIND_MACHINE_GRANT, "grant_id")
                     .await
             }
-            "grant_pools_list" => {
-                self.mcp_list_grants(ctx, args, KIND_POOL_GRANT).await
-            }
+            "grant_pools_list" => self.mcp_list_grants(ctx, args, KIND_POOL_GRANT).await,
             "grant_pools_get" => {
                 let oid = req_id(IdKind::Organization, "org_id")?;
                 let pid = req_id(IdKind::Project, "project_id")?;
@@ -4459,16 +4481,12 @@ impl PlatformService {
                     .await?;
                 Ok(rec.payload)
             }
-            "grant_pools_edit" => {
-                self.mcp_edit_grant(ctx, args, KIND_POOL_GRANT).await
-            }
+            "grant_pools_edit" => self.mcp_edit_grant(ctx, args, KIND_POOL_GRANT).await,
             "grant_pools_delete" => {
                 self.mcp_delete_grant(ctx, args, KIND_POOL_GRANT, "grant_id")
                     .await
             }
-            "grant_models_list" => {
-                self.mcp_list_grants(ctx, args, KIND_MODEL_GRANT).await
-            }
+            "grant_models_list" => self.mcp_list_grants(ctx, args, KIND_MODEL_GRANT).await,
             "grant_models_add" => {
                 let oid = req_id(IdKind::Organization, "org_id")?;
                 let pid = req_id(IdKind::Project, "project_id")?;
@@ -4485,9 +4503,7 @@ impl PlatformService {
                     .await?;
                 Ok(rec.payload)
             }
-            "grant_models_edit" => {
-                self.mcp_edit_grant(ctx, args, KIND_MODEL_GRANT).await
-            }
+            "grant_models_edit" => self.mcp_edit_grant(ctx, args, KIND_MODEL_GRANT).await,
             "grant_models_delete" => {
                 self.mcp_delete_grant(ctx, args, KIND_MODEL_GRANT, "grant_id")
                     .await
@@ -4638,8 +4654,12 @@ fn mcp_tool_input_schema(name: &str) -> serde_json::Value {
             "required": ["name"],
             "properties": {"name": {"type": "string"}}
         }),
-        "projects_list" | "machines_list" | "pools_list" | "model_providers_list"
-        | "models_list" | "skills_list" => serde_json::json!({
+        "projects_list"
+        | "machines_list"
+        | "pools_list"
+        | "model_providers_list"
+        | "models_list"
+        | "skills_list" => serde_json::json!({
             "type": "object",
             "required": ["org_id"],
             "properties": {"org_id": {"type": "string"}}
@@ -4649,8 +4669,13 @@ fn mcp_tool_input_schema(name: &str) -> serde_json::Value {
             "required": ["org_id", "name"],
             "properties": {"org_id": {"type": "string"}, "name": {"type": "string"}}
         }),
-        "agents_list" | "profiles_list" | "crons_list" | "grant_skills_list"
-        | "grant_secrets_list" | "grant_machines_list" | "grant_pools_list"
+        "agents_list"
+        | "profiles_list"
+        | "crons_list"
+        | "grant_skills_list"
+        | "grant_secrets_list"
+        | "grant_machines_list"
+        | "grant_pools_list"
         | "grant_models_list" => serde_json::json!({
             "type": "object",
             "required": ["org_id", "project_id"],
@@ -5010,8 +5035,12 @@ fn mcp_tool_input_schema(name: &str) -> serde_json::Value {
                 "settings": {"type": "object"}
             }
         }),
-        "grant_skills_delete" | "grant_secrets_delete" | "grant_machines_delete"
-        | "grant_pools_get" | "grant_pools_delete" | "grant_models_delete" => serde_json::json!({
+        "grant_skills_delete"
+        | "grant_secrets_delete"
+        | "grant_machines_delete"
+        | "grant_pools_get"
+        | "grant_pools_delete"
+        | "grant_models_delete" => serde_json::json!({
             "type": "object",
             "required": ["org_id", "project_id", "grant_id"],
             "properties": {

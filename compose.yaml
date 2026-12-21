@@ -3,7 +3,9 @@
 
 services:
   postgres:
-    image: postgres:17-alpine
+    image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+    security_opt:
+      - no-new-privileges:true
     environment:
       POSTGRES_USER: cobordum
       POSTGRES_PASSWORD: cobordum
@@ -21,6 +23,13 @@ services:
   cobordum:
     build: .
     command: ["serve"]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     environment:
       COBORDUM_DATABASE_URL: postgres://cobordum:cobordum@postgres:5432/cobordum
       COBORDUM_PUBLIC_URL: ${COBORDUM_PUBLIC_URL:-http://localhost:8000}
@@ -29,7 +38,7 @@ services:
       COBORDUM_LOG_JSON: "true"
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
     ports:
-      - "8000:8000"
+      - "${COBORDUM_BIND_ADDR:-127.0.0.1}:8000:8000"
       - "127.0.0.1:9090:9090"
     depends_on:
       postgres:

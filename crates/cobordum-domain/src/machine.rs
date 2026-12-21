@@ -48,7 +48,12 @@ impl SandboxProviderKind {
     pub const fn supports_sleep_wake(self) -> bool {
         matches!(
             self,
-            Self::Arker | Self::Blaxel | Self::Boxd | Self::Createos | Self::Freestyle | Self::Unikraft
+            Self::Arker
+                | Self::Blaxel
+                | Self::Boxd
+                | Self::Createos
+                | Self::Freestyle
+                | Self::Unikraft
         )
     }
 }

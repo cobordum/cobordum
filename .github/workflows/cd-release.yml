@@ -1,0 +1,337 @@
+name: "CD & Release (Main Merge, Multi-OS Binaries, Multi-Arch GHCR & Evidence)"
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+    inputs:
+      release_channel:
+        description: "Expected channel (auto matches main->edge or v* tag->release; explicit values fail closed on ref mismatch)"
+        required: false
+        type: choice
+        default: auto
+        options:
+          - auto
+          - edge
+          - release
+
+concurrency:
+  group: cd-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  preflight:
+    name: "Preflight & Version Validation"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.meta.outputs.mode }}
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is-prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      is-tag: ${{ steps.meta.outputs.is_tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Determine release mode, version & verify Cargo.toml + ref alignment
+        id: meta
+        env:
+          INPUT_CHANNEL: ${{ inputs.release_channel || 'auto' }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys, tomllib
+          from pathlib import Path
+
+          event_name = os.environ["GITHUB_EVENT_NAME"]
+          ref = os.environ["GITHUB_REF"]
+          ref_name = os.environ["GITHUB_REF_NAME"]
+          sha = os.environ["GITHUB_SHA"]
+          channel = os.environ.get("INPUT_CHANNEL", "auto").strip() or "auto"
+
+          semver_re = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
+          cargo_data = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          cargo_version = str(cargo_data["workspace"]["package"]["version"])
+          if not semver_re.match(cargo_version):
+              print(f"ERROR: Invalid Cargo.toml workspace version: {cargo_version!r}", file=sys.stderr)
+              sys.exit(1)
+
+          is_main_ref = ref == "refs/heads/main"
+          is_vtag_ref = ref.startswith("refs/tags/v")
+
+          if not (is_main_ref or is_vtag_ref):
+              print(
+                  f"ERROR: Refusing CD/Release on unsupported ref {ref!r} (event={event_name}). "
+                  "Only refs/heads/main and refs/tags/v* are permitted.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          if channel == "release" and not is_vtag_ref:
+              print("ERROR: release_channel=release requires running on a refs/tags/vX.Y.Z tag.", file=sys.stderr)
+              sys.exit(1)
+          if channel == "edge" and not is_main_ref:
+              print("ERROR: release_channel=edge requires running on refs/heads/main.", file=sys.stderr)
+              sys.exit(1)
+
+          if is_vtag_ref:
+              tag = ref_name
+              tag_ver = tag.removeprefix("v")
+              if not semver_re.match(tag_ver):
+                  print(f"ERROR: Tag {tag!r} is not valid semver vX.Y.Z[-prerelease]", file=sys.stderr)
+                  sys.exit(1)
+              if tag_ver != cargo_version:
+                  print(
+                      f"ERROR: Git tag {tag} ({tag_ver}) does not match Cargo.toml workspace version ({cargo_version})",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              mode = "release"
+              version = tag_ver
+              is_prerelease = "true" if "-" in tag_ver else "false"
+              is_tag = "true"
+          else:
+              mode = "main"
+              version = f"{cargo_version}-edge.{sha[:7]}"
+              tag = "edge"
+              is_prerelease = "true"
+              is_tag = "false"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"mode={mode}\n")
+              fh.write(f"version={version}\n")
+              fh.write(f"tag={tag}\n")
+              fh.write(f"is_prerelease={is_prerelease}\n")
+              fh.write(f"is_tag={is_tag}\n")
+          print(f"Preflight OK: mode={mode} version={version} tag={tag} prerelease={is_prerelease}")
+          PY
+
+  verify:
+    name: "Core Verification"
+    needs: [preflight]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/_reusable-verify.yml
+    with:
+      artifact-prefix: "cd-evidence"
+
+  binaries:
+    name: "Multi-OS Release Binaries (7 targets)"
+    needs: [preflight, verify]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/_reusable-build-binaries.yml
+    with:
+      version: ${{ needs.preflight.outputs.version }}
+      artifact-prefix: "cd-evidence"
+      upload-release-assets: true
+
+  docker:
+    name: "Multi-Arch Docker Build, Pre-Push Security/E2E & GHCR Publish"
+    needs: [preflight, verify]
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/_reusable-docker-publish.yml
+    with:
+      version: ${{ needs.preflight.outputs.version }}
+      artifact-prefix: "cd-evidence"
+
+  cd-evidence-gate:
+    name: "CD Fail-Closed Evidence Gate"
+    runs-on: ubuntu-24.04
+    needs: [preflight, verify, binaries, docker]
+    if: always()
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare evidence directories
+        run: mkdir -p target/evidence/suites target/evidence/extras
+
+      - name: Download all CD evidence suite JSONs (flat)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: cd-evidence-suite-*
+          path: target/evidence/suites
+          merge-multiple: true
+
+      - name: Download CD companion SBOM, formal & Trivy artifacts (flat)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: cd-evidence-extra-*
+          path: target/evidence/extras
+          merge-multiple: true
+
+      - name: Aggregate tamper-evident CD manifest & render summary
+        env:
+          EVIDENCE_MODE: ${{ needs.preflight.outputs.mode || 'main' }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/collect_evidence.py \
+            --input-dir target/evidence/suites \
+            --output-manifest target/evidence/evidence-manifest.json \
+            --mode "${EVIDENCE_MODE}" \
+            --git-sha "${GITHUB_SHA}" \
+            --git-ref "${GITHUB_REF}" \
+            --workflow-run-id "${GITHUB_RUN_ID}"
+
+          python3 scripts/ci/render_evidence_summary.py \
+            --manifest target/evidence/evidence-manifest.json \
+            --output-md target/evidence/SUMMARY.md \
+            --append-to "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload 90-day tamper-evident CD evidence bundle
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: evidence-bundle-${{ needs.preflight.outputs.mode || 'main' }}-${{ github.run_id }}
+          path: |
+            target/evidence/evidence-manifest.json
+            target/evidence/SUMMARY.md
+            target/evidence/suites/*.json
+            target/evidence/extras/*
+          if-no-files-found: warn
+          retention-days: 90
+
+      - name: Enforce fail-closed CD evidence & upstream job verification
+        env:
+          EVIDENCE_MODE: ${{ needs.preflight.outputs.mode || 'main' }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/verify_evidence.py \
+            --manifest target/evidence/evidence-manifest.json \
+            --mode "${EVIDENCE_MODE}" \
+            --expected-git-sha "${GITHUB_SHA}" \
+            --expected-binary-targets "x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,aarch64-apple-darwin,x86_64-apple-darwin,x86_64-pc-windows-msvc"
+
+          for req in evidence.json cobordum-cyclonedx.json container-spdx.json trivy-container.json; do
+            if [[ ! -f "target/evidence/extras/${req}" ]]; then
+              echo "ERROR: Missing required companion CD evidence artifact: target/evidence/extras/${req}" >&2
+              exit 1
+            fi
+          done
+
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          failed = [k for k, v in needs.items() if v.get("result") != "success"]
+          if failed:
+              print(f"Upstream CD jobs did not succeed: {failed}", file=sys.stderr)
+              sys.exit(1)
+          print("All upstream CD jobs succeeded and fail-closed CD evidence passed.")
+          PY
+
+  publish-release:
+    name: "Assemble Release Manifest, Publish GitHub Release & Attest Provenance"
+    runs-on: ubuntu-24.04
+    # Strictly gated: NEVER uses `if: always()` — runs ONLY after cd-evidence-gate passes!
+    needs: [preflight, verify, binaries, docker, cd-evidence-gate]
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download verified CD evidence bundle (fail-closed)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: evidence-bundle-${{ needs.preflight.outputs.mode }}-${{ github.run_id }}
+          path: target/evidence
+
+      - name: Download all 7 multi-OS release asset sets (fail-closed, flat)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-assets-*
+          path: dist/release
+          merge-multiple: true
+
+      - name: Assemble release-manifest.json, SBOMs, evidence & SHA256SUMS.txt (cross-checked against evidence)
+        env:
+          REL_VERSION: ${{ needs.preflight.outputs.version }}
+          REL_TAG: ${{ needs.preflight.outputs.tag }}
+          CONTAINER_IMAGE: ${{ needs.docker.outputs.image-name }}
+          CONTAINER_DIGEST: ${{ needs.docker.outputs.image-digest }}
+        run: |
+          set -euo pipefail
+          cp target/evidence/evidence-manifest.json dist/release/evidence-manifest.json
+          cp target/evidence/SUMMARY.md dist/release/EVIDENCE-SUMMARY.md
+          cp target/evidence/extras/evidence.json dist/release/formal-evidence.json
+          cp target/evidence/extras/cobordum-cyclonedx.json dist/release/cobordum-cyclonedx.sbom.json
+          cp target/evidence/extras/container-spdx.json dist/release/cobordum-container-spdx.sbom.json
+
+          python3 scripts/ci/package_release.py manifest \
+            --assets-dir dist/release \
+            --version "${REL_VERSION}" \
+            --tag "${REL_TAG}" \
+            --download-base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${REL_TAG}" \
+            --container-image "${CONTAINER_IMAGE}" \
+            --container-digest "${CONTAINER_DIGEST}" \
+            --expected-targets "x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,aarch64-apple-darwin,x86_64-apple-darwin,x86_64-pc-windows-msvc" \
+            --evidence-dir target/evidence/suites \
+            --git-sha "${GITHUB_SHA}"
+
+      - name: Clean stale edge release assets & advance rolling edge tag (main only, via GitHub API)
+        if: github.ref == 'refs/heads/main' && needs.preflight.outputs.is-tag != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Delete old rolling edge release (if any) so stale commit-SHA archives never accumulate
+          if gh release view edge >/dev/null 2>&1; then
+            gh release delete edge --yes
+          fi
+          # Update or create refs/tags/edge via REST API (zero persisted git credentials)
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/edge" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/edge" \
+              -f sha="${GITHUB_SHA}" -F force=true >/dev/null
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f ref="refs/tags/edge" -f sha="${GITHUB_SHA}" >/dev/null
+          fi
+
+      - name: Publish GitHub Release (semver tag or rolling edge pre-release)
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        with:
+          tag_name: ${{ needs.preflight.outputs.tag }}
+          name: "Cobordum ${{ needs.preflight.outputs.tag }} (${{ needs.preflight.outputs.version }})"
+          prerelease: ${{ needs.preflight.outputs.is-prerelease == 'true' }}
+          generate_release_notes: true
+          body_path: target/evidence/SUMMARY.md
+          files: dist/release/*
+
+      - name: Attest multi-OS archives, raw daemon binaries & manifests provenance (public repo or GEC opt-in)
+        if: ${{ github.event.repository.private == false || vars.COBORDUM_ENABLE_ATTESTATIONS == 'true' }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/release/*.tar.gz
+            dist/release/*.zip
+            dist/release/cobordum-daemon-linux-amd64
+            dist/release/cobordum-daemon-linux-arm64
+            dist/release/cobordum-daemon-darwin-arm64
+            dist/release/cobordum-daemon-darwin-amd64
+            dist/release/SHA256SUMS.txt
+            dist/release/release-manifest.json
+            dist/release/evidence-manifest.json
