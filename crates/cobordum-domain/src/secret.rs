@@ -8,7 +8,7 @@ pub const MAX_SECRET_VALUE_BYTES: usize = 64 * 1024;
 pub const MAX_SECRET_METADATA_BYTES: usize = 16 * 1024;
 pub const SECRET_ENVELOPE_SCHEME: &str = "aes-256-gcm-hkdf-sha3-256-envelope-v1";
 
-/// Exact 5 Omnara secret kinds.
+/// Exact 5 Cobordum secret kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SecretKind {
@@ -66,7 +66,7 @@ pub struct EncryptedSecretEnvelope {
     pub ciphertext_b64: String,
 }
 
-/// Pinned canonical AAD matching Omnara's exact JSON field order.
+/// Pinned canonical AAD with fixed JSON field order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretEnvelopeAad {
     pub schema_version: u32,
@@ -93,7 +93,7 @@ pub struct SecretGrant {
     pub created_at: DateTime<Utc>,
 }
 
-/// Validates required and allowed payload keys for all 5 Omnara secret kinds.
+/// Validates required and allowed payload keys for all 5 Cobordum secret kinds.
 pub fn validate_secret_payload(
     kind: SecretKind,
     payload: &BTreeMap<String, String>,

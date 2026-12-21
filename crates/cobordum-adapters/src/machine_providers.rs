@@ -1,4 +1,4 @@
-//! Unified Machine Pool Sandbox Provider Adapter covering all 14 Omnara providers:
+//! Unified Machine Pool Sandbox Provider Adapter covering all 14 Cobordum providers:
 //! agent37, arker, blaxel, boxd, createos, daytona, docker, e2b, freestyle, modal, novita, superserve, tenki, unikraft.
 
 use async_trait::async_trait;

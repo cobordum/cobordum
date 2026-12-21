@@ -10,8 +10,8 @@ patches:
       name: cobordum-config
     patch: |-
       - op: replace
-        path: /data/OMNARA_ALLOW_INSECURE_DEV_DEFAULTS
+        path: /data/COBORDUM_ALLOW_INSECURE_DEV_DEFAULTS
         value: "1"
       - op: replace
-        path: /data/OMNARA_PUBLIC_URL
+        path: /data/COBORDUM_PUBLIC_URL
         value: "http://localhost:8000"

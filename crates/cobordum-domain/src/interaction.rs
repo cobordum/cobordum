@@ -88,7 +88,7 @@ pub struct AgentInteraction {
 }
 
 impl InteractionForm {
-    /// Standard Omnara permission approval form: index 0 = Allow, index 1 = Deny (with optional text).
+    /// Standard Cobordum permission approval form: index 0 = Allow, index 1 = Deny (with optional text).
     pub fn permission_form(tool_name: &str, args_preview: &str, reason: Option<&str>) -> Self {
         let mut context = vec![
             InteractionContextItem {
@@ -126,7 +126,7 @@ impl InteractionForm {
         }
     }
 
-    /// Strict validation matching Omnara `internal/interactionform/form.go`.
+    /// Strict validation of interaction form structure, options, and size limits.
     pub fn validate(&self) -> DomainResult<()> {
         if self.title.trim().is_empty() {
             return Err(DomainError::validation("interaction title cannot be empty"));

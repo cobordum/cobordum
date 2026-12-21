@@ -12,7 +12,7 @@ pub const MAX_NON_MEDIA_BLOCKS_BYTES: usize = 1024 * 1024;
 pub const MAX_TOOL_RESULT_INLINE_BYTES: usize = 50 * 1024;
 pub const TOOL_RESULT_PREVIEW_BYTES: usize = 8 * 1024;
 
-/// Exact allowed MIME types for Omnara inline media blocks.
+/// Exact allowed MIME types for Cobordum inline media blocks.
 pub const ALLOWED_MEDIA_MIME_TYPES: &[&str] = &[
     // Images (4)
     "image/png",
@@ -105,7 +105,7 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
-/// Validates user/API input content blocks (`text` and `media` only, with exact Omnara limits).
+/// Validates user/API input content blocks (`text` and `media` only, with exact Cobordum limits).
 pub fn validate_input_content_blocks(blocks: &[ContentBlock]) -> DomainResult<()> {
     if blocks.is_empty() {
         return Err(DomainError::validation(

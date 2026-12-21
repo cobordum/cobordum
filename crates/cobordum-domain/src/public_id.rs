@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 const BASE32_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
-/// All 48 canonical Omnara public ID kinds and their exact wire prefixes.
+/// All 48 canonical Cobordum public ID kinds and their exact wire prefixes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum IdKind {
     Organization,
@@ -168,7 +168,7 @@ impl IdKind {
     }
 }
 
-/// Canonical Omnara public ID: `<prefix>_<26-char lowercase RFC 4648 base32 UUID>`.
+/// Canonical Cobordum public ID: `<prefix>_<26-char lowercase RFC 4648 base32 UUID>`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PublicId {
     kind: IdKind,

@@ -7,7 +7,7 @@ pub const DAEMON_MAX_MESSAGE_BYTES: usize = 1_048_576;
 pub const DAEMON_MAX_FILE_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 pub const DAEMON_MAX_FILE_DOWNLOAD_BYTES: usize = 48 * 1024 * 1024;
 
-/// Exact 14 Omnara machine pool sandbox providers.
+/// Exact 14 Cobordum machine pool sandbox providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxProviderKind {
@@ -135,7 +135,7 @@ pub struct ProcessRecord {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Exact 17 Omnara daemon WebSocket wire message types (`{"type": "...", "payload": {...}}`).
+/// Exact 17 Cobordum daemon WebSocket wire message types (`{"type": "...", "payload": {...}}`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum DaemonWsMessage {
@@ -265,5 +265,5 @@ pub enum DaemonWsMessage {
 /// Deterministic machine allocation name for idempotent sandbox provisioning.
 pub fn machine_allocation_name(installation_id: Uuid, machine_id: Uuid) -> String {
     let v5 = Uuid::new_v5(&installation_id, machine_id.as_bytes());
-    format!("omnara-mch-{}", crate::public_id::encode_base32_uuid(v5))
+    format!("cobordum-mch-{}", crate::public_id::encode_base32_uuid(v5))
 }

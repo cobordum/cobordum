@@ -15,7 +15,7 @@ pub enum WebhookScopeType {
     Agent,
 }
 
-/// Exact 5 Omnara event webhook types.
+/// Exact 5 Cobordum event webhook types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WebhookEventType {

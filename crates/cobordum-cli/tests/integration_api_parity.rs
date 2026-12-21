@@ -267,7 +267,7 @@ async fn full_platform_http_rbac_pqc_mcp_memory_audit_integration() {
         .unwrap();
     assert_eq!(bad_otel.status(), 400);
 
-    // 9. Omnara `/mcp` JSON-RPC 2.0 server exposes all 75 tools
+    // 9. Cobordum `/mcp` JSON-RPC 2.0 server exposes all 75 tools
     let mcp_list: serde_json::Value = client
         .post(format!("{base}/mcp"))
         .bearer_auth(&pat_a)
@@ -279,7 +279,7 @@ async fn full_platform_http_rbac_pqc_mcp_memory_audit_integration() {
         .await
         .unwrap();
     let tools = mcp_list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 75, "expected exact 75 Omnara /mcp tools");
+    assert_eq!(tools.len(), 75, "expected exact 75 Cobordum /mcp tools");
 
     // 10. Machine + Daemon Bootstrap + Runtime Registration
     let mach: serde_json::Value = client
@@ -705,7 +705,7 @@ fn openapi_211_routes_parity_contract() {
         }
     }
 
-    assert_eq!(op_count, 211, "canonical Omnara OpenAPI spec has 211 operations");
+    assert_eq!(op_count, 211, "canonical Cobordum OpenAPI spec has 211 operations");
     let mut missing = Vec::new();
     for p in &spec_paths {
         let needle = format!("\"{p}\"");

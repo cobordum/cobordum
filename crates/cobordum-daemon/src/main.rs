@@ -1,7 +1,7 @@
-//! Standalone `omnarad`-compatible outbound Machine Daemon (`cobordum-daemon`).
+//! Standalone outbound Machine Daemon (`cobordum-daemon`).
 //!
 //! Connects OUTBOUND via HTTPS + WebSocket to Cobordum control plane (zero inbound ports or SSH keys).
-//! Supports all public `omnarad` CLI subcommands (`install`, `start`, `stop`, `restart`, `status`,
+//! Supports all public `cobordum-daemon` CLI subcommands (`install`, `start`, `stop`, `restart`, `status`,
 //! `uninstall`, `call`) and optional Dual-Sandbox PQC ExecutionGrant verification.
 
 use clap::{Parser, Subcommand};
@@ -15,13 +15,13 @@ use uuid::Uuid;
 #[command(
     name = "cobordum-daemon",
     version,
-    about = "Cobordum outbound machine daemon (omnarad-compatible)"
+    about = "Cobordum outbound machine daemon"
 )]
 struct DaemonCli {
-    #[arg(long, env = "OMNARA_API_URL", default_value = "http://localhost:8000/api/v1")]
+    #[arg(long, env = "COBORDUM_API_URL", default_value = "http://localhost:8000/api/v1")]
     api_url: String,
 
-    #[arg(long, env = "OMNARA_MACHINE_TOKEN")]
+    #[arg(long, env = "COBORDUM_MACHINE_TOKEN")]
     machine_token: Option<String>,
 
     #[command(subcommand)]
@@ -30,7 +30,7 @@ struct DaemonCli {
 
 #[derive(Debug, Subcommand)]
 enum DaemonCommand {
-    /// Install daemon binary and configuration under ~/.omnarad.
+    /// Install daemon binary and configuration under ~/.cobordum-daemon.
     Install {
         #[arg(long)]
         release_manifest_url: Option<String>,
@@ -53,7 +53,7 @@ enum DaemonCommand {
         #[arg(long)]
         yes: bool,
     },
-    /// Invoke a programmatic tool call from inside a `run_command` process (`omnarad call`).
+    /// Invoke a programmatic tool call from inside a `run_command` process (`cobordum-daemon call`).
     Call {
         tool: String,
         #[arg(default_value = "{}")]
@@ -263,7 +263,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         DaemonCommand::Start { .. } => {
             let token = cli
                 .machine_token
-                .ok_or("OMNARA_MACHINE_TOKEN is required to start daemon")?;
+                .ok_or("COBORDUM_MACHINE_TOKEN is required to start daemon")?;
             run_daemon_loop(&cli.api_url, &token).await?;
         }
         DaemonCommand::Install { .. } => {

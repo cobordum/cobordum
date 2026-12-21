@@ -7,7 +7,7 @@ use cobordum_domain::public_id::PublicId;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Generic JSON-indexed repository record enabling clean CRUD across all 84 Omnara tables
+/// Generic JSON-indexed repository record enabling clean CRUD across all 84 Cobordum tables
 /// while keeping strict strongly-typed relational tables for hot paths (identity, RBAC,
 /// agents, events, execution head, tool_calls, interactions, memory files, blobs, audit chain).
 #[derive(Debug, Clone, Serialize, Deserialize)]

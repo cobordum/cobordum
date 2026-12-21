@@ -46,14 +46,14 @@ pub struct ParsedBearerToken {
     pub sha256_hash_hex: String,
 }
 
-/// Format: `omnara_<kind>_v1_<43-char-base62>_<6-char-crc32-base62>`
+/// Format: `cobordum_<kind>_v1_<43-char-base62>_<6-char-crc32-base62>`
 pub fn format_bearer_token(kind: BearerTokenKind, secret: &str) -> Result<String, DomainError> {
     if secret.len() != SECRET_LEN || !secret.bytes().all(is_base62) {
         return Err(DomainError::validation(
             "bearer token secret must be 43 base62 characters",
         ));
     }
-    let prefix = format!("omnara_{}_{}_", kind.as_str(), VERSION_TAG);
+    let prefix = format!("cobordum_{}_{}_", kind.as_str(), VERSION_TAG);
     let checksum = compute_checksum(&prefix, secret);
     Ok(format!("{prefix}{secret}_{checksum}"))
 }
@@ -74,10 +74,10 @@ pub fn encode_unbiased_secret_from_entropy(entropy: &[u8]) -> Result<String, Dom
     ))
 }
 
-/// Parse and verify CRC32 checksum of an Omnara bearer token.
+/// Parse and verify CRC32 checksum of a Cobordum bearer token.
 pub fn parse_bearer_token(raw: &str) -> Result<ParsedBearerToken, DomainError> {
     let parts: Vec<&str> = raw.split('_').collect();
-    if parts.len() != 5 || parts[0] != "omnara" || parts[2] != VERSION_TAG {
+    if parts.len() != 5 || parts[0] != "cobordum" || parts[2] != VERSION_TAG {
         return Err(DomainError::unauthorized("invalid bearer token format"));
     }
     let Some(kind) = BearerTokenKind::parse(parts[1]) else {
@@ -92,7 +92,7 @@ pub fn parse_bearer_token(raw: &str) -> Result<ParsedBearerToken, DomainError> {
     {
         return Err(DomainError::unauthorized("malformed bearer token payload"));
     }
-    let prefix = format!("omnara_{}_{}_", kind.as_str(), VERSION_TAG);
+    let prefix = format!("cobordum_{}_{}_", kind.as_str(), VERSION_TAG);
     let expected = compute_checksum(&prefix, secret);
     if !bool::from(subtle::ConstantTimeEq::ct_eq(
         checksum.as_bytes(),

@@ -1520,7 +1520,7 @@ impl AgentRuntimeService {
                         }
                     }
                     SandboxIsolationMode::Direct => {
-                        // Direct mode: enforce Guardrails + standard Omnara ToolPermissionMode
+                        // Direct mode: enforce Guardrails + standard Cobordum ToolPermissionMode
                         let gr = evaluate_tool_execution_guardrails(
                             &self.deps.config.default_guardrails,
                             &tc.name,
@@ -1608,7 +1608,7 @@ impl AgentRuntimeService {
                     consecutive_tool_errors += 1;
                 }
 
-                // >50 KiB tool output spilling to Artifact store (exact Omnara rule!)
+                // >50 KiB tool output spilling to Artifact store (exact Cobordum rule!)
                 if output_text.len() > MAX_TOOL_RESULT_INLINE_BYTES {
                     let art = self
                         .store_artifact(
@@ -2499,7 +2499,7 @@ impl AgentRuntimeService {
                             .collect()
                     })
                     .unwrap_or_default();
-                // Omnara automatically appends free-text Other option
+                // Cobordum automatically appends free-text Other option
                 options.push(InteractionOption {
                     label: "Other".to_owned(),
                     allows_text: true,

@@ -37,12 +37,12 @@ impl FromRequestParts<Application> for AuthPrincipal {
                 }
                 parts
                     .headers
-                    .get("x-omnara-machine-token")
+                    .get("x-cobordum-machine-token")
                     .and_then(|v| v.to_str().ok())
                     .ok_or_else(|| {
                         ApiError(DomainError::new(
                             ErrorCode::MachineTokenNotInjected,
-                            "X-Omnara-Machine-Token header missing",
+                            "X-Cobordum-Machine-Token header missing",
                         ))
                     })?
             } else {
@@ -61,11 +61,11 @@ impl FromRequestParts<Application> for AuthPrincipal {
         {
             for pair in cookie_hdr.split(';').map(str::trim) {
                 if let Some((k, v)) = pair.split_once('=')
-                    && (k == "__Host-omnara_session" || k == "omnara_session")
+                    && (k == "__Host-cobordum_session" || k == "cobordum_session")
                 {
                     let csrf = parts
                         .headers
-                        .get("x-omnara-csrf")
+                        .get("x-cobordum-csrf")
                         .and_then(|h| h.to_str().ok());
                     let ctx = state
                         .auth_org

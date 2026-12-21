@@ -108,7 +108,7 @@ fn secret_patterns() -> &'static Vec<(&'static str, Regex)> {
                 "secret.private_key_pem",
                 r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
             ),
-            ("secret.omnara_bearer", r"omnara_(?:pat|org|daemon|oauth)_v1_[A-Za-z0-9]{43}_[A-Za-z0-9]{6}"),
+            ("secret.cobordum_bearer", r"cobordum_(?:pat|org|daemon|oauth)_v1_[A-Za-z0-9]{43}_[A-Za-z0-9]{6}"),
             ("secret.aws_access_key", r"\bAKIA[0-9A-Z]{16}\b"),
             ("secret.github_pat", r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
             ("secret.openai_key", r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b"),

@@ -85,7 +85,7 @@ pub fn next_fire_utc(expr: &str, timezone: &str, after: DateTime<Utc>) -> Domain
     Ok(next.with_timezone(&Utc))
 }
 
-/// Safe sandboxed cron message template renderer supporting Omnara's trigger variables:
+/// Safe sandboxed cron message template renderer supporting Cobordum's trigger variables:
 /// `{{.trigger.name}}`, `{{.trigger.fired_at}}`, `{{.trigger.last_fired_at}}`, `{{.trigger.local_date}}`.
 pub fn render_cron_template(
     template: &str,

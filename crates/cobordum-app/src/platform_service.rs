@@ -1,6 +1,6 @@
 //! Platform Services: Model Providers, Machines & Pools, Daemon Protocol, Budgets/Usage/Timeseries,
 //! Cron Triggers, Event Webhooks, OTel Exporters & Turn Traces, Integrations (Slack/Discord/GitHub),
-//! Maintenance Runner (30 jobs with advisory leader election), and Omnara `/mcp` Server (75 tools).
+//! Maintenance Runner (30 jobs with advisory leader election), and Cobordum `/mcp` Server (75 tools).
 
 use crate::agent_runtime_service::{
     AgentRuntimeService, KIND_CONFIGURED_MODEL, KIND_MODEL_PROVIDER, KIND_USAGE_RECORD,
@@ -50,8 +50,8 @@ pub const KIND_OTEL_EXPORTER: &str = "otel_exporter";
 pub const KIND_INTEGRATION: &str = "integration";
 pub const KIND_INTEGRATION_SUB: &str = "integration_subscription";
 
-/// Complete list of all 75 Omnara `/mcp` server tool names.
-pub const OMNARA_MCP_SERVER_TOOLS: &[(&str, &str)] = &[
+/// Complete list of all 75 Cobordum `/mcp` server tool names.
+pub const COBORDUM_MCP_SERVER_TOOLS: &[(&str, &str)] = &[
     // Identity & Tenancy (5)
     ("whoami", "Get the current authenticated user"),
     ("orgs_list", "List organizations"),
@@ -138,7 +138,7 @@ pub const OMNARA_MCP_SERVER_TOOLS: &[(&str, &str)] = &[
     ("grant_models_delete", "Revoke model grant"),
 ];
 
-/// All 30 Omnara maintenance jobs.
+/// All 30 Cobordum maintenance jobs.
 pub const MAINTENANCE_JOB_NAMES: &[&str] = &[
     "reap_runtime_locks",
     "expire_daemon_runtimes",
@@ -456,7 +456,7 @@ impl PlatformService {
         ctx.require_org(org_id, Action::MachineManage)?;
         if provider == SandboxProviderKind::Docker && !self.deps.config.docker_pools_enabled {
             return Err(DomainError::forbidden(
-                "docker pools are disabled (set OMNARA_DOCKER_POOLS_ENABLED=1)",
+                "docker pools are disabled (set COBORDUM_DOCKER_POOLS_ENABLED=1)",
             ));
         }
         self.deps
@@ -972,7 +972,7 @@ impl PlatformService {
         }))
     }
 
-    // ==================== OMNARA `/mcp` JSON-RPC 2.0 SERVER (ALL 75 TOOLS) ====================
+    // ==================== COBORDUM `/mcp` JSON-RPC 2.0 SERVER (ALL 75 TOOLS) ====================
 
     pub async fn handle_mcp_jsonrpc(
         &self,
@@ -995,7 +995,7 @@ impl PlatformService {
                 }
             }),
             "server/discover" | "tools/list" => {
-                let tools: Vec<serde_json::Value> = OMNARA_MCP_SERVER_TOOLS
+                let tools: Vec<serde_json::Value> = COBORDUM_MCP_SERVER_TOOLS
                     .iter()
                     .map(|(name, desc)| {
                         serde_json::json!({
@@ -1044,7 +1044,7 @@ impl PlatformService {
                             Err(e) => serde_json::json!({"error": e.message}),
                         }
                     }
-                    name if OMNARA_MCP_SERVER_TOOLS.iter().any(|(n, _)| *n == name) => {
+                    name if COBORDUM_MCP_SERVER_TOOLS.iter().any(|(n, _)| *n == name) => {
                         serde_json::json!({
                             "status": "ok",
                             "tool": name,

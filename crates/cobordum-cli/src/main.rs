@@ -56,13 +56,13 @@ impl From<CliSandboxMode> for SandboxIsolationMode {
 #[command(
     name = "cobordum",
     version,
-    about = "Cobordum — Hexagonal Rust managed AI agent platform (Omnara feature-parity rewrite)"
+    about = "Cobordum — Hexagonal Rust managed AI agent platform"
 )]
 struct Cli {
     /// Database URL: `sqlite://./cobordum.db` (0-dep local) or `postgres://...` (K8s production).
     #[arg(
         long,
-        env = "OMNARA_DATABASE_URL",
+        env = "COBORDUM_DATABASE_URL",
         default_value = "sqlite://cobordum.db?mode=rwc"
     )]
     database_url: String,
@@ -76,10 +76,10 @@ struct Cli {
     metrics_addr: SocketAddr,
 
     /// Public origin URL.
-    #[arg(long, env = "OMNARA_PUBLIC_URL", default_value = "http://localhost:8000")]
+    #[arg(long, env = "COBORDUM_PUBLIC_URL", default_value = "http://localhost:8000")]
     public_url: String,
 
-    /// Sandbox isolation mode: `direct` (standard Omnara) or `dual` (optional Dual-Sandbox Contract Broker).
+    /// Sandbox isolation mode: `direct` (standard Cobordum) or `dual` (optional Dual-Sandbox Contract Broker).
     #[arg(
         long,
         global = true,
@@ -93,7 +93,7 @@ struct Cli {
     #[arg(long, env = "COBORDUM_LOG_JSON", default_value_t = false)]
     log_json: bool,
 
-    #[arg(long, env = "OMNARA_LOG_LEVEL", default_value = "info")]
+    #[arg(long, env = "COBORDUM_LOG_LEVEL", default_value = "info")]
     log_level: String,
 
     #[command(subcommand)]
@@ -114,7 +114,7 @@ enum Commands {
     ExecWorker,
     /// Run K8s maintenance loop (advisory leader-elected, all 30 jobs).
     Maintenance {
-        #[arg(long, env = "OMNARA_MAINTENANCE_INTERVAL_SECS", default_value_t = 5)]
+        #[arg(long, env = "COBORDUM_MAINTENANCE_INTERVAL_SECS", default_value_t = 5)]
         interval_secs: u64,
     },
     /// Run one-shot idempotent schema migrations and exit.
@@ -145,10 +145,10 @@ async fn compose_application(cli: &Cli, role: RuntimeRole) -> DomainResult<Appli
         Arc::new(InMemoryEventBus::new())
     };
 
-    let ssrf_allowlist = std::env::var("OMNARA_PRIVATE_ENDPOINT_CIDRS").unwrap_or_default();
+    let ssrf_allowlist = std::env::var("COBORDUM_PRIVATE_ENDPOINT_CIDRS").unwrap_or_default();
     // Fail-closed by default on production subcommands; convenient dev default only on `serve` / `audit-verify`.
     let default_dev = matches!(role, RuntimeRole::DevAllInOne);
-    let allow_insecure_dev = std::env::var("OMNARA_ALLOW_INSECURE_DEV_DEFAULTS")
+    let allow_insecure_dev = std::env::var("COBORDUM_ALLOW_INSECURE_DEV_DEFAULTS")
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(default_dev);
     let ssrf_policy = SsrfPolicy::parse_allowlist(&ssrf_allowlist, allow_insecure_dev)?;
@@ -174,7 +174,7 @@ async fn compose_application(cli: &Cli, role: RuntimeRole) -> DomainResult<Appli
         }
         None if !allow_insecure_dev => {
             return Err(DomainError::validation(
-                "COBORDUM_PQC_SIGNING_SEED_B64 is required in production (OMNARA_ALLOW_INSECURE_DEV_DEFAULTS=0)",
+                "COBORDUM_PQC_SIGNING_SEED_B64 is required in production (COBORDUM_ALLOW_INSECURE_DEV_DEFAULTS=0)",
             ));
         }
         None => Arc::new(HybridPqcSigner::generate(&pqc_key_id)?),
@@ -182,15 +182,15 @@ async fn compose_application(cli: &Cli, role: RuntimeRole) -> DomainResult<Appli
 
     let pqc_kem = Arc::new(HybridPqcKem::generate()?);
 
-    let secret_crypto = match std::env::var("OMNARA_SECRET_ENCRYPTION_KEYS")
+    let secret_crypto = match std::env::var("COBORDUM_SECRET_ENCRYPTION_KEYS")
         .ok()
         .filter(|s| !s.trim().is_empty())
     {
         Some(keys_json) => {
-            let active_id = std::env::var("OMNARA_SECRET_ENCRYPTION_ACTIVE_KEY_ID")
+            let active_id = std::env::var("COBORDUM_SECRET_ENCRYPTION_ACTIVE_KEY_ID")
                 .map_err(|_| {
                     DomainError::validation(
-                        "OMNARA_SECRET_ENCRYPTION_ACTIVE_KEY_ID is required alongside OMNARA_SECRET_ENCRYPTION_KEYS",
+                        "COBORDUM_SECRET_ENCRYPTION_ACTIVE_KEY_ID is required alongside COBORDUM_SECRET_ENCRYPTION_KEYS",
                     )
                 })?;
             Arc::new(Aes256GcmEnvelopeCrypto::from_env_json(
@@ -200,7 +200,7 @@ async fn compose_application(cli: &Cli, role: RuntimeRole) -> DomainResult<Appli
         }
         None if !allow_insecure_dev => {
             return Err(DomainError::validation(
-                "OMNARA_SECRET_ENCRYPTION_KEYS is required in production (OMNARA_ALLOW_INSECURE_DEV_DEFAULTS=0)",
+                "COBORDUM_SECRET_ENCRYPTION_KEYS is required in production (COBORDUM_ALLOW_INSECURE_DEV_DEFAULTS=0)",
             ));
         }
         None => Arc::new(Aes256GcmEnvelopeCrypto::dev_default()?),
@@ -208,7 +208,7 @@ async fn compose_application(cli: &Cli, role: RuntimeRole) -> DomainResult<Appli
 
     // Zone A (LlmSandbox) does NOT mount execution/skill signing secrets (strict secret split!)
     let requires_skill_key = !allow_insecure_dev && !matches!(role, RuntimeRole::LlmSandbox);
-    let skill_signing_key = match std::env::var("OMNARA_SKILL_DOWNLOAD_SIGNING_KEY")
+    let skill_signing_key = match std::env::var("COBORDUM_SKILL_DOWNLOAD_SIGNING_KEY")
         .ok()
         .filter(|s| !s.trim().is_empty())
     {
@@ -218,14 +218,14 @@ async fn compose_application(cli: &Cli, role: RuntimeRole) -> DomainResult<Appli
                 .unwrap_or_else(|_| k.into_bytes());
             if !allow_insecure_dev && decoded.len() < 32 {
                 return Err(DomainError::validation(
-                    "OMNARA_SKILL_DOWNLOAD_SIGNING_KEY must be at least 32 bytes in production",
+                    "COBORDUM_SKILL_DOWNLOAD_SIGNING_KEY must be at least 32 bytes in production",
                 ));
             }
             decoded
         }
         None if requires_skill_key => {
             return Err(DomainError::validation(
-                "OMNARA_SKILL_DOWNLOAD_SIGNING_KEY is required in production",
+                "COBORDUM_SKILL_DOWNLOAD_SIGNING_KEY is required in production",
             ));
         }
         None => AppConfig::default().skill_download_signing_key,
@@ -246,7 +246,7 @@ async fn compose_application(cli: &Cli, role: RuntimeRole) -> DomainResult<Appli
         public_url: cli.public_url.trim_end_matches('/').to_owned(),
         public_api_url: format!("{}/api/v1", cli.public_url.trim_end_matches('/')),
         allow_insecure_dev_defaults: allow_insecure_dev,
-        docker_pools_enabled: std::env::var("OMNARA_DOCKER_POOLS_ENABLED").as_deref() == Ok("1"),
+        docker_pools_enabled: std::env::var("COBORDUM_DOCKER_POOLS_ENABLED").as_deref() == Ok("1"),
         sandbox_mode: cli.sandbox_mode.into(),
         ssrf_policy: ssrf_policy.clone(),
         skill_download_signing_key: skill_signing_key,

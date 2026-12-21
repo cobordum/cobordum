@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# Single unified multi-stage build replacing Omnara's 5 separate control-plane images + Nginx + ripgrep + chroot-sandbox.
+# Single unified multi-stage distroless build (zero Nginx, ripgrep, or chroot-sandbox sidecars).
 
 FROM rust:1.86-bookworm AS builder
 WORKDIR /src

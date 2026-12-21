@@ -1,5 +1,5 @@
 ; =============================================================================
-; Proof 04: Omnara Tool Permission Lattice & Approval Gate
+; Proof 04: Cobordum Tool Permission Lattice & Approval Gate
 ; =============================================================================
 ; Verifies:
 ;   (4a) Deny Dominance: Any tool with always_deny (or any always_deny layer in
@@ -8,7 +8,7 @@
 ;   (4b) Ask Necessity: Any tool with always_ask can ONLY reach Ready or Running
 ;        if an agent_interaction of kind `permission` bound to that tool call
 ;        was resolved with Allow (option index 0).
-;   (4c) Caller Uniformity: caller = program (`omnarad call`) cannot bypass
+;   (4c) Caller Uniformity: caller = program (`cobordum-daemon call`) cannot bypass
 ;        always_deny or always_ask and produces identical outcomes to caller = model.
 ;   (4d) Lattice Monotonicity: Policy composition is associative, commutative,
 ;        and monotone (stricter layers can never weaken the effective policy).
@@ -224,9 +224,9 @@
 
 ; =============================================================================
 ; THEOREM 4c-1: Caller Uniformity (No Program Bypass)
-; caller = program (`omnarad call`) cannot bypass always_deny or always_ask.
+; caller = program (`cobordum-daemon call`) cannot bypass always_deny or always_ask.
 ; =============================================================================
-(echo "THEOREM 4c_caller_program_no_bypass: caller=program (omnarad call) cannot bypass always_deny or unapproved always_ask")
+(echo "THEOREM 4c_caller_program_no_bypass: caller=program (cobordum-daemon call) cannot bypass always_deny or unapproved always_ask")
 (push)
 (declare-const pol ToolPolicy)
 (declare-const tc_id Int)

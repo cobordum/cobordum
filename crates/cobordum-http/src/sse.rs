@@ -28,7 +28,7 @@ impl Drop for SseGaugeGuard {
     }
 }
 
-/// Race-free Omnara SSE stream:
+/// Race-free Cobordum SSE stream:
 /// 1. Subscribes to live EventBus BEFORE reading replay events (zero missed events!).
 /// 2. Replays durable events from `after_sequence` / `Last-Event-ID`.
 /// 3. Deduplicates live durable events with sequence <= `last_replayed_seq`.

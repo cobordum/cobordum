@@ -3,7 +3,7 @@ name = "cobordum-daemon"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Standalone omnarad-compatible outbound machine daemon with PQC grant verification"
+description = "Standalone outbound machine daemon with PQC grant verification"
 
 [[bin]]
 name = "cobordum-daemon"

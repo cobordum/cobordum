@@ -1,5 +1,5 @@
 ; =============================================================================
-; Proof 01: Omnara Agent Execution State Machine & SelectNext Priority Scheduler
+; Proof 01: Cobordum Agent Execution State Machine & SelectNext Priority Scheduler
 ; =============================================================================
 ; Verifies:
 ;   (1a) Determinism & Totality of SelectNext priority relation

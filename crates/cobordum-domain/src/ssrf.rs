@@ -3,7 +3,7 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use url::Url;
 
-/// Longest-prefix 3-class SSRF IP classification matching Omnara's `internal/ssrf`.
+/// Longest-prefix 3-class SSRF IP classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpClass {
     Public,

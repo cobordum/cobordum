@@ -1,4 +1,4 @@
-//! Complete Axum HTTP Router implementing Omnara's 211 OpenAPI routes, Auth/OIDC/OAuth routes,
+//! Complete Axum HTTP Router implementing Cobordum's 211 OpenAPI routes, Auth/OIDC/OAuth routes,
 //! `/mcp` server (75 tools), SSE streaming, Daemon WebSockets, Prometheus `/metrics`, `/healthz`,
 //! `/readyz`, Tamper-Evident Audit API, Eval Suites API, Recursive Learning API, and PQC Public Keys.
 
@@ -250,7 +250,7 @@ pub fn build_router(app: Application) -> Router {
                 header::CONTENT_TYPE,
                 header::ACCEPT,
                 HeaderName::from_static("x-csrf-token"),
-                HeaderName::from_static("x-omnara-csrf"),
+                HeaderName::from_static("x-cobordum-csrf"),
                 HeaderName::from_static("idempotency-key"),
                 HeaderName::from_static("traceparent"),
             ])
@@ -266,7 +266,7 @@ pub fn build_router(app: Application) -> Router {
         .route("/readyz", get(readyz))
         .route("/api/openapi.yaml", get(openapi_yaml))
         .route("/api/web-config", get(web_config))
-        .route("/install/omnarad.sh", get(omnarad_install_script))
+        .route("/install/cobordum-daemon.sh", get(cobordum_daemon_install_script))
         // ---- MCP Server & Well-Known OIDC/OAuth Discovery ----
         .route("/mcp", post(mcp_endpoint))
         .route("/mcp/server-card", get(mcp_server_card))
@@ -499,9 +499,9 @@ async fn web_config(State(app): State<Application>) -> Json<serde_json::Value> {
     }))
 }
 
-async fn omnarad_install_script(State(app): State<Application>) -> impl IntoResponse {
+async fn cobordum_daemon_install_script(State(app): State<Application>) -> impl IntoResponse {
     let script = format!(
-        "#!/bin/sh\nset -eu\nexport OMNARA_API_URL='{}'\nexport OMNARA_DAEMON_RELEASE_URL='{}'\necho 'Install cobordum-daemon / omnarad pointing to $OMNARA_API_URL'\n",
+        "#!/bin/sh\nset -eu\nexport COBORDUM_API_URL='{}'\nexport COBORDUM_DAEMON_RELEASE_URL='{}'\necho 'Install cobordum-daemon pointing to $COBORDUM_API_URL'\n",
         app.deps.config.public_api_url, app.deps.config.daemon_release_url
     );
     (
@@ -531,7 +531,7 @@ async fn mcp_server_card(State(app): State<Application>) -> impl IntoResponse {
             "name": "cobordum",
             "version": "0.1.0",
             "endpoint": format!("{}/mcp", app.deps.config.public_url),
-            "tools_count": cobordum_app::platform_service::OMNARA_MCP_SERVER_TOOLS.len(),
+            "tools_count": cobordum_app::platform_service::COBORDUM_MCP_SERVER_TOOLS.len(),
         })),
     )
 }
@@ -685,13 +685,13 @@ fn session_cookie_response(
     };
     let mut headers = HeaderMap::new();
     if let Ok(v) = HeaderValue::from_str(&format!(
-        "omnara_session={}; HttpOnly; SameSite=Lax; Path=/{secure_attr}",
+        "cobordum_session={}; HttpOnly; SameSite=Lax; Path=/{secure_attr}",
         tokens.session_token
     )) {
         headers.append(header::SET_COOKIE, v);
     }
     if let Ok(v) = HeaderValue::from_str(&format!(
-        "omnara_csrf={}; SameSite=Lax; Path=/{secure_attr}",
+        "cobordum_csrf={}; SameSite=Lax; Path=/{secure_attr}",
         tokens.csrf_token
     )) {
         headers.append(header::SET_COOKIE, v);
@@ -714,8 +714,8 @@ async fn auth_logout(State(app): State<Application>, headers: HeaderMap) -> impl
         for part in cookie_hdr.split(';') {
             let trimmed = part.trim();
             if let Some(tok) = trimmed
-                .strip_prefix("omnara_session=")
-                .or_else(|| trimmed.strip_prefix("__Host-omnara_session="))
+                .strip_prefix("cobordum_session=")
+                .or_else(|| trimmed.strip_prefix("__Host-cobordum_session="))
             {
                 let _ = app.auth_org.logout_session(tok.trim()).await;
             }
@@ -724,17 +724,17 @@ async fn auth_logout(State(app): State<Application>, headers: HeaderMap) -> impl
     let mut out_headers = HeaderMap::new();
     out_headers.append(
         header::SET_COOKIE,
-        HeaderValue::from_static("omnara_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"),
+        HeaderValue::from_static("cobordum_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"),
     );
     out_headers.append(
         header::SET_COOKIE,
         HeaderValue::from_static(
-            "__Host-omnara_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+            "__Host-cobordum_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
         ),
     );
     out_headers.append(
         header::SET_COOKIE,
-        HeaderValue::from_static("omnara_csrf=; SameSite=Lax; Path=/; Max-Age=0"),
+        HeaderValue::from_static("cobordum_csrf=; SameSite=Lax; Path=/; Max-Age=0"),
     );
     (StatusCode::OK, out_headers, Json(serde_json::json!({"status": "ok"})))
 }
@@ -2201,7 +2201,7 @@ async fn download_memory_file(
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     if let Ok(v) = HeaderValue::from_str(&digest) {
-        headers.insert("x-omnara-file-digest", v.clone());
+        headers.insert("x-cobordum-file-digest", v.clone());
         headers.insert(header::ETAG, v);
     }
     Ok((StatusCode::OK, headers, bytes))
@@ -4218,7 +4218,7 @@ async fn daemon_download_file(
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
     if let Ok(v) = HeaderValue::from_str(&digest) {
-        headers.insert("x-omnara-file-digest", v);
+        headers.insert("x-cobordum-file-digest", v);
     }
     Ok((StatusCode::OK, headers, bytes))
 }

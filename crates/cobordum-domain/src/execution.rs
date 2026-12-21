@@ -4,7 +4,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-// Exact Omnara execution policy constants
+// Exact Cobordum execution policy constants
 pub const MAX_PENDING_AGENT_CONTENT_INPUTS: usize = 50;
 pub const MAX_SCHEDULED_AGENT_CONTENT_INPUTS: usize = 25;
 pub const MAX_SELF_SCHEDULED_CRONS: usize = 32;
@@ -276,7 +276,7 @@ pub struct SelectionResult {
     pub logical_ready_at: Option<DateTime<Utc>>,
 }
 
-/// Validates every structural invariant on `ExecutionView` (1:1 with Omnara `validateView`).
+/// Validates every structural invariant on `ExecutionView`.
 pub fn validate_view(view: &ExecutionView) -> DomainResult<()> {
     if view.stop_sequence < 0
         || view.max_normal_input_sequence < 0
@@ -381,7 +381,7 @@ fn validate_context(ctx: &ContextView) -> DomainResult<()> {
     Ok(())
 }
 
-/// Deterministic Omnara `SelectNext(view, now)` priority state machine.
+/// Deterministic Cobordum `SelectNext(view, now)` priority state machine.
 pub fn select_next(view: &ExecutionView, now: DateTime<Utc>) -> DomainResult<SelectionResult> {
     validate_view(view)?;
 
@@ -561,7 +561,7 @@ fn select_model_candidate(
     None
 }
 
-/// Deterministic Omnara retry backoff: `1s * 2^(attempt-1)` capped at `30s`,
+/// Deterministic Cobordum retry backoff: `1s * 2^(attempt-1)` capped at `30s`,
 /// with FNV-1a 32-bit jitter in `[80%, 120%]`, capped at `30s`, honoring provider `retry_after`.
 pub fn model_retry_backoff(
     context_id: &str,

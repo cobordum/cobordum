@@ -40,7 +40,7 @@ ver_proc = subprocess.run([z3_bin, "--version"], capture_output=True, text=True,
 z3_version = ver_proc.stdout.strip()
 
 print("=" * 84)
-print(f"Cobordum / Omnara Formal Verification Suite (SMT-LIB2)")
+print(f"Cobordum Formal Verification Suite (SMT-LIB2)")
 print(f"Solver : {z3_version} ({z3_bin})")
 print(f"Dir    : {script_dir}")
 print("=" * 84)

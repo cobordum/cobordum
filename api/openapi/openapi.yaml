@@ -1,13 +1,13 @@
 openapi: 3.1.2
 info:
-  title: Omnara API
+  title: Cobordum API
   version: 0.1.0
-  description: Public HTTP API contract for Omnara.
+  description: Public HTTP API contract for Cobordum.
 servers:
-  - url: https://api.omnara.com/v1
-    description: Hosted Omnara
+  - url: https://api.cobordum.dev/v1
+    description: Hosted Cobordum
   - url: /api/v1
-    description: Self-hosted Omnara, relative to the deployment origin
+    description: Self-hosted Cobordum, relative to the deployment origin
 security:
   - bearerAuth: []
   - browserSessionCookie: []
@@ -16,69 +16,69 @@ tags:
     description: Launch agents, send inputs, manage the input backlog, and work with tool calls.
     externalDocs:
       description: Guide
-      url: https://docs.omnara.com/agents/overview
+      url: https://docs.cobordum.dev/agents/overview
   - name: Interactions
     description: List and resolve the approvals and questions that pause an agent.
     externalDocs:
       description: Guide
-      url: https://docs.omnara.com/events/interactions
+      url: https://docs.cobordum.dev/events/interactions
   - name: Actors
     description: Attribute agent inputs and interaction responses to external users.
     externalDocs:
       description: Guide
-      url: https://docs.omnara.com/events/sending-input#who-said-that-actors-and-attribution
+      url: https://docs.cobordum.dev/events/sending-input#who-said-that-actors-and-attribution
   - name: Events
     description: Read or stream the agent timeline, list turns, and download artifacts.
     externalDocs:
       description: Guide
-      url: https://docs.omnara.com/events/streaming
+      url: https://docs.cobordum.dev/events/streaming
   - name: Configs and Profiles
     description: Create agent configs, manage reusable launch profiles, and set up integrations.
     externalDocs:
       description: Guide
-      url: https://docs.omnara.com/agents/configuration
+      url: https://docs.cobordum.dev/agents/configuration
   - name: Integrations
     description: Connect project integrations, route conversations, and manage launch settings.
     externalDocs:
       description: Guide
-      url: https://docs.omnara.com/integrations/overview
+      url: https://docs.cobordum.dev/integrations/overview
   - name: Models
     description: Configure model providers and models, and grant projects access to them.
     externalDocs:
       description: Guide
-      url: https://docs.omnara.com/organization/model-providers
+      url: https://docs.cobordum.dev/organization/model-providers
   - name: Machines
     description: Register machines, control project access, and manage daemon tokens.
     externalDocs:
       description: Guide
-      url: https://docs.omnara.com/machines/connect
+      url: https://docs.cobordum.dev/machines/connect
   - name: Machine Pools
     description: Define machine pools and grant projects access to them.
     externalDocs:
       description: Guide
-      url: https://docs.omnara.com/machines/pools
+      url: https://docs.cobordum.dev/machines/pools
   - name: Secrets
     description: Manage secret ownership and versions, and inspect or grant project availability.
     externalDocs:
       description: Guide
-      url: https://docs.omnara.com/organization/secrets
+      url: https://docs.cobordum.dev/organization/secrets
   - name: Skills
     description: Manage versioned skill ownership and load skill instructions on demand.
     externalDocs:
       description: Guide
-      url: https://docs.omnara.com/tools/skills
+      url: https://docs.cobordum.dev/tools/skills
   - name: Organizations and Projects
     description: Create organizations and projects and manage membership.
     externalDocs:
       description: Guide
-      url: https://docs.omnara.com/organization/members
+      url: https://docs.cobordum.dev/organization/members
   - name: Users and API Keys
     description: The authenticated user, personal and organization API keys, and invitations.
     externalDocs:
       description: Guide
-      url: https://docs.omnara.com/api/authentication
+      url: https://docs.cobordum.dev/api/authentication
   - name: Machine Daemon
-    description: Routes the Omnara machine daemon uses to connect a machine.
+    description: Routes the Cobordum machine daemon uses to connect a machine.
 paths:
   /orgs/{orgID}/projects/{projectID}/event-webhooks:
     parameters:
@@ -838,7 +838,7 @@ paths:
     post:
       operationId: createAssistantAgent
       tags: [Agents]
-      summary: Get or create your Omnara assistant
+      summary: Get or create your Cobordum assistant
       description: >-
         Returns your active, readable assistant in this organization. If you have none,
         creates one using the selected project and a granted model with tool support.
@@ -3408,7 +3408,7 @@ paths:
             ETag:
               schema:
                 type: string
-            X-Omnara-File-Digest:
+            X-Cobordum-File-Digest:
               schema:
                 type: string
             Content-Disposition:
@@ -3445,7 +3445,7 @@ paths:
           $ref: '#/components/responses/ServerError'
     put:
       operationId: writeMemoryFile
-      x-omnara-idempotent: true
+      x-cobordum-idempotent: true
       tags: [Memory Stores]
       summary: Write memory file
       security:
@@ -4238,7 +4238,7 @@ paths:
       operationId: listMCPServerTools
       tags: [Configs and Profiles]
       summary: List an MCP server's tools
-      description: Connects to a remote MCP server over streamable HTTP, negotiates the protocol version (stateless `server/discover` first, falling back to the `initialize` handshake for session-based servers), and returns the server's `tools/list` result. The request is not stored; use it to preview which tools a server exposes before referencing it from an agent config. Authentication mirrors the agent config `mcp_servers.<key>.auth` shape and resolves secrets available to the project. When the server does not speak MCP, the API responds 422 without an `auth` hint. When the server or its authorization server does not respond or fails, including a malformed MCP response or a JSON-RPC internal error from the server, the API responds 424; retrying may succeed once the server recovers. When the authorization server rejects the configured OAuth secret, the API responds 422 with an `oauth` hint so the caller can log in again. When Omnara times out reading or storing discovery state, the API responds 503. When the server rejects the connection with HTTP 401 or 403, the API probes the server's authorization requirements and responds 422 with an `auth` hint — `oauth` when the server advertises an OAuth authorization server, `bearer` when it expects a token but advertises no OAuth metadata. If that probe fails for a non-transient reason, the 422 carries no `auth` hint.
+      description: Connects to a remote MCP server over streamable HTTP, negotiates the protocol version (stateless `server/discover` first, falling back to the `initialize` handshake for session-based servers), and returns the server's `tools/list` result. The request is not stored; use it to preview which tools a server exposes before referencing it from an agent config. Authentication mirrors the agent config `mcp_servers.<key>.auth` shape and resolves secrets available to the project. When the server does not speak MCP, the API responds 422 without an `auth` hint. When the server or its authorization server does not respond or fails, including a malformed MCP response or a JSON-RPC internal error from the server, the API responds 424; retrying may succeed once the server recovers. When the authorization server rejects the configured OAuth secret, the API responds 422 with an `oauth` hint so the caller can log in again. When Cobordum times out reading or storing discovery state, the API responds 503. When the server rejects the connection with HTTP 401 or 403, the API probes the server's authorization requirements and responds 422 with an `auth` hint — `oauth` when the server advertises an OAuth authorization server, `bearer` when it expects a token but advertises no OAuth metadata. If that probe fails for a non-transient reason, the 422 carries no `auth` hint.
       security:
         - bearerAuth: []
         - browserSessionCookie: []
@@ -4315,7 +4315,7 @@ paths:
       summary: Get agent config
       description: >-
         Returns one agent config: its compiled definition with names resolved to IDs, and its source
-        if it was saved with one. Configs Omnara derives on its own, such as those for subagents and
+        if it was saved with one. Configs Cobordum derives on its own, such as those for subagents and
         integration launches, have no source.
       responses:
         '200':
@@ -4841,9 +4841,9 @@ paths:
     post:
       operationId: createIntegrationSlackSetup
       tags: [Integrations]
-      summary: Create a Slack provider app and connect it to an Omnara integration
+      summary: Create a Slack provider app and connect it to a Cobordum integration
       description: >-
-        Creates a provider-side Slack app using the supplied configuration token, name and optional icon, then starts OAuth for this saved Omnara integration. The callback activates this integration only. It never creates another Omnara integration or changes launcher settings.
+        Creates a provider-side Slack app using the supplied configuration token, name and optional icon, then starts OAuth for this saved Cobordum integration. The callback activates this integration only. It never creates another Cobordum integration or changes launcher settings.
       security:
         - bearerAuth: []
         - browserSessionCookie: []
@@ -5558,7 +5558,7 @@ paths:
           pattern: '^agt_[a-z2-7]{26}$'
     post:
       operationId: archiveAgent
-      x-omnara-idempotent: true
+      x-cobordum-idempotent: true
       tags: [Agents]
       summary: Archive agent
       description: >-
@@ -5856,7 +5856,7 @@ paths:
           required: false
           description: >-
             Return only the calls a run_command call's process made with
-            `omnarad call`, by that run_command call's ID.
+            `cobordum-daemon call`, by that run_command call's ID.
           schema:
             $ref: '#/components/schemas/ToolCallID'
         - name: include_subagents
@@ -5976,13 +5976,13 @@ paths:
           $ref: '#/components/schemas/ToolCallID'
     post:
       operationId: submitToolCallResult
-      x-omnara-idempotent: true
+      x-cobordum-idempotent: true
       tags: [Agents]
       summary: Submit a result for a ready custom tool call
       description: >-
         Only ready custom tool calls accept externally supplied results.
         The first accepted result completes the call. For a call with caller program, the
-        result goes to the `omnarad call` waiting on it, or to the next one run with the same
+        result goes to the `cobordum-daemon call` waiting on it, or to the next one run with the same
         idempotency key, and not to the model. A later submission returns 409 with code
         tool_call_already_completed; a result for a call that isn't ready, or for a non-custom
         tool call, returns 409. If the first response is lost, a safe retry can return
@@ -7673,7 +7673,7 @@ paths:
       tags: [Machines]
       summary: Connect a BYO machine
       description: >-
-        Registers a machine you run yourself and returns its daemon token for installing omnarad on
+        Registers a machine you run yourself and returns its daemon token for installing cobordum-daemon on
         it; the token is shown only in this response. The machine stays offline until its daemon
         connects. project_ids grants it to those projects in the same call, and their agent configs
         reference it by display_name.
@@ -9505,7 +9505,7 @@ paths:
               schema:
                 type: string
                 pattern: '^"sha256:[0-9a-f]{64}"$'
-            X-Omnara-File-Digest:
+            X-Cobordum-File-Digest:
               description: SHA-256 digest of the downloaded file.
               schema:
                 type: string
@@ -10127,23 +10127,23 @@ components:
     bearerAuth:
       type: http
       scheme: bearer
-      bearerFormat: Omnara personal or organization access token
-      description: An opaque Omnara personal or organization bearer token.
+      bearerFormat: Cobordum personal or organization access token
+      description: An opaque Cobordum personal or organization bearer token.
     browserSessionCookie:
       type: apiKey
       in: cookie
-      name: __Host-omnara_session
-      description: Browser session cookie. HTTPS deployments use __Host-omnara_session; local HTTP development uses omnara_session.
+      name: __Host-cobordum_session
+      description: Browser session cookie. HTTPS deployments use __Host-cobordum_session; local HTTP development uses cobordum_session.
     csrfHeader:
       type: apiKey
       in: header
-      name: X-Omnara-Csrf
+      name: X-Cobordum-Csrf
       description: CSRF token header required for browser-session mutations. The value must match the session's CSRF cookie.
     machineDaemonAuth:
       type: http
       scheme: bearer
-      bearerFormat: Omnara machine daemon token
-      description: An opaque Omnara machine-daemon bearer token. The bootstrap route derives the organization, installation, and machine identity from the credential; runtime routes verify that the addressed runtime belongs to the token-derived machine.
+      bearerFormat: Cobordum machine daemon token
+      description: An opaque Cobordum machine-daemon bearer token. The bootstrap route derives the organization, installation, and machine identity from the credential; runtime routes verify that the addressed runtime belongs to the token-derived machine.
   parameters:
     AgentActivityStateFilter:
       name: activity_state
@@ -10460,7 +10460,7 @@ components:
           description: Choose additional agents in this project to list, read, or message. Direct subagents are already in scope.
           $ref: '#/components/schemas/AgentConfigDefinitionAgents'
         code_mode:
-          description: Lets commands the agent runs call its tools with `omnarad call`. Off by default.
+          description: Lets commands the agent runs call its tools with `cobordum-daemon call`. Off by default.
           $ref: '#/components/schemas/AgentConfigDefinitionCodeMode'
         git_credentials:
           description: >-
@@ -10570,11 +10570,11 @@ components:
               enum: [aprf_aaaaaaaaaaaaaaaaaaaaaaaaaa]
       x-go-type: agentconfig.AgentAccess[string]
       x-go-type-import:
-        path: github.com/omnara-ai/omnara/internal/agentconfig
+        path: github.com/cobordum/cobordum/internal/agentconfig
     AgentConfigDefinitionCodeMode:
       description: >-
         Code mode lets commands started by run_command call the agent's tools
-        with `omnarad call <tool> '<json input>'`; results go to the command,
+        with `cobordum-daemon call <tool> '<json input>'`; results go to the command,
         not to the model. The tools that support this are MCP tools, custom
         tools, storage_read, storage_list, storage_search, web_search, web_fetch
         and integration read tools. Commands can call each of them unless
@@ -10596,7 +10596,7 @@ components:
             - type: boolean
             - type: 'null'
         enabled:
-          description: Whether commands the agent runs can call its tools with `omnarad call`.
+          description: Whether commands the agent runs can call its tools with `cobordum-daemon call`.
           type: boolean
       x-go-type: json.RawMessage
     AgentConfigDefinitionGitCredentials:
@@ -10628,7 +10628,7 @@ components:
       additionalProperties: false
       x-go-type: agentconfig.AgentConfigIntegrationCapabilitySource
       x-go-type-import:
-        path: github.com/omnara-ai/omnara/internal/agentconfig
+        path: github.com/cobordum/cobordum/internal/agentconfig
     AgentConfigDefinitionInteractionHandlers:
       description: Interaction handlers keyed by integration name.
       anyOf:
@@ -10662,7 +10662,7 @@ components:
           minLength: 1
         type:
           description: >-
-            bearer sends a static token, oauth uses tokens from Omnara's MCP OAuth flow, and sigv4 signs
+            bearer sends a static token, oauth uses tokens from Cobordum's MCP OAuth flow, and sigv4 signs
             requests with AWS SigV4.
           enum: [bearer, oauth, sigv4]
       x-go-type: json.RawMessage
@@ -10676,7 +10676,7 @@ components:
           $ref: '#/components/schemas/AgentConfigDefinitionMCPAuth'
         code_mode:
           description: >-
-            Whether commands can call the server's tools with `omnarad call` when code mode is on.
+            Whether commands can call the server's tools with `cobordum-daemon call` when code mode is on.
             Null follows code_mode.default_allowed.
           anyOf:
             - type: boolean
@@ -10997,7 +10997,7 @@ components:
       properties:
         code_mode:
           description: >-
-            Whether commands can call the tool with `omnarad call` when code mode is on. Only for
+            Whether commands can call the tool with `cobordum-daemon call` when code mode is on. Only for
             tools that support code mode. Null follows code_mode.default_allowed.
           anyOf:
             - type: boolean
@@ -11023,13 +11023,13 @@ components:
         timeout_seconds:
           description: >-
             Custom tools only. Seconds a ready model-issued call waits for a result before
-            Omnara completes it as failed. 0 completes the call immediately.
+            Cobordum completes it as failed. 0 completes the call immediately.
             Omit to wait indefinitely. Calls from commands always wait for a result.
           type: integer
           minimum: 0
           maximum: 86400
         type:
-          description: built_in for an Omnara tool, custom for a tool your system runs.
+          description: built_in for a Cobordum tool, custom for a tool your system runs.
           enum: [built_in, custom]
       if:
         type: object
@@ -11047,7 +11047,7 @@ components:
           timeout_seconds: false
       x-go-type: agentconfig.AgentConfigToolSource
       x-go-type-import:
-        path: github.com/omnara-ai/omnara/internal/agentconfig
+        path: github.com/cobordum/cobordum/internal/agentconfig
     AgentConfigDefinitionToolInputSchema:
       description: >-
         A JSON Schema for the tool's input. Keywords beyond those listed, such
@@ -11117,12 +11117,12 @@ components:
       type: string
       minLength: 1
       maxLength: 64
-      x-omnara-unicode-normalization: NFC
+      x-cobordum-unicode-normalization: NFC
       description: Human-readable name. Spaces and punctuation are allowed; leading or trailing whitespace and invisible or control characters are not.
     AgentName:
       type: string
       maxLength: 64
-      x-omnara-unicode-normalization: NFC
+      x-cobordum-unicode-normalization: NFC
       description: Agent name. Empty means the agent is unnamed; non-empty values use the ResourceName policy.
     SkillName:
       type: string
@@ -11743,16 +11743,16 @@ components:
       x-go-type-skip-optional-pointer: true
       description: >-
         Extra top-level JSON fields to include in provider requests for this
-        configured model. Use this for provider-specific settings that Omnara
+        configured model. Use this for provider-specific settings that Cobordum
         does not expose as typed fields, such as OpenRouter `provider` routing
-        or sampling parameters. Omnara still controls the fields it needs to run
+        or sampling parameters. Cobordum still controls the fields it needs to run
         the agent correctly, including the model, prompt/messages, streaming,
         tools, output-token limit, and selected reasoning policy. Provider
         passthrough values for those fields are ignored. For OpenRouter routing
         options, see
         https://openrouter.ai/docs/guides/routing/provider-selection and general
         request parameters at https://openrouter.ai/docs/api/reference/parameters.
-        Omnara-managed OpenRouter providers accept only sampling, reasoning,
+        Cobordum-managed OpenRouter providers accept only sampling, reasoning,
         and per-model routing options here.
       additionalProperties: true
     ModelCacheRetention:
@@ -11766,12 +11766,12 @@ components:
         route's extended cache lifetime where one exists (currently Anthropic's
         one-hour cache, which on Bedrock requires Claude 4.5 or newer) and
         behaves like `short` elsewhere. `none`
-        sends no Omnara-managed cache controls or conversation key; providers
+        sends no Cobordum-managed cache controls or conversation key; providers
         may still cache prefixes on their own.
       enum: [none, short, long]
     CreateModelProviderConfigRequest:
       type: object
-      description: Connect Omnara to a model API endpoint. Use a preset for built-in providers, or provide api_format and base_url for a custom endpoint. When omitted, endpoint_path and auth settings are filled from api_format.
+      description: Connect Cobordum to a model API endpoint. Use a preset for built-in providers, or provide api_format and base_url for a custom endpoint. When omitted, endpoint_path and auth settings are filled from api_format.
       additionalProperties: false
       required: [name, credential_secret_id]
       properties:
@@ -11862,7 +11862,7 @@ components:
           type: string
           minLength: 1
           pattern: '^/'
-          description: URL path under base_url. This changes where requests are sent, not which API format Omnara speaks.
+          description: URL path under base_url. This changes where requests are sent, not which API format Cobordum speaks.
         request_timeout_ms:
           type: integer
           minimum: 1
@@ -11930,7 +11930,7 @@ components:
           $ref: '#/components/schemas/OrganizationID'
         management_kind:
           description: >-
-            Whether the organization manages this provider or the Omnara installation provisions and manages
+            Whether the organization manages this provider or the Cobordum installation provisions and manages
             it.
           $ref: '#/components/schemas/ManagementKind'
         name:
@@ -11939,7 +11939,7 @@ components:
           $ref: '#/components/schemas/ResourceName'
         api_format:
           description: >-
-            Wire protocol Omnara speaks to this provider.
+            Wire protocol Cobordum speaks to this provider.
           $ref: '#/components/schemas/ModelAPIFormat'
         api_variant:
           description: >-
@@ -11962,7 +11962,7 @@ components:
           type: integer
         auth_kind:
           description: >-
-            How Omnara sends the credential to the provider.
+            How Cobordum sends the credential to the provider.
           $ref: '#/components/schemas/ModelProviderAuthKindResponse'
         auth_options:
           type: object
@@ -11987,7 +11987,7 @@ components:
               maxLength: 64
         credential_secret_id:
           description: >-
-            Secret holding the credential Omnara sends to the provider.
+            Secret holding the credential Cobordum sends to the provider.
           $ref: '#/components/schemas/SecretID'
         fallback_credential_secret_ids:
           type: array
@@ -12062,7 +12062,7 @@ components:
           description: Provider-advertised maximum output limit in tokens, when available.
         supports_reasoning:
           type: boolean
-          description: Whether Omnara can send this model a reasoning effort, when the provider or the public model catalog reports it.
+          description: Whether Cobordum can send this model a reasoning effort, when the provider or the public model catalog reports it.
         supported_reasoning_efforts:
           type: array
           description: Reasoning effort values the model accepts, when reported.
@@ -12147,7 +12147,7 @@ components:
           minLength: 1
           description: >-
             Exact provider model slug sent to the provider endpoint. Free-pool,
-            `:online`, and preset model ids are not accepted on Omnara-managed
+            `:online`, and preset model ids are not accepted on Cobordum-managed
             OpenRouter providers.
         context_window_tokens:
           type: integer
@@ -12172,7 +12172,7 @@ components:
           default: true
         supports_reasoning:
           type: boolean
-          description: Whether Omnara should use this model's reasoning features. For OpenAI Responses, this also enables encrypted reasoning replay for stateless calls.
+          description: Whether Cobordum should use this model's reasoning features. For OpenAI Responses, this also enables encrypted reasoning replay for stateless calls.
           default: false
         default_reasoning_effort:
           type: string
@@ -12184,12 +12184,12 @@ components:
             type: string
         input_modalities:
           type: array
-          description: Input types this configured model accepts. Omnara recognizes text, image, file, and audio; an empty list leaves capabilities unspecified.
+          description: Input types this configured model accepts. Cobordum recognizes text, image, file, and audio; an empty list leaves capabilities unspecified.
           items:
             type: string
         output_modalities:
           type: array
-          description: Output types this configured model can return. Omnara currently consumes text output.
+          description: Output types this configured model can return. Cobordum currently consumes text output.
           items:
             type: string
         api_variant_options:
@@ -12213,7 +12213,7 @@ components:
           minLength: 1
           description: >-
             Exact provider model slug sent to the provider endpoint. Free-pool,
-            `:online`, and preset model ids are not accepted on Omnara-managed
+            `:online`, and preset model ids are not accepted on Cobordum-managed
             OpenRouter providers.
         context_window_tokens:
           type: integer
@@ -12237,7 +12237,7 @@ components:
           description: Whether this configured model can receive tool definitions and emit tool calls. Agent configs with enabled tools are rejected when this is false. Omitted keeps the current value.
         supports_reasoning:
           type: boolean
-          description: Whether Omnara should use this model's reasoning features. For OpenAI Responses, this also enables encrypted reasoning replay for stateless calls. Omitted keeps the current value.
+          description: Whether Cobordum should use this model's reasoning features. For OpenAI Responses, this also enables encrypted reasoning replay for stateless calls. Omitted keeps the current value.
         default_reasoning_effort:
           type: string
           description: Reasoning effort sent by default, such as low, medium, or high. Requires supports_reasoning; must be listed in supported_reasoning_efforts when that is set.
@@ -12248,12 +12248,12 @@ components:
             type: string
         input_modalities:
           type: array
-          description: Input types this configured model accepts. Omnara recognizes text, image, file, and audio; an empty list leaves capabilities unspecified.
+          description: Input types this configured model accepts. Cobordum recognizes text, image, file, and audio; an empty list leaves capabilities unspecified.
           items:
             type: string
         output_modalities:
           type: array
-          description: Output types this configured model can return. Omnara currently consumes text output.
+          description: Output types this configured model can return. Cobordum currently consumes text output.
           items:
             type: string
         api_variant_options:
@@ -12300,7 +12300,7 @@ components:
           description: Whether this configured model can receive tool definitions and emit tool calls.
         supports_reasoning:
           type: boolean
-          description: Whether Omnara should use this model's reasoning features.
+          description: Whether Cobordum should use this model's reasoning features.
         default_reasoning_effort:
           type: string
           description: Default reasoning effort to send for models/API formats that support effort-style reasoning controls.
@@ -12311,7 +12311,7 @@ components:
             type: string
         input_modalities:
           type: array
-          description: Input types this configured model accepts. Omnara recognizes text, image, file, and audio; an empty list leaves capabilities unspecified.
+          description: Input types this configured model accepts. Cobordum recognizes text, image, file, and audio; an empty list leaves capabilities unspecified.
           items:
             type: string
         output_modalities:
@@ -12915,7 +12915,7 @@ components:
         description:
           type: string
           maxLength: 1024
-          x-omnara-unicode-length: true
+          x-cobordum-unicode-length: true
         agent_access:
           $ref: "#/components/schemas/MemoryStoreAccess"
         created_at:
@@ -12935,7 +12935,7 @@ components:
         description:
           type: string
           maxLength: 1024
-          x-omnara-unicode-length: true
+          x-cobordum-unicode-length: true
         agent_access:
           $ref: "#/components/schemas/MemoryStoreAccess"
           default: read_write
@@ -12946,7 +12946,7 @@ components:
         description:
           type: string
           maxLength: 1024
-          x-omnara-unicode-length: true
+          x-cobordum-unicode-length: true
         agent_access:
           $ref: "#/components/schemas/MemoryStoreAccess"
     MemoryStoreList:
@@ -13046,10 +13046,10 @@ components:
           $ref: '#/components/schemas/MCPOAuthStartMetadata'
     MCPOAuthStartMetadata:
       type: object
-      description: User-supplied metadata for the stored secret. A restriction of Metadata that leaves room for one reserved pair - Omnara sets mcp_url on the secret to the flow's MCP endpoint URL when the metadata has room for it, so the key is reserved and at most 15 user pairs are accepted.
+      description: User-supplied metadata for the stored secret. A restriction of Metadata that leaves room for one reserved pair - Cobordum sets mcp_url on the secret to the flow's MCP endpoint URL when the metadata has room for it, so the key is reserved and at most 15 user pairs are accepted.
       x-go-type: resourcemeta.Metadata
       x-go-type-import:
-        path: github.com/omnara-ai/omnara/internal/resourcemeta
+        path: github.com/cobordum/cobordum/internal/resourcemeta
       x-go-type-skip-optional-pointer: true
       maxProperties: 15
       propertyNames:
@@ -13107,7 +13107,7 @@ components:
         Non-secret provider configuration, validated for the selected provider. Slack and GitHub
         integrations require an empty object. Discord accepts only public_key (optional,
         a 32-byte hex-encoded Ed25519 verification key for interaction callbacks).
-        Omnara manages one Gateway connection per Discord integration. Credentials and integration behavior
+        Cobordum manages one Gateway connection per Discord integration. Credentials and integration behavior
         are not accepted here.
     IntegrationOAuthSetup:
       type: object
@@ -13800,7 +13800,7 @@ components:
         auth:
           $ref: '#/components/schemas/MCPServerAuth'
     MCPServerAuth:
-      description: How Omnara authenticates to the MCP server. Secret references must be available to the project, either owned by it or granted to it.
+      description: How Cobordum authenticates to the MCP server. Secret references must be available to the project, either owned by it or granted to it.
       oneOf:
         - $ref: '#/components/schemas/MCPServerAuthNone'
         - $ref: '#/components/schemas/MCPServerAuthBearer'
@@ -14076,7 +14076,7 @@ components:
           $ref: '#/components/schemas/ConfiguredModelID'
           x-go-type: publicid.ID
           x-go-type-import:
-            path: github.com/omnara-ai/omnara/internal/publicid
+            path: github.com/cobordum/cobordum/internal/publicid
           x-go-type-skip-optional-pointer: true
         context_window_tokens:
           type: integer
@@ -14102,13 +14102,13 @@ components:
           $ref: '#/components/schemas/MachineID'
           x-go-type: publicid.ID
           x-go-type-import:
-            path: github.com/omnara-ai/omnara/internal/publicid
+            path: github.com/cobordum/cobordum/internal/publicid
           x-go-type-skip-optional-pointer: true
         machine_pool_id:
           $ref: '#/components/schemas/MachinePoolID'
           x-go-type: publicid.ID
           x-go-type-import:
-            path: github.com/omnara-ai/omnara/internal/publicid
+            path: github.com/cobordum/cobordum/internal/publicid
           x-go-type-skip-optional-pointer: true
         max_machines:
           type: integer
@@ -14135,7 +14135,7 @@ components:
           type: object
           x-go-type: map[string]*publicid.ID
           x-go-type-import:
-            path: github.com/omnara-ai/omnara/internal/publicid
+            path: github.com/cobordum/cobordum/internal/publicid
           x-go-type-skip-optional-pointer: true
           additionalProperties:
             oneOf:
@@ -14158,7 +14158,7 @@ components:
           $ref: '#/components/schemas/IntegrationID'
           x-go-type: publicid.ID
           x-go-type-import:
-            path: github.com/omnara-ai/omnara/internal/publicid
+            path: github.com/cobordum/cobordum/internal/publicid
           x-go-type-skip-optional-pointer: true
         enabled:
           type: boolean
@@ -14171,7 +14171,7 @@ components:
           $ref: '#/components/schemas/ToolPermissionSelection'
           x-go-type: toolpermission.Selection
           x-go-type-import:
-            path: github.com/omnara-ai/omnara/internal/toolpermission
+            path: github.com/cobordum/cobordum/internal/toolpermission
         deferred:
           type: boolean
           x-go-type-skip-optional-pointer: true
@@ -14199,7 +14199,7 @@ components:
           $ref: '#/components/schemas/IntegrationID'
           x-go-type: publicid.ID
           x-go-type-import:
-            path: github.com/omnara-ai/omnara/internal/publicid
+            path: github.com/cobordum/cobordum/internal/publicid
     CompiledGitCredentials:
       type: object
       additionalProperties: false
@@ -14212,7 +14212,7 @@ components:
           $ref: '#/components/schemas/IntegrationID'
           x-go-type: publicid.ID
           x-go-type-import:
-            path: github.com/omnara-ai/omnara/internal/publicid
+            path: github.com/cobordum/cobordum/internal/publicid
         repository_ids:
           type: array
           x-go-type-skip-optional-pointer: true
@@ -14249,7 +14249,7 @@ components:
           $ref: '#/components/schemas/ToolPermissionSelection'
           x-go-type: toolpermission.Selection
           x-go-type-import:
-            path: github.com/omnara-ai/omnara/internal/toolpermission
+            path: github.com/cobordum/cobordum/internal/toolpermission
         deferred:
           type: boolean
           x-go-type-skip-optional-pointer: true
@@ -14285,7 +14285,7 @@ components:
           $ref: '#/components/schemas/SecretID'
           x-go-type: publicid.ID
           x-go-type-import:
-            path: github.com/omnara-ai/omnara/internal/publicid
+            path: github.com/cobordum/cobordum/internal/publicid
     CompiledMCPAuthOAuth:
       type: object
       additionalProperties: false
@@ -14299,7 +14299,7 @@ components:
           $ref: '#/components/schemas/SecretID'
           x-go-type: publicid.ID
           x-go-type-import:
-            path: github.com/omnara-ai/omnara/internal/publicid
+            path: github.com/cobordum/cobordum/internal/publicid
     CompiledMCPAuthSigV4:
       type: object
       additionalProperties: false
@@ -14313,7 +14313,7 @@ components:
           $ref: '#/components/schemas/SecretID'
           x-go-type: publicid.ID
           x-go-type-import:
-            path: github.com/omnara-ai/omnara/internal/publicid
+            path: github.com/cobordum/cobordum/internal/publicid
         service:
           type: string
           minLength: 1
@@ -14330,7 +14330,7 @@ components:
           $ref: '#/components/schemas/ToolPermissionSelection'
           x-go-type: toolpermission.Selection
           x-go-type-import:
-            path: github.com/omnara-ai/omnara/internal/toolpermission
+            path: github.com/cobordum/cobordum/internal/toolpermission
         deferred:
           type: boolean
         code_mode:
@@ -14344,7 +14344,7 @@ components:
           $ref: '#/components/schemas/SkillID'
           x-go-type: publicid.ID
           x-go-type-import:
-            path: github.com/omnara-ai/omnara/internal/publicid
+            path: github.com/cobordum/cobordum/internal/publicid
     CompiledMemoryStore:
       type: object
       additionalProperties: false
@@ -14354,7 +14354,7 @@ components:
           $ref: '#/components/schemas/MemoryStoreID'
           x-go-type: publicid.ID
           x-go-type-import:
-            path: github.com/omnara-ai/omnara/internal/publicid
+            path: github.com/cobordum/cobordum/internal/publicid
         access:
           $ref: "#/components/schemas/MemoryStoreAccess"
     CompiledSubagent:
@@ -14400,7 +14400,7 @@ components:
           $ref: '#/components/schemas/AgentProfileID'
           x-go-type: publicid.ID
           x-go-type-import:
-            path: github.com/omnara-ai/omnara/internal/publicid
+            path: github.com/cobordum/cobordum/internal/publicid
         description:
           type: string
           x-go-type-skip-optional-pointer: true
@@ -14421,7 +14421,7 @@ components:
           $ref: '#/components/schemas/ConfiguredModelID'
           x-go-type: publicid.ID
           x-go-type-import:
-            path: github.com/omnara-ai/omnara/internal/publicid
+            path: github.com/cobordum/cobordum/internal/publicid
           x-go-type-skip-optional-pointer: true
         context_window_tokens:
           type: integer
@@ -15113,7 +15113,7 @@ components:
         managed:
           type: boolean
           description: >-
-            True for an Omnara assistant. Omnara maintains the instruction and explicit tools.
+            True for a Cobordum assistant. Cobordum maintains the instruction and explicit tools.
             Project managers can edit the rest of the configuration, which upgrades preserve.
         machine_ids:
           description: Machines currently attached to the agent, in binding creation order.
@@ -15194,8 +15194,8 @@ components:
     ContentBlockMetadata:
       $ref: '#/components/schemas/Metadata'
       description: >-
-        Arbitrary key-value labels. Keys beginning with `omnara_` are reserved for Omnara and may
-        affect product behavior; use them only when intentionally invoking Omnara-defined behavior.
+        Arbitrary key-value labels. Keys beginning with `cobordum_` are reserved for Cobordum and may
+        affect product behavior; use them only when intentionally invoking Cobordum-defined behavior.
     TextContentBlock:
       type: object
       additionalProperties: false
@@ -15211,7 +15211,7 @@ components:
             Block text: the message in agent inputs, or text from the model or a tool in events.
           type: string
         metadata:
-          description: Key-value metadata. omnara_ keys are reserved.
+          description: Key-value metadata. cobordum_ keys are reserved.
           $ref: '#/components/schemas/ContentBlockMetadata'
     InlineMediaContentBlock:
       type: object
@@ -15275,7 +15275,7 @@ components:
           minLength: 1
           description: Base64-encoded file bytes. For text media types, the decoded bytes must be valid UTF-8.
         metadata:
-          description: Key-value metadata. omnara_ keys are reserved.
+          description: Key-value metadata. cobordum_ keys are reserved.
           $ref: '#/components/schemas/ContentBlockMetadata'
     MediaRefContentBlock:
       type: object
@@ -15574,7 +15574,7 @@ components:
       description: Arbitrary key-value labels stored with the resource.
       x-go-type: resourcemeta.Metadata
       x-go-type-import:
-        path: github.com/omnara-ai/omnara/internal/resourcemeta
+        path: github.com/cobordum/cobordum/internal/resourcemeta
       x-go-type-skip-optional-pointer: true
       maxProperties: 16
       propertyNames:
@@ -15585,10 +15585,10 @@ components:
         maxLength: 512
     MachineMetadata:
       type: object
-      description: User-supplied metadata stored on a machine, provided directly or copied from the machine pool that provisions it. A restriction of Metadata that leaves room for one reserved pair - Omnara sets observed_platform on the machine to the platform reported by its daemon, so the key is reserved and at most 15 user pairs are accepted.
+      description: User-supplied metadata stored on a machine, provided directly or copied from the machine pool that provisions it. A restriction of Metadata that leaves room for one reserved pair - Cobordum sets observed_platform on the machine to the platform reported by its daemon, so the key is reserved and at most 15 user pairs are accepted.
       x-go-type: resourcemeta.Metadata
       x-go-type-import:
-        path: github.com/omnara-ai/omnara/internal/resourcemeta
+        path: github.com/cobordum/cobordum/internal/resourcemeta
       x-go-type-skip-optional-pointer: true
       maxProperties: 15
       propertyNames:
@@ -15627,7 +15627,7 @@ components:
           type: boolean
           description: Only valid when delivery_mode is steering and scheduled_for is omitted. When true, atomically cancels open interactions associated with the current turn's unfinished tool calls before creating the steering input. Their parent tool calls complete as canceled; the turn, runtime, and unrelated tool calls are preserved.
         actor:
-          description: External actor to attribute this input to, upserted by (provider_tenant_id, provider_user_id) atomically with the input; a rejected request writes no actor. Only allowed for non-user principals; requests authenticated as a user must omit it and are attributed to the user's omnara actor. When a non-user request omits it, the input has no actor attribution.
+          description: External actor to attribute this input to, upserted by (provider_tenant_id, provider_user_id) atomically with the input; a rejected request writes no actor. Only allowed for non-user principals; requests authenticated as a user must omit it and are attributed to the user's cobordum actor. When a non-user request omits it, the input has no actor attribution.
           $ref: '#/components/schemas/ExternalActorParams'
     AgentInputEnvelope:
       type: object
@@ -15673,7 +15673,7 @@ components:
     ToolCall:
       description: >-
         A tool call together with its current lifecycle state. Calls the model emits have
-        caller model; calls a run_command process makes with `omnarad call` have caller
+        caller model; calls a run_command process makes with `cobordum-daemon call` have caller
         program, a parent_tool_call_id naming that run_command call, and never enter the
         model's context.
       type: object
@@ -15757,7 +15757,7 @@ components:
           $ref: '#/components/schemas/AgentID'
         parent_tool_call_id:
           description: >-
-            The run_command call whose process made this call with `omnarad call`. Present on event stream
+            The run_command call whose process made this call with `cobordum-daemon call`. Present on event stream
             frames for program calls.
           $ref: '#/components/schemas/ToolCallID'
         state:
@@ -15772,7 +15772,7 @@ components:
           description: Only present when this transition opens, resolves, or cancels an interaction.
           $ref: '#/components/schemas/AgentInteractionUpdate'
     ToolCallCaller:
-      description: Who made the call. model is the agent's model; program is a run_command process using `omnarad call`.
+      description: Who made the call. model is the agent's model; program is a run_command process using `cobordum-daemon call`.
       type: string
       enum: [model, program]
       x-enum-varnames:
@@ -16443,7 +16443,7 @@ components:
       additionalProperties: false
       properties:
         actor:
-          description: External actor to attribute this cancelation to, upserted by (provider_tenant_id, provider_user_id) atomically with the cancelation; a rejected request writes no actor. Only allowed for non-user principals; requests authenticated as a user must omit it and are attributed to the user's omnara actor.
+          description: External actor to attribute this cancelation to, upserted by (provider_tenant_id, provider_user_id) atomically with the cancelation; a rejected request writes no actor. Only allowed for non-user principals; requests authenticated as a user must omit it and are attributed to the user's cobordum actor.
           $ref: '#/components/schemas/ExternalActorParams'
     CancelAgentResponse:
       type: object
@@ -16610,7 +16610,7 @@ components:
           items:
             $ref: '#/components/schemas/InteractionAnswer'
         actor:
-          description: External actor to attribute to the generated interaction_response agent input, upserted by (provider_tenant_id, provider_user_id) atomically with the resolution; a rejected request writes no actor. Only allowed for non-user principals; requests authenticated as a user must omit it and are attributed to the user's omnara actor. When a non-user request omits it, the generated input has no actor attribution.
+          description: External actor to attribute to the generated interaction_response agent input, upserted by (provider_tenant_id, provider_user_id) atomically with the resolution; a rejected request writes no actor. Only allowed for non-user principals; requests authenticated as a user must omit it and are attributed to the user's cobordum actor. When a non-user request omits it, the generated input has no actor attribution.
           $ref: '#/components/schemas/ExternalActorParams'
     AgentInteractionDestination:
       type: object
@@ -16682,10 +16682,10 @@ components:
           $ref: '#/components/schemas/Timestamp'
     ActorProvider:
       type: string
-      description: omnara for Omnara identities, integration for hosted integration senders, or external for API-managed actors.
-      enum: [omnara, integration, external]
+      description: cobordum for Cobordum identities, integration for hosted integration senders, or external for API-managed actors.
+      enum: [cobordum, integration, external]
       x-enum-varnames:
-        - ActorProviderOmnara
+        - ActorProviderCobordum
         - ActorProviderIntegration
         - ActorProviderExternal
     Actor:
@@ -16718,7 +16718,7 @@ components:
           $ref: '#/components/schemas/Timestamp'
     ExternalActorParams:
       type: object
-      description: Identity and attributes of an external actor. Actors are upserted by (provider_tenant_id, provider_user_id) with the external provider. Omitted attributes keep their stored values; provided attributes are overwritten, including empty values. omnara actors are implicit and hosted integrations own their own actor identities.
+      description: Identity and attributes of an external actor. Actors are upserted by (provider_tenant_id, provider_user_id) with the external provider. Omitted attributes keep their stored values; provided attributes are overwritten, including empty values. cobordum actors are implicit and hosted integrations own their own actor identities.
       additionalProperties: false
       required: [provider_user_id]
       properties:
@@ -17066,7 +17066,7 @@ components:
           $ref: '#/components/schemas/OrganizationID'
         management_kind:
           description: >-
-            Whether the organization manages this secret or the Omnara installation provisions and manages
+            Whether the organization manages this secret or the Cobordum installation provisions and manages
             it.
           $ref: '#/components/schemas/ManagementKind'
         owner:
@@ -17621,7 +17621,7 @@ components:
           description: Org-owned generic secret holding the provider API key.
           $ref: '#/components/schemas/SecretID'
         runtime_protection_enabled:
-          description: When true, Omnara deletes pool machines that keep running at the provider after their daemon goes inactive. Defaults to false.
+          description: When true, Cobordum deletes pool machines that keep running at the provider after their daemon goes inactive. Defaults to false.
           type: boolean
           default: false
         max_total_machines:
@@ -17720,7 +17720,7 @@ components:
         provider_auth_secret_id:
           $ref: '#/components/schemas/SecretID'
         runtime_protection_enabled:
-          description: When true, Omnara deletes pool machines that keep running at the provider after their daemon goes inactive.
+          description: When true, Cobordum deletes pool machines that keep running at the provider after their daemon goes inactive.
           type: boolean
         max_total_machines:
           description: Maximum number of live machines in the pool.
@@ -17820,7 +17820,7 @@ components:
           type: object
           additionalProperties: true
         runtime_protection_enabled:
-          description: Whether Omnara deletes this pool's machines when the provider remains running after the daemon becomes inactive.
+          description: Whether Cobordum deletes this pool's machines when the provider remains running after the daemon becomes inactive.
           type: boolean
         max_total_machines:
           type: integer
@@ -18019,18 +18019,18 @@ components:
           $ref: '#/components/schemas/MachineFailureReport'
         next_reconcile_after:
           description: >-
-            When Omnara next works on provisioning or deleting the machine; null when nothing is scheduled.
+            When Cobordum next works on provisioning or deleting the machine; null when nothing is scheduled.
           anyOf:
             - $ref: '#/components/schemas/Timestamp'
             - type: "null"
         provision_attempts:
           description: >-
-            Number of times Omnara has tried to provision this machine.
+            Number of times Cobordum has tried to provision this machine.
           type: integer
           format: int32
         delete_attempts:
           description: >-
-            Number of times Omnara has tried to delete this machine.
+            Number of times Cobordum has tried to delete this machine.
           type: integer
           format: int32
         metadata:
@@ -19448,7 +19448,7 @@ components:
         effective_usd:
           type: string
           description: >-
-            Decimal sum in USD of the cost Omnara counts for each tallied model
+            Decimal sum in USD of the cost Cobordum counts for each tallied model
             call: the model's own pricing when set, otherwise the provider-reported
             cost, otherwise a list-price estimate. Calls that could not be priced
             contribute nothing; compare model_calls_with_effective_cost against

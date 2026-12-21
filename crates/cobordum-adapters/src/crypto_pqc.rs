@@ -359,7 +359,7 @@ impl Aes256GcmEnvelopeCrypto {
                 "active encryption key_id not found in key ring",
             ));
         }
-        // Reject duplicate key material across distinct IDs (exact Omnara invariant)
+        // Reject duplicate key material across distinct IDs (exact Cobordum invariant)
         let vals: Vec<(&String, &[u8; 32])> = raw_keys.iter().collect();
         for i in 0..vals.len() {
             for j in (i + 1)..vals.len() {
@@ -380,10 +380,10 @@ impl Aes256GcmEnvelopeCrypto {
         })
     }
 
-    /// Loads versioned KEK ring from `OMNARA_SECRET_ENCRYPTION_KEYS` JSON + `OMNARA_SECRET_ENCRYPTION_ACTIVE_KEY_ID`.
+    /// Loads versioned KEK ring from `COBORDUM_SECRET_ENCRYPTION_KEYS` JSON + `COBORDUM_SECRET_ENCRYPTION_ACTIVE_KEY_ID`.
     pub fn from_env_json(keys_json: &str, active_key_id: &str) -> DomainResult<Self> {
         let map: HashMap<String, String> = serde_json::from_str(keys_json).map_err(|e| {
-            DomainError::validation(format!("invalid OMNARA_SECRET_ENCRYPTION_KEYS JSON: {e}"))
+            DomainError::validation(format!("invalid COBORDUM_SECRET_ENCRYPTION_KEYS JSON: {e}"))
         })?;
         let mut raw_keys = HashMap::with_capacity(map.len());
         for (kid, b64) in map {
@@ -434,7 +434,7 @@ impl Aes256GcmEnvelopeCrypto {
         let wrapped = cipher
             .encrypt(Nonce::from_slice(&nonce), Payload { msg: dek, aad })
             .map_err(|_| DomainError::internal("DEK wrap failed"))?;
-        // Omnara invariant: immediately verify unwrap & constant-time compare
+        // Cobordum invariant: immediately verify unwrap & constant-time compare
         let unwrapped = self.unwrap_dek(key_id, &wrapped, &nonce, aad)?;
         if !bool::from(unwrapped.as_ref().ct_eq(dek)) {
             return Err(DomainError::internal("DEK wrap self-verification failed"));
@@ -584,7 +584,7 @@ impl SecretEnvelopePort for Aes256GcmEnvelopeCrypto {
                 "sealed token plaintext exceeds 4096 bytes",
             ));
         }
-        let aad = format!("omnara-sealed-token/v1/{purpose}");
+        let aad = format!("cobordum-sealed-token/v1/{purpose}");
         let mut dek = Zeroizing::new([0u8; 32]);
         rand::rngs::OsRng.fill_bytes(dek.as_mut());
         let (wrapped_dek, dek_nonce) =
@@ -625,7 +625,7 @@ impl SecretEnvelopePort for Aes256GcmEnvelopeCrypto {
     }
 
     fn unseal_stateless_token(&self, purpose: &str, token: &str) -> DomainResult<Vec<u8>> {
-        let aad = format!("omnara-sealed-token/v1/{purpose}");
+        let aad = format!("cobordum-sealed-token/v1/{purpose}");
         let raw = B64URL
             .decode(token)
             .map_err(|_| DomainError::unauthorized("invalid sealed token encoding"))?;

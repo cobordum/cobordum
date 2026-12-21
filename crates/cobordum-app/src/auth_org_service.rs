@@ -416,7 +416,7 @@ impl AuthOrgService {
         Ok(())
     }
 
-    /// Authenticate a Bearer token (`omnara_<kind>_v1_...`) enforcing strict OAuth `/mcp` scoping
+    /// Authenticate a Bearer token (`cobordum_<kind>_v1_...`) enforcing strict OAuth `/mcp` scoping
     /// and zero org-role privilege for `MachineDaemon` tokens.
     pub async fn authenticate_bearer(
         &self,

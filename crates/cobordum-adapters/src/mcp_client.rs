@@ -164,10 +164,10 @@ impl InMemoryMcpRegistry {
         Self {
             entries: vec![
                 McpRegistryEntry {
-                    name: "com.omnara/omnara".to_owned(),
-                    title: "Omnara / Cobordum".to_owned(),
+                    name: "dev.cobordum/cobordum".to_owned(),
+                    title: "Cobordum".to_owned(),
                     description: "Launch and manage AI agents across models and machines.".to_owned(),
-                    remote_url: "https://app.omnara.com/mcp".to_owned(),
+                    remote_url: "https://app.cobordum.dev/mcp".to_owned(),
                 },
                 McpRegistryEntry {
                     name: "ai.exa/search".to_owned(),

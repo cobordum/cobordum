@@ -170,7 +170,7 @@ impl AuthContext {
     }
 }
 
-/// Exact Omnara transitive Action Implication DAG.
+/// Exact Cobordum transitive Action Implication DAG.
 pub const fn action_implies(granted: Action, target: Action) -> bool {
     if matches!((granted, target), (a, b) if a as u8 == b as u8) {
         return true;

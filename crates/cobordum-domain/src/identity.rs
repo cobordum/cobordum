@@ -115,7 +115,7 @@ pub struct BrowserSession {
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
-/// Validates Omnara's exact password policy:
+/// Validates Cobordum's exact password policy:
 /// 12..=1024 bytes, >=1 lowercase, >=1 uppercase, >=1 digit, >=1 ASCII symbol, must not contain email.
 pub fn validate_password_policy(password: &str, email: &str) -> DomainResult<()> {
     if password.len() < 12 || password.len() > 1024 {

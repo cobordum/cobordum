@@ -4,12 +4,12 @@ metadata:
   name: cobordum-config
   namespace: cobordum
 data:
-  OMNARA_PUBLIC_URL: "https://agents.example.com"
+  COBORDUM_PUBLIC_URL: "https://agents.example.com"
   COBORDUM_LISTEN_ADDR: "0.0.0.0:8000"
   COBORDUM_METRICS_ADDR: "0.0.0.0:9090"
-  OMNARA_LOG_LEVEL: "info"
+  COBORDUM_LOG_LEVEL: "info"
   COBORDUM_LOG_JSON: "true"
-  # Toggle between standard Omnara mode ("direct") and hardened Dual-Sandbox Contract mode ("dual")
+  # Toggle between standard direct mode ("direct") and hardened Dual-Sandbox Contract mode ("dual")
   COBORDUM_SANDBOX_MODE: "direct"
-  OMNARA_ALLOW_INSECURE_DEV_DEFAULTS: "0"
-  OMNARA_MAINTENANCE_INTERVAL_SECS: "5"
+  COBORDUM_ALLOW_INSECURE_DEV_DEFAULTS: "0"
+  COBORDUM_MAINTENANCE_INTERVAL_SECS: "5"

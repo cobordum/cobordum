@@ -1,5 +1,5 @@
 ; =============================================================================
-; Proof 03: Omnara RBAC Action Implication DAG & Multi-Tenant Isolation
+; Proof 03: Cobordum RBAC Action Implication DAG & Multi-Tenant Isolation
 ; =============================================================================
 ; Verifies:
 ;   (3a) Cross-Tenant Isolation: Membership solely in org_A can never authorize
@@ -57,7 +57,7 @@
 ))
 
 ; -----------------------------------------------------------------------------
-; 2. Omnara Action Implication DAG (Constructed from Direct Edges)
+; 2. Cobordum Action Implication DAG (Constructed from Direct Edges)
 ; -----------------------------------------------------------------------------
 (define-fun direct_implies ((a Action) (b Action)) Bool
   (or

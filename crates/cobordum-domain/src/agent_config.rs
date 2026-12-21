@@ -241,7 +241,7 @@ pub struct CodeModeConfig {
     pub default_allowed: Option<bool>,
 }
 
-/// Complete Omnara v1 AgentConfig definition (`additionalProperties: false`).
+/// Complete Cobordum v1 AgentConfig definition (`additionalProperties: false`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentConfigDefinition {
@@ -294,7 +294,7 @@ pub struct AgentConfigRecord {
     pub created_at: DateTime<Utc>,
 }
 
-/// Parses, validates, injects Omnara's exact implicit default tools, and computes canonical SHA-256 hash.
+/// Parses, validates, injects Cobordum's exact implicit default tools, and computes canonical SHA-256 hash.
 pub fn compile_agent_config(
     source: &str,
     format: ConfigSourceFormat,
@@ -336,7 +336,7 @@ pub fn compile_agent_config(
         ));
     }
 
-    // Validate machine_sources & env var rules (reject OMNARA_* prefix)
+    // Validate machine_sources & env var rules (reject COBORDUM_* prefix)
     let mut has_machines = false;
     let mut has_pools = false;
     if let Some(sources) = &def.machine_sources {
@@ -439,7 +439,7 @@ pub fn compile_agent_config(
         }
     }
 
-    // Apply exact Omnara implicit default tool injection rules (9 rules)
+    // Apply exact Cobordum implicit default tool injection rules (9 rules)
     let mut implicit = BTreeSet::new();
     if has_machines {
         for name in tool_catalog::MACHINE_TOOL_NAMES {
@@ -528,7 +528,7 @@ pub fn compile_agent_config(
     })
 }
 
-/// Derives child subagent config enforcing Omnara's exact stripping & depth inheritance rules.
+/// Derives child subagent config enforcing Cobordum's exact stripping & depth inheritance rules.
 pub fn derive_subagent_config(
     base: &CompiledAgentConfig,
     sub: &SubagentDefinition,
@@ -599,9 +599,9 @@ pub fn validate_env_var_name(name: &str) -> DomainResult<()> {
             "invalid environment variable name '{name}'"
         )));
     }
-    if name.to_ascii_uppercase().starts_with("OMNARA_") {
+    if name.to_ascii_uppercase().starts_with("COBORDUM_") {
         return Err(DomainError::validation(format!(
-            "environment variable '{name}' uses reserved OMNARA_ prefix"
+            "environment variable '{name}' uses reserved COBORDUM_ prefix"
         )));
     }
     Ok(())

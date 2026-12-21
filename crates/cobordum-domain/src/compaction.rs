@@ -23,7 +23,7 @@ pub fn recent_tail_target_tokens(usable_input: u64) -> u64 {
     (usable_input / 4).min(MAX_RECENT_TAIL_TOKENS)
 }
 
-/// CJK-aware Omnara token estimator: `(len(bytes) - cjkBytes + 3) / 4 + cjkRunes`.
+/// CJK-aware Cobordum token estimator: `(len(bytes) - cjkBytes + 3) / 4 + cjkRunes`.
 pub fn estimate_text_tokens(text: &str) -> u64 {
     let mut cjk_bytes = 0usize;
     let mut cjk_runes = 0usize;

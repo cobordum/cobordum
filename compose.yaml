@@ -22,9 +22,9 @@ services:
     build: .
     command: ["serve"]
     environment:
-      OMNARA_DATABASE_URL: postgres://cobordum:cobordum@postgres:5432/cobordum
-      OMNARA_PUBLIC_URL: ${OMNARA_PUBLIC_URL:-http://localhost:8000}
-      OMNARA_ALLOW_INSECURE_DEV_DEFAULTS: ${OMNARA_ALLOW_INSECURE_DEV_DEFAULTS:-1}
+      COBORDUM_DATABASE_URL: postgres://cobordum:cobordum@postgres:5432/cobordum
+      COBORDUM_PUBLIC_URL: ${COBORDUM_PUBLIC_URL:-http://localhost:8000}
+      COBORDUM_ALLOW_INSECURE_DEV_DEFAULTS: ${COBORDUM_ALLOW_INSECURE_DEV_DEFAULTS:-1}
       COBORDUM_SANDBOX_MODE: ${COBORDUM_SANDBOX_MODE:-direct}
       COBORDUM_LOG_JSON: "true"
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}

@@ -41,7 +41,7 @@ pub struct SkillGrant {
     pub created_at: DateTime<Utc>,
 }
 
-/// Validates Omnara kebab-case resource name: `^[a-z0-9]+(?:-[a-z0-9]+)*$`, 1..=64 chars.
+/// Validates Cobordum kebab-case resource name: `^[a-z0-9]+(?:-[a-z0-9]+)*$`, 1..=64 chars.
 pub fn validate_kebab_name(name: &str) -> DomainResult<()> {
     if name.is_empty() || name.len() > 64 {
         return Err(DomainError::validation(

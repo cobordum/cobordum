@@ -28,7 +28,7 @@ impl HttpWebAccessAdapter {
         let client = crate::ssrf_http::build_ssrf_safe_client(
             ssrf.clone(),
             Duration::from_secs(30),
-            "omnara-agent/1.0",
+            "cobordum-agent/1.0",
         )?;
         Ok(Self {
             client,

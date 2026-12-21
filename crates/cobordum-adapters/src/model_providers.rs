@@ -1,4 +1,4 @@
-//! Model Provider HTTP Adapter supporting ALL Omnara wire protocols + Native Local Ollama:
+//! Model Provider HTTP Adapter supporting ALL Cobordum wire protocols + Native Local Ollama:
 //! - `OllamaNative` (`/api/chat`, `/api/tags` — full tool calling + thinking support for local E2E!)
 //! - `OpenaiChatCompletions` (`/chat/completions` + OpenRouter/Bedrock variants + `/models`)
 //! - `OpenaiResponses` (`/responses`)
@@ -295,7 +295,7 @@ impl ReqwestModelProvider {
         let mut http_req = self.client.post(&url).json(&body);
         if req.api_variant == ModelApiVariant::Openrouter {
             http_req = http_req
-                .header("HTTP-Referer", "https://omnara.com")
+                .header("HTTP-Referer", "https://cobordum.dev")
                 .header("X-OpenRouter-Title", "Cobordum")
                 .header("X-OpenRouter-Categories", "cloud-agent");
         }

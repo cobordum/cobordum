@@ -2,7 +2,7 @@ use crate::error::{DomainError, DomainResult};
 use crate::execution::{ToolCallCaller, ToolCallState};
 use serde::{Deserialize, Serialize};
 
-/// Exact 3 Omnara tool permission modes.
+/// Exact 3 Cobordum tool permission modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolPermissionMode {

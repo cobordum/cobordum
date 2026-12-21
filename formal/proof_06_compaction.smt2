@@ -1,5 +1,5 @@
 ; =============================================================================
-; Proof 06: Omnara Context Compaction Boundary Planner
+; Proof 06: Cobordum Context Compaction Boundary Planner
 ; =============================================================================
 ; Verifies:
 ;   (6a) Cumulative Continuity: start == prior_summarized_through + 1, and

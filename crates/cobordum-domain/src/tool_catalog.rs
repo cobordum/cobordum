@@ -28,7 +28,7 @@ pub struct ToolCatalogEntry {
     pub input_schema: serde_json::Value,
 }
 
-/// Complete catalog of all 33 Omnara static built-in tools.
+/// Complete catalog of all 33 Cobordum static built-in tools.
 pub fn builtin_tool_catalog() -> Vec<ToolCatalogEntry> {
     vec![
         entry("run_command", "Execute a shell command on an attached machine.", true, false, Capability::ShellExec, serde_json::json!({

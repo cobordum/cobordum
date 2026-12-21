@@ -7,12 +7,12 @@ use sha3::{Digest, Sha3_256};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
-/// Configurable sandbox isolation mode: Direct (standard Omnara single-worker)
+/// Configurable sandbox isolation mode: Direct (standard Cobordum single-worker)
 /// or DualSandbox (strict LLM Reasoning Sandbox <-> Contract Broker <-> Execution Sandbox).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxIsolationMode {
-    /// Standard Omnara execution: worker enforces tool permissions directly without dual-sandbox grant split.
+    /// Standard Cobordum execution: worker enforces tool permissions directly without dual-sandbox grant split.
     #[default]
     Direct,
     /// Hardened Dual-Sandbox isolation: LLM sandbox emits ExecutionIntents verified by ContractBroker

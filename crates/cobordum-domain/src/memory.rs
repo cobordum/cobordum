@@ -35,7 +35,7 @@ pub fn validate_memory_store_name(name: &str) -> DomainResult<()> {
     validate_kebab_name(name)
 }
 
-/// Exact Omnara virtual memory path validation:
+/// Exact Cobordum virtual memory path validation:
 /// 1..=1024 UTF-8 bytes, max 5 segments (4 nested dirs), each component 1..=255 bytes,
 /// no empty / `.` / `..`, no `\`, `*`, `?`, or Unicode control chars.
 pub fn validate_memory_path(raw: &str) -> DomainResult<String> {
@@ -76,7 +76,7 @@ pub fn content_digest(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(h.finalize()))
 }
 
-/// Validates Omnara's strict optimistic concurrency (CAS) rules for memory file writes.
+/// Validates Cobordum's strict optimistic concurrency (CAS) rules for memory file writes.
 pub fn check_memory_write_cas(
     existing_digest: Option<&str>,
     expected_digest: Option<&str>,
