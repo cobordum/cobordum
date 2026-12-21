@@ -1,0 +1,19 @@
+# Reusable Kustomize Component swapping legacy Ingress for standard Kubernetes Gateway API HTTPRoute.
+# Compose into any overlay via:
+#   components:
+#     - ../../gateway-api
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - httproute.yaml
+patches:
+  - target:
+      kind: Ingress
+      name: cobordum
+    patch: |-
+      $patch: delete
+      apiVersion: networking.k8s.io/v1
+      kind: Ingress
+      metadata:
+        name: cobordum
+        namespace: cobordum

@@ -17,16 +17,20 @@ test:
 e2e-ollama:
 	cargo test --workspace e2e_ollama_ -- --nocapture --test-threads=1
 
-# Run all 36 Z3 SMT-LIB2 formal safety & liveness proofs
+# Run all 43 Z3 SMT-LIB2 formal safety & liveness proofs
 proofs:
 	./formal/run_proofs.sh
 
-# Validate Kustomize K8s manifests (base, local-kind, production dual-sandbox)
+# Validate Kustomize K8s manifests (base, local-kind, production dual-sandbox, Gateway API) & zero-Nginx contract
 k8s-check:
 	kubectl kustomize deploy/k8s/base > /dev/null
 	kubectl kustomize deploy/k8s/overlays/local-kind > /dev/null
 	kubectl kustomize deploy/k8s/overlays/production > /dev/null
-	@echo "K8s Kustomize manifests validated OK"
+	kubectl kustomize deploy/k8s/overlays/gateway-api > /dev/null
+	! kubectl kustomize deploy/k8s/base | grep -qi 'nginx\.ingress\.kubernetes\.io'
+	! kubectl kustomize deploy/k8s/overlays/gateway-api | grep -q 'kind: Ingress'
+	kubectl kustomize deploy/k8s/overlays/gateway-api | grep -q 'kind: HTTPRoute'
+	@echo "K8s Kustomize manifests validated OK (zero Nginx coupling, Gateway API verified)"
 
 docker:
 	docker build -t cobordum:latest .

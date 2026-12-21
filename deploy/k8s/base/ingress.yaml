@@ -1,17 +1,15 @@
+# Controller-agnostic Kubernetes Ingress (zero vendor-specific annotations).
+# - `/metrics` is served exclusively on the internal `:9090` observability port (`cobordum-api-metrics`),
+#   so it is unreachable from public Ingress traffic by architecture (no proxy snippets needed).
+# - SSE endpoints emit standard `Cache-Control: no-cache, no-transform` and `X-Accel-Buffering: no` headers
+#   with 10s heartbeat comments natively from Axum.
+# - For modern Gateway API clusters (Envoy Gateway, Cilium, Traefik, Istio, GKE/EKS), use the
+#   `deploy/k8s/gateway-api` Kustomize component or `deploy/k8s/overlays/gateway-api` overlay.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: cobordum
   namespace: cobordum
-  annotations:
-    # Unbuffered SSE event streams and long-lived Daemon WebSockets (no sidecar Nginx needed!)
-    nginx.ingress.kubernetes.io/proxy-buffering: "off"
-    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
-    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
-    nginx.ingress.kubernetes.io/proxy-body-size: "48m"
-    # Block public exposure of Prometheus /metrics (scraped internally via ServiceMonitor only)
-    nginx.ingress.kubernetes.io/server-snippet: |
-      location = /metrics { deny all; return 404; }
 spec:
   tls:
     - hosts:

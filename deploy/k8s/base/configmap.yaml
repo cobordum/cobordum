@@ -5,6 +5,8 @@ metadata:
   namespace: cobordum
 data:
   OMNARA_PUBLIC_URL: "https://agents.example.com"
+  COBORDUM_LISTEN_ADDR: "0.0.0.0:8000"
+  COBORDUM_METRICS_ADDR: "0.0.0.0:9090"
   OMNARA_LOG_LEVEL: "info"
   COBORDUM_LOG_JSON: "true"
   # Toggle between standard Omnara mode ("direct") and hardened Dual-Sandbox Contract mode ("dual")

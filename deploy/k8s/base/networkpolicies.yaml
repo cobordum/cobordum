@@ -124,3 +124,34 @@ spec:
       ports:
         - protocol: TCP
           port: 443
+---
+# Strict port-level ingress isolation on cobordum-api:
+# - Port 8000 (API / SSE / WS / MCP): reachable from cluster Ingress / Gateway / LB / workers
+# - Port 9090 (Prometheus /metrics): restricted strictly to monitoring/observability namespaces
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cobordum-api-ingress
+  namespace: cobordum
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: cobordum-api
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8000
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+        - namespaceSelector:
+            matchLabels:
+              cobordum.io/metrics-scrape: "true"
+      ports:
+        - protocol: TCP
+          port: 9090

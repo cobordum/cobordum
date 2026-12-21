@@ -261,10 +261,9 @@ pub fn build_router(app: Application) -> Router {
 
     Router::new()
         .nest("/api/v1", v1)
-        // ---- Health, Readiness, Prometheus Metrics, OpenAPI, Installer ----
+        // ---- Health, Readiness, OpenAPI, Installer (metrics served on dedicated internal :9090 router) ----
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .route("/metrics", get(prometheus_metrics))
         .route("/api/openapi.yaml", get(openapi_yaml))
         .route("/api/web-config", get(web_config))
         .route("/install/omnarad.sh", get(omnarad_install_script))
@@ -295,6 +294,17 @@ pub fn build_router(app: Application) -> Router {
         .layer(RequestBodyLimitLayer::new(48 * 1024 * 1024))
         .layer(cors_layer)
         .layer(TraceLayer::new_for_http())
+        .with_state(app)
+}
+
+/// Dedicated internal observability router (`/metrics`, `/healthz`, `/readyz`), bound to a separate
+/// non-public port (default `:9090`) so Prometheus scrapes & kubelet probes are isolated from public
+/// Ingress/Gateway traffic and never pollute API SLO request counters.
+pub fn build_metrics_router(app: Application) -> Router {
+    Router::new()
+        .route("/metrics", get(prometheus_metrics))
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .with_state(app)
 }
 

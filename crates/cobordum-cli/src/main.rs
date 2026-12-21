@@ -67,9 +67,13 @@ struct Cli {
     )]
     database_url: String,
 
-    /// HTTP listen address.
+    /// Public HTTP listen address (API + SSE + Daemon WS + `/mcp`).
     #[arg(long, env = "COBORDUM_LISTEN_ADDR", default_value = "0.0.0.0:8000")]
     listen_addr: SocketAddr,
+
+    /// Dedicated internal observability HTTP listen address (`/metrics`, `/healthz`, `/readyz`).
+    #[arg(long, env = "COBORDUM_METRICS_ADDR", default_value = "0.0.0.0:9090")]
+    metrics_addr: SocketAddr,
 
     /// Public origin URL.
     #[arg(long, env = "OMNARA_PUBLIC_URL", default_value = "http://localhost:8000")]
@@ -100,7 +104,7 @@ struct Cli {
 enum Commands {
     /// Run all-in-one local server (API + Worker + Maintenance + Migrations in 1 binary, zero external infra).
     Serve,
-    /// Run stateless K8s API pod (HTTP + SSE + Daemon WS + /mcp + /metrics).
+    /// Run stateless K8s API pod (HTTP/SSE/WS/MCP on `:8000` + isolated observability on `:9090`).
     Api,
     /// Run stateless K8s unified worker pod.
     Worker,
@@ -285,19 +289,74 @@ async fn compose_application(cli: &Cli, role: RuntimeRole) -> DomainResult<Appli
     Ok(Application::new(deps))
 }
 
-async fn run_http_server(app: Application, addr: SocketAddr) -> DomainResult<()> {
-    let router = cobordum_http::build_router(app);
-    let listener = tokio::net::TcpListener::bind(addr)
+async fn run_http_servers(
+    app: Application,
+    api_addr: SocketAddr,
+    metrics_addr: SocketAddr,
+) -> DomainResult<()> {
+    if api_addr == metrics_addr && api_addr.port() != 0 {
+        return Err(DomainError::validation(format!(
+            "listen_addr ({api_addr}) and metrics_addr ({metrics_addr}) must be distinct sockets"
+        )));
+    }
+
+    let api_router = cobordum_http::build_router(app.clone());
+    let metrics_router = cobordum_http::build_metrics_router(app);
+
+    let api_listener = tokio::net::TcpListener::bind(api_addr)
         .await
-        .map_err(|e| DomainError::internal(format!("bind {addr} failed: {e}")))?;
+        .map_err(|e| DomainError::internal(format!("bind API {api_addr} failed: {e}")))?;
+    let metrics_listener = tokio::net::TcpListener::bind(metrics_addr)
+        .await
+        .map_err(|e| DomainError::internal(format!("bind metrics {metrics_addr} failed: {e}")))?;
+
     tracing::info!(
-        listen_addr = %addr,
-        "Cobordum HTTP/SSE/WS/MCP/Metrics server listening"
+        listen_addr = %api_addr,
+        metrics_addr = %metrics_addr,
+        "Cobordum public API (:8000) and isolated observability (:9090) listeners online"
     );
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|e| DomainError::internal(format!("server error: {e}")))?;
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let sig_tx = shutdown_tx.clone();
+    let sig_handle = tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = sig_tx.send(true);
+    });
+
+    let mut api_rx = shutdown_rx.clone();
+    let api_fail_tx = shutdown_tx.clone();
+    let api_fut = async move {
+        let res = axum::serve(api_listener, api_router)
+            .with_graceful_shutdown(async move {
+                let _ = api_rx.wait_for(|&v| v).await;
+            })
+            .await
+            .map_err(|e| DomainError::internal(format!("API server error: {e}")));
+        if res.is_err() {
+            let _ = api_fail_tx.send(true);
+        }
+        res
+    };
+
+    let mut metrics_rx = shutdown_rx;
+    let metrics_fail_tx = shutdown_tx;
+    let metrics_fut = async move {
+        let res = axum::serve(metrics_listener, metrics_router)
+            .with_graceful_shutdown(async move {
+                let _ = metrics_rx.wait_for(|&v| v).await;
+            })
+            .await
+            .map_err(|e| DomainError::internal(format!("metrics server error: {e}")));
+        if res.is_err() {
+            let _ = metrics_fail_tx.send(true);
+        }
+        res
+    };
+
+    let (api_res, metrics_res) = tokio::join!(api_fut, metrics_fut);
+    sig_handle.abort();
+    api_res?;
+    metrics_res?;
     Ok(())
 }
 
@@ -338,17 +397,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Serve => {
             let app = compose_application(&cli, RuntimeRole::DevAllInOne).await?;
             let maint_app = app.clone();
-            tokio::spawn(async move {
+            let maint_handle = tokio::spawn(async move {
                 loop {
                     let _ = maint_app.platform.run_maintenance_cycle().await;
                     tokio::time::sleep(Duration::from_secs(30)).await;
                 }
             });
-            run_http_server(app, cli.listen_addr).await?;
+            let res = run_http_servers(app, cli.listen_addr, cli.metrics_addr).await;
+            maint_handle.abort();
+            res?;
         }
         Commands::Api => {
             let app = compose_application(&cli, RuntimeRole::Api).await?;
-            run_http_server(app, cli.listen_addr).await?;
+            run_http_servers(app, cli.listen_addr, cli.metrics_addr).await?;
         }
         Commands::Worker | Commands::LlmWorker | Commands::ExecWorker => {
             let (role, zone) = match cli.command {

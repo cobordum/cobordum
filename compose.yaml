@@ -30,6 +30,7 @@ services:
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
     ports:
       - "8000:8000"
+      - "127.0.0.1:9090:9090"
     depends_on:
       postgres:
         condition: service_healthy

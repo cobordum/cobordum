@@ -1,13 +1,14 @@
 use crate::auth_extract::AuthPrincipal;
 use crate::error::ApiResult;
 use axum::extract::{Path, Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
 use cobordum_app::Application;
 use cobordum_domain::events::SseStreamEvent;
 use cobordum_domain::public_id::{IdKind, PublicId};
 use cobordum_domain::rbac::Action;
-use futures::stream::{self, Stream, StreamExt};
+use futures::stream::{self, StreamExt};
 use serde::Deserialize;
 use std::convert::Infallible;
 use std::time::Duration;
@@ -38,7 +39,7 @@ pub async fn stream_agent_events(
     Path((org_id, project_id, agent_id)): Path<(String, String, String)>,
     headers: HeaderMap,
     Query(query): Query<StreamEventsQuery>,
-) -> ApiResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+) -> ApiResult<Response> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     let aid = PublicId::parse(IdKind::Agent, &agent_id)?;
@@ -71,7 +72,7 @@ pub async fn stream_agent_events(
 
     let replay_stream = stream::iter(replay_events.into_iter().map(|ev| {
         let sse_ev = SseStreamEvent::AgentEvent(ev);
-        Ok(to_axum_sse_event(&sse_ev))
+        Ok::<Event, Infallible>(to_axum_sse_event(&sse_ev))
     }));
 
     let live_stream = live_rx.filter_map(move |ev| {
@@ -90,11 +91,24 @@ pub async fn stream_agent_events(
     });
 
     let combined = replay_stream.chain(live_stream);
-    Ok(Sse::new(combined).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(10))
-            .text("heartbeat"),
-    ))
+    let mut resp = Sse::new(combined)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(10))
+                .text("heartbeat"),
+        )
+        .into_response();
+    let resp_headers = resp.headers_mut();
+    // Standard RFC 9111 + proxy unbuffered-streaming headers (works with Envoy, Cilium, Traefik, ALB, Cloudflare, etc.)
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-transform"),
+    );
+    resp_headers.insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    Ok(resp)
 }
 
 fn to_axum_sse_event(ev: &SseStreamEvent) -> Event {

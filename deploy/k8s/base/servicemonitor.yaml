@@ -7,8 +7,9 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: cobordum-api
+      app.kubernetes.io/component: metrics
   endpoints:
-    - port: http
+    - port: metrics
       path: /metrics
       interval: 15s
 ---

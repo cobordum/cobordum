@@ -23,7 +23,9 @@ use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-async fn spawn_test_server(sandbox_mode: SandboxIsolationMode) -> (SocketAddr, Application) {
+async fn spawn_test_server(
+    sandbox_mode: SandboxIsolationMode,
+) -> (SocketAddr, SocketAddr, Application) {
     let store = Arc::new(UnifiedSqlStore::connect("sqlite::memory:").await.unwrap());
     let ssrf = SsrfPolicy {
         allowlist: Vec::new(),
@@ -63,19 +65,28 @@ async fn spawn_test_server(sandbox_mode: SandboxIsolationMode) -> (SocketAddr, A
         otel_delivery: outbound as _,
     });
     let app = Application::new(deps);
-    let router = cobordum_http::build_router(app.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let api_router = cobordum_http::build_router(app.clone());
+    let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = api_listener.local_addr().unwrap();
     tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
+        let _ = axum::serve(api_listener, api_router).await;
     });
-    (addr, app)
+
+    let metrics_router = cobordum_http::build_metrics_router(app.clone());
+    let metrics_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metrics_addr = metrics_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(metrics_listener, metrics_router).await;
+    });
+
+    (api_addr, metrics_addr, app)
 }
 
 #[tokio::test]
 async fn full_platform_http_rbac_pqc_mcp_memory_audit_integration() {
-    let (addr, app) = spawn_test_server(SandboxIsolationMode::Direct).await;
+    let (addr, metrics_addr, app) = spawn_test_server(SandboxIsolationMode::Direct).await;
     let base = format!("http://{addr}");
+    let metrics_base = format!("http://{metrics_addr}");
     let client = reqwest::Client::new();
 
     // 1. Health, Readiness, Metrics, OpenAPI, PQC Keys
@@ -304,14 +315,32 @@ async fn full_platform_http_rbac_pqc_mcp_memory_audit_integration() {
     assert!(verify["verification"]["entries_checked"].as_u64().unwrap() >= 4);
     assert!(verify["checkpoint"]["hybrid_signature_b64"].as_str().is_some());
 
-    // 12. Prometheus `/metrics` exposition check + W3C traceparent + global HTTP metrics
+    // 12. Isolated internal `/metrics` port + W3C traceparent + zero public `/metrics` exposure
     let health_resp = client.get(format!("{base}/healthz")).send().await.unwrap();
     assert!(
         health_resp.headers().contains_key("traceparent"),
         "every HTTP response must propagate W3C traceparent header"
     );
+    let public_metrics = client.get(format!("{base}/metrics")).send().await.unwrap();
+    assert_eq!(
+        public_metrics.status(),
+        404,
+        "/metrics MUST NOT be exposed on the public API listener"
+    );
+    let internal_health = client
+        .get(format!("{metrics_base}/healthz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(internal_health.status(), 200);
+    let internal_ready = client
+        .get(format!("{metrics_base}/readyz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(internal_ready.status(), 200);
     let metrics_text = client
-        .get(format!("{base}/metrics"))
+        .get(format!("{metrics_base}/metrics"))
         .send()
         .await
         .unwrap()
@@ -624,6 +653,31 @@ async fn full_platform_http_rbac_pqc_mcp_memory_audit_integration() {
         key_org_secrets.status(),
         403,
         "downgraded org API key must reflect member role immediately"
+    );
+
+    // 14e. SSE stream emits standard proxy-agnostic unbuffered headers (zero Nginx annotations needed)
+    let sse_resp = client
+        .get(format!(
+            "{base}/api/v1/orgs/{org_id}/projects/{project_id}/agents/{agt_id}/events/stream"
+        ))
+        .bearer_auth(&pat_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), 200);
+    assert_eq!(
+        sse_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache, no-transform")
+    );
+    assert_eq!(
+        sse_resp
+            .headers()
+            .get("x-accel-buffering")
+            .and_then(|v| v.to_str().ok()),
+        Some("no")
     );
 }
 

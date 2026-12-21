@@ -12,7 +12,7 @@ FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
 WORKDIR /app
 COPY --from=builder /src/target/release/cobordum /usr/local/bin/cobordum
 COPY --from=builder /src/target/release/cobordum-daemon /usr/local/bin/cobordum-daemon
-EXPOSE 8000
+EXPOSE 8000 9090
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/cobordum"]
 CMD ["serve"]

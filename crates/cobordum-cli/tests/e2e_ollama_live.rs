@@ -63,7 +63,9 @@ async fn discover_local_ollama_model() -> Option<(String, String)> {
     Some((base, first.to_owned()))
 }
 
-async fn boot_live_server(sandbox_mode: SandboxIsolationMode) -> (SocketAddr, Application, String, String, String) {
+async fn boot_live_server(
+    sandbox_mode: SandboxIsolationMode,
+) -> (SocketAddr, SocketAddr, Application, String, String, String) {
     let store = Arc::new(UnifiedSqlStore::connect("sqlite::memory:").await.unwrap());
     let ssrf = SsrfPolicy {
         allowlist: Vec::new(),
@@ -125,7 +127,15 @@ async fn boot_live_server(sandbox_mode: SandboxIsolationMode) -> (SocketAddr, Ap
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
-    (addr, app, pat, org.id.encode(), proj.id.encode())
+
+    let metrics_router = cobordum_http::build_metrics_router(app.clone());
+    let metrics_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metrics_addr = metrics_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(metrics_listener, metrics_router).await;
+    });
+
+    (addr, metrics_addr, app, pat, org.id.encode(), proj.id.encode())
 }
 
 #[tokio::test]
@@ -136,9 +146,10 @@ async fn e2e_ollama_direct_tool_calling_and_dual_sandbox_pqc_contract() {
     };
     eprintln!("Running live Ollama E2E against {ollama_url} with model '{model_name}'");
 
-    let (addr, _app, pat, org_id, project_id) =
+    let (addr, metrics_addr, _app, pat, org_id, project_id) =
         boot_live_server(SandboxIsolationMode::DualSandbox).await;
     let base = format!("http://{addr}");
+    let metrics_base = format!("http://{metrics_addr}");
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(180))
         .build()
@@ -266,9 +277,9 @@ tools:
         .unwrap();
     assert_eq!(verify["verification"]["valid"], true);
 
-    // 6. Verify Prometheus metrics recorded the live Ollama model call
+    // 6. Verify Prometheus metrics on isolated internal port recorded the live Ollama model call
     let metrics = client
-        .get(format!("{base}/metrics"))
+        .get(format!("{metrics_base}/metrics"))
         .send()
         .await
         .unwrap()
@@ -284,7 +295,8 @@ async fn e2e_ollama_eval_suite_and_self_recursive_learning() {
         eprintln!("SKIPPING live Ollama eval/learning E2E: local Ollama not reachable");
         return;
     };
-    let (addr, _app, pat, org_id, project_id) = boot_live_server(SandboxIsolationMode::Direct).await;
+    let (addr, _metrics_addr, _app, pat, org_id, project_id) =
+        boot_live_server(SandboxIsolationMode::Direct).await;
     let base = format!("http://{addr}");
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(240))
