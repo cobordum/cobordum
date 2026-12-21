@@ -1,1 +1,12 @@
-//! Driven Infrastructure Adapters.
+//! Driven Infrastructure Adapters implementing `cobordum-ports`.
+
+pub mod clock;
+pub mod crypto_pqc;
+pub mod event_bus;
+pub mod machine_providers;
+pub mod mcp_client;
+pub mod model_providers;
+pub mod observability;
+pub mod rate_limit;
+pub mod storage_sql;
+pub mod web_access;
