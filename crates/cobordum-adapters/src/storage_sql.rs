@@ -293,12 +293,12 @@ impl UnifiedSqlStore {
         for sql in stmts {
             match &self.backend {
                 SqlBackend::Sqlite(p) => {
-                    sqlx::query(sql).execute(p).await.map_err(|e| {
+                    sqlx::query(*sql).execute(p).await.map_err(|e| {
                         DomainError::internal(format!("sqlite migration error: {e}"))
                     })?;
                 }
                 SqlBackend::Postgres(p) => {
-                    sqlx::query(sql).execute(p).await.map_err(|e| {
+                    sqlx::query(*sql).execute(p).await.map_err(|e| {
                         DomainError::internal(format!("postgres migration error: {e}"))
                     })?;
                 }

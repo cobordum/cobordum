@@ -15,10 +15,12 @@
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 use cobordum_adapters::crypto_pqc::HybridPqcSigner;
-use cobordum_domain::machine::{
-    DAEMON_MAX_FILE_DOWNLOAD_BYTES, DAEMON_MAX_MESSAGE_BYTES, DaemonWsMessage,
-};
-use cobordum_domain::public_id::{IdKind, PublicId};
+#[cfg(unix)]
+use cobordum_domain::machine::DAEMON_MAX_MESSAGE_BYTES;
+use cobordum_domain::machine::{DAEMON_MAX_FILE_DOWNLOAD_BYTES, DaemonWsMessage};
+#[cfg(any(unix, test))]
+use cobordum_domain::public_id::IdKind;
+use cobordum_domain::public_id::PublicId;
 use cobordum_domain::sandbox_contract::{Capability, ExecutionGrant, ExecutionIntent};
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};

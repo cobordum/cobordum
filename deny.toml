@@ -7,7 +7,13 @@ no-default-features = false
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+unmaintained = "all"
+# Only informational unmaintained crates pending upstream migration; zero CVE ignores allowed.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice (informational, zero CVE)" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained notice (informational, zero CVE)" },
+    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml via serde_yaml unmaintained notice (informational, zero CVE)" },
+]
 
 [licenses]
 version = 2
@@ -19,7 +25,6 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
-    "OpenSSL",
     "Unicode-3.0",
     "Zlib",
     "CDLA-Permissive-2.0",

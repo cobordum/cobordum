@@ -1,11 +1,5 @@
 # cargo-audit configuration for Cobordum.
-# Every ignored advisory MUST be justified and verified uncompiled by collect_security.py.
+# Zero ignored vulnerabilities (enforced by scripts/ci/collect_security.py).
 
 [advisories]
-ignore = [
-    # RUSTSEC-2023-0071 (Marvin Attack in rsa 0.9.x):
-    # `rsa` is ONLY present in Cargo.lock as an uncompiled optional dependency of `sqlx-mysql`.
-    # Cobordum disables sqlx default features and never enables `mysql` (verified by
-    # `cargo tree --target all -i rsa` returning empty in scripts/ci/collect_security.py).
-    "RUSTSEC-2023-0071",
-]
+ignore = []
