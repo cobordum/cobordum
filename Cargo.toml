@@ -49,10 +49,10 @@ hex = "0.4"
 base64 = "0.23"
 url = "2"
 cron = "0.17"
-sha2 = "0.10"
-sha3 = "0.10"
-hmac = "0.12"
-hkdf = "0.12"
+sha2 = "0.11"
+sha3 = "0.12"
+hmac = "0.13"
+hkdf = "0.13"
 subtle = "2"
 zeroize = { version = "1", features = ["derive"] }
 ipnet = "2"
@@ -70,9 +70,9 @@ fips204 = "0.5"
 fips203 = "0.5"
 ed25519-dalek = { version = "3" }
 x25519-dalek = { version = "3", features = ["static_secrets"] }
-aes-gcm = "0.10"
-argon2 = "0.5"
-rand = "0.8"
+aes-gcm = "0.11"
+argon2 = "0.6"
+rand = "0.10"
 
 # Persistence, HTTP, WS, CLI, Archives, Observability
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres", "chrono", "uuid", "json"] }

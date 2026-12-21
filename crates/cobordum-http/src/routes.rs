@@ -73,7 +73,7 @@ use cobordum_domain::webhook::{
 };
 use cobordum_ports::model_provider::{ModelApiFormat, ModelApiVariant};
 use cobordum_ports::storage::StoredResource;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit as _, Mac};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;

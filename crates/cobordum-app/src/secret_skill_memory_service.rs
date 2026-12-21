@@ -19,7 +19,7 @@ use cobordum_domain::skill::{
     parse_skill_frontmatter,
 };
 use cobordum_ports::storage::StoredResource;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit as _, Mac};
 use regex::Regex;
 use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};

@@ -7,7 +7,6 @@
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
-use argon2::password_hash::SaltString;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL};
@@ -21,13 +20,19 @@ use fips203::ml_kem_768;
 use fips203::traits::{Decaps, Encaps, KeyGen as KemKeyGen, SerDes as KemSerDes};
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen as DsaKeyGen, SerDes as DsaSerDes, Signer as _, Verifier as _};
-use hkdf::Hkdf;
-use rand::RngCore;
+use hkdf::SimpleHkdf as Hkdf;
+use rand::TryRng as _;
 use serde::{Deserialize, Serialize};
 use sha3::Sha3_256;
 use std::collections::{BTreeMap, HashMap};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
+
+fn fill_os_random(buf: &mut [u8]) -> DomainResult<()> {
+    rand::rngs::SysRng
+        .try_fill_bytes(buf)
+        .map_err(|e| DomainError::internal(format!("OS CSPRNG error: {e}")))
+}
 
 const HYBRID_SIG_CONTEXT: &[u8] = b"cobordum-hybrid-ed25519-mldsa65-v1";
 const HYBRID_SIG_ALG: &str = "Ed25519+ML-DSA-65";
@@ -67,7 +72,7 @@ impl std::fmt::Debug for HybridPqcSigner {
 impl HybridPqcSigner {
     pub fn generate(key_id: impl Into<String>) -> DomainResult<Self> {
         let mut seed = Zeroizing::new([0u8; 32]);
-        rand::rngs::OsRng.fill_bytes(seed.as_mut());
+        fill_os_random(seed.as_mut())?;
         Self::from_seed(key_id, &seed)
     }
 
@@ -255,7 +260,7 @@ impl std::fmt::Debug for HybridPqcKem {
 impl HybridPqcKem {
     pub fn generate() -> DomainResult<Self> {
         let mut seed = Zeroizing::new([0u8; 32]);
-        rand::rngs::OsRng.fill_bytes(seed.as_mut());
+        fill_os_random(seed.as_mut())?;
         Self::from_seed(&seed)
     }
 
@@ -351,7 +356,7 @@ impl PqcKemPort for HybridPqcKem {
             .map_err(|e| DomainError::validation(format!("invalid ML-KEM-768 ek: {e}")))?;
 
         let mut eph_seed = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut eph_seed);
+        fill_os_random(&mut eph_seed)?;
         let eph_sk = x25519_dalek::StaticSecret::from(eph_seed);
         let eph_pk = x25519_dalek::PublicKey::from(&eph_sk);
         let x_shared = eph_sk.diffie_hellman(&peer_x_pk);
@@ -376,10 +381,10 @@ impl PqcKemPort for HybridPqcKem {
         let cipher = Aes256Gcm::new_from_slice(wrap_key.as_ref())
             .map_err(|_| DomainError::internal("AES-256-GCM init failed"))?;
         let mut nonce_bytes = [0u8; 12];
-        rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+        fill_os_random(&mut nonce_bytes)?;
         let ciphertext = cipher
             .encrypt(
-                Nonce::from_slice(&nonce_bytes),
+                &Nonce::from(nonce_bytes),
                 Payload {
                     msg: plaintext,
                     aad: b"cobordum-hybrid-kem-v1",
@@ -445,7 +450,7 @@ impl PqcKemPort for HybridPqcKem {
 
         cipher
             .decrypt(
-                Nonce::from_slice(&nonce_bytes),
+                &Nonce::from(nonce_bytes),
                 Payload {
                     msg: &ct,
                     aad: b"cobordum-hybrid-kem-v1",
@@ -552,9 +557,9 @@ impl Aes256GcmEnvelopeCrypto {
         let cipher = Aes256Gcm::new_from_slice(kek.as_ref())
             .map_err(|_| DomainError::internal("KEK cipher init failed"))?;
         let mut nonce = [0u8; 12];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        fill_os_random(&mut nonce)?;
         let wrapped = cipher
-            .encrypt(Nonce::from_slice(&nonce), Payload { msg: dek, aad })
+            .encrypt(&Nonce::from(nonce), Payload { msg: dek, aad })
             .map_err(|_| DomainError::internal("DEK wrap failed"))?;
         // Cobordum invariant: immediately verify unwrap & constant-time compare
         let unwrapped = self.unwrap_dek(key_id, &wrapped, &nonce, aad)?;
@@ -575,7 +580,7 @@ impl Aes256GcmEnvelopeCrypto {
         let cipher = Aes256Gcm::new_from_slice(kek.as_ref())
             .map_err(|_| DomainError::internal("KEK cipher init failed"))?;
         let plain = cipher
-            .decrypt(Nonce::from_slice(nonce), Payload { msg: wrapped, aad })
+            .decrypt(&Nonce::from(*nonce), Payload { msg: wrapped, aad })
             .map_err(|_| DomainError::unauthorized("secret DEK unwrap failed"))?;
         let arr: [u8; 32] = plain
             .try_into()
@@ -596,7 +601,7 @@ impl SecretEnvelopePort for Aes256GcmEnvelopeCrypto {
     ) -> DomainResult<EncryptedSecretEnvelope> {
         let aad_bytes = aad.canonical_bytes();
         let mut dek = Zeroizing::new([0u8; 32]);
-        rand::rngs::OsRng.fill_bytes(dek.as_mut());
+        fill_os_random(dek.as_mut())?;
 
         let (wrapped_dek, dek_nonce) = self.wrap_dek(&self.active_key_id, &dek, &aad_bytes)?;
         let payload_json = Zeroizing::new(
@@ -607,10 +612,10 @@ impl SecretEnvelopePort for Aes256GcmEnvelopeCrypto {
         let cipher = Aes256Gcm::new_from_slice(dek.as_ref())
             .map_err(|_| DomainError::internal("DEK cipher init failed"))?;
         let mut payload_nonce = [0u8; 12];
-        rand::rngs::OsRng.fill_bytes(&mut payload_nonce);
+        fill_os_random(&mut payload_nonce)?;
         let ct = cipher
             .encrypt(
-                Nonce::from_slice(&payload_nonce),
+                &Nonce::from(payload_nonce),
                 Payload {
                     msg: payload_json.as_slice(),
                     aad: &aad_bytes,
@@ -666,7 +671,7 @@ impl SecretEnvelopePort for Aes256GcmEnvelopeCrypto {
         let plain = Zeroizing::new(
             cipher
                 .decrypt(
-                    Nonce::from_slice(&payload_nonce),
+                    &Nonce::from(payload_nonce),
                     Payload {
                         msg: &ct,
                         aad: &aad_bytes,
@@ -724,15 +729,15 @@ impl SecretEnvelopePort for Aes256GcmEnvelopeCrypto {
         }
         let aad = format!("cobordum-sealed-token/v1/{purpose}");
         let mut dek = Zeroizing::new([0u8; 32]);
-        rand::rngs::OsRng.fill_bytes(dek.as_mut());
+        fill_os_random(dek.as_mut())?;
         let (wrapped_dek, dek_nonce) = self.wrap_dek(&self.active_key_id, &dek, aad.as_bytes())?;
         let cipher = Aes256Gcm::new_from_slice(dek.as_ref())
             .map_err(|_| DomainError::internal("sealed token cipher init failed"))?;
         let mut nonce = [0u8; 12];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        fill_os_random(&mut nonce)?;
         let ct = cipher
             .encrypt(
-                Nonce::from_slice(&nonce),
+                &Nonce::from(nonce),
                 Payload {
                     msg: plaintext,
                     aad: aad.as_bytes(),
@@ -803,7 +808,7 @@ impl SecretEnvelopePort for Aes256GcmEnvelopeCrypto {
             .map_err(|_| DomainError::internal("sealed token cipher init failed"))?;
         cipher
             .decrypt(
-                Nonce::from_slice(&nonce),
+                &Nonce::from(nonce),
                 Payload {
                     msg: &ct,
                     aad: aad.as_bytes(),
@@ -819,10 +824,9 @@ pub struct Argon2idPasswordHasher;
 
 impl PasswordHasherPort for Argon2idPasswordHasher {
     fn hash_password(&self, password: &str) -> DomainResult<String> {
-        let salt = SaltString::generate(&mut rand::rngs::OsRng);
         let argon = Argon2::default();
         argon
-            .hash_password(password.as_bytes(), &salt)
+            .hash_password(password.as_bytes())
             .map(|h| h.to_string())
             .map_err(|e| DomainError::internal(format!("argon2id hash failed: {e}")))
     }

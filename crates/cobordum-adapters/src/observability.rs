@@ -12,7 +12,7 @@ use cobordum_domain::webhook::{OtelAuthKind, OtelExporter};
 use cobordum_ports::observability::{
     EmailPort, MetricsPort, OtelDeliveryPort, WebhookDeliveryPort,
 };
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit as _, Mac};
 use prometheus::{
     Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, Opts, Registry, TextEncoder,
 };
