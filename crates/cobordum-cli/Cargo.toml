@@ -3,7 +3,7 @@ name = "cobordum-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Unified Cobordum control-plane binary (all-in-one local + K8s api/llm-worker/exec-worker/maintenance/migrate)"
+description = "Unified Cobordum control-plane binary (all-in-one local + K8s api/worker/llm-worker/exec-worker/maintenance/migrate)"
 
 [[bin]]
 name = "cobordum"
@@ -18,14 +18,11 @@ cobordum-ports.workspace = true
 cobordum-app.workspace = true
 cobordum-adapters.workspace = true
 cobordum-http.workspace = true
+axum.workspace = true
 clap.workspace = true
-chrono.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
-uuid.workspace = true
 
 [dev-dependencies]
 reqwest.workspace = true

@@ -69,8 +69,6 @@ rand = "0.8"
 # Persistence, HTTP, WS, CLI, Archives, Observability
 sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres", "chrono", "uuid", "json", "migrate"] }
 axum = { version = "0.8", features = ["ws", "multipart", "macros"] }
-axum-extra = { version = "0.10", features = ["cookie", "typed-header"] }
-tower = { version = "0.5", features = ["util", "limit", "timeout"] }
 tower-http = { version = "0.6", features = ["trace", "cors", "limit", "fs", "compression-gzip", "request-id", "set-header"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "multipart"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }

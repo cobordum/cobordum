@@ -1,0 +1,85 @@
+use crate::auth_extract::AuthPrincipal;
+use crate::error::ApiResult;
+use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use cobordum_app::Application;
+use cobordum_domain::events::SseStreamEvent;
+use cobordum_domain::public_id::{IdKind, PublicId};
+use cobordum_domain::rbac::Action;
+use futures::stream::{self, Stream, StreamExt};
+use serde::Deserialize;
+use std::convert::Infallible;
+use std::time::Duration;
+
+#[derive(Debug, Deserialize)]
+pub struct StreamEventsQuery {
+    #[serde(default)]
+    pub after_sequence: Option<i64>,
+    #[serde(default)]
+    pub stream_deltas: Option<bool>,
+}
+
+/// Exact Omnara SSE stream: replays durable events from `after_sequence` / `Last-Event-ID`,
+/// then streams live durable + `tool_call_update` + optional `model_output_delta` with 10s heartbeat.
+pub async fn stream_agent_events(
+    State(app): State<Application>,
+    AuthPrincipal(ctx): AuthPrincipal,
+    Path((org_id, project_id, agent_id)): Path<(String, String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<StreamEventsQuery>,
+) -> ApiResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+    let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    let pid = PublicId::parse(IdKind::Project, &project_id)?;
+    let aid = PublicId::parse(IdKind::Agent, &agent_id)?;
+    ctx.require_project(oid, pid, Action::AgentRead)?;
+    let _ = app.agent_runtime.get_agent(&ctx, oid, pid, aid).await?;
+
+    let after_seq = query
+        .after_sequence
+        .or_else(|| {
+            headers
+                .get("last-event-id")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<i64>().ok())
+        })
+        .unwrap_or(0);
+    let include_deltas = query.stream_deltas.unwrap_or(false);
+
+    let replay_events = app.deps.events.list_events(aid, after_seq, 500).await?;
+    let replay_stream = stream::iter(replay_events.into_iter().map(|ev| {
+        let sse_ev = SseStreamEvent::AgentEvent(ev);
+        Ok(to_axum_sse_event(&sse_ev))
+    }));
+
+    let live_rx = app.deps.event_bus.subscribe_agent_stream(aid).await?;
+    let live_stream = live_rx.filter_map(move |ev| async move {
+        if !include_deltas && matches!(ev, SseStreamEvent::ModelOutputDelta(_)) {
+            return None;
+        }
+        Some(Ok(to_axum_sse_event(&ev)))
+    });
+
+    let combined = replay_stream.chain(live_stream);
+    Ok(Sse::new(combined).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(10))
+            .text("heartbeat"),
+    ))
+}
+
+fn to_axum_sse_event(ev: &SseStreamEvent) -> Event {
+    let mut out = Event::default().event(ev.event_name());
+    if let Some(id) = ev.sse_id() {
+        out = out.id(id);
+    }
+    let data = match ev {
+        SseStreamEvent::AgentEvent(a) => serde_json::to_string(a).unwrap_or_default(),
+        SseStreamEvent::ToolCallUpdate(u) => serde_json::to_string(u).unwrap_or_default(),
+        SseStreamEvent::ModelOutputDelta(d) => serde_json::to_string(d).unwrap_or_default(),
+        SseStreamEvent::Error { code, error } => {
+            serde_json::json!({"code": code, "error": error}).to_string()
+        }
+    };
+    out.data(data)
+}
