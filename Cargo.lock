@@ -507,7 +507,7 @@ dependencies = [
  "hmac 0.12.1",
  "ipnet",
  "prometheus",
- "rand 0.8.8",
+ "rand 0.10.5",
  "regex",
  "reqwest",
  "rust_decimal",
