@@ -1,0 +1,42 @@
+# Single stateful dependency for local K8s (kind/minikube/k3d): PostgreSQL ONLY!
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: cobordum
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres
+        cobordum.io/zone: control-plane
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:17-alpine
+          ports:
+            - containerPort: 5432
+          env:
+            - name: POSTGRES_USER
+              value: cobordum
+            - name: POSTGRES_PASSWORD
+              value: CHANGE_ME
+            - name: POSTGRES_DB
+              value: cobordum
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: cobordum
+spec:
+  selector:
+    app.kubernetes.io/name: postgres
+  ports:
+    - port: 5432
+      targetPort: 5432

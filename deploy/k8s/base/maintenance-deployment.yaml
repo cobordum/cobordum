@@ -1,0 +1,46 @@
+# Leader-elected maintenance deployment (PostgreSQL pg_try_advisory_lock prevents split-brain)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cobordum-maintenance
+  namespace: cobordum
+  labels:
+    app.kubernetes.io/name: cobordum-maintenance
+    cobordum.io/zone: maintenance
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cobordum-maintenance
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: cobordum-maintenance
+        cobordum.io/zone: maintenance
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: maintenance
+          image: ghcr.io/cobordum/cobordum:latest
+          args: ["maintenance"]
+          envFrom:
+            - configMapRef:
+                name: cobordum-config
+            - secretRef:
+                name: cobordum-secrets
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

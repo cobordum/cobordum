@@ -1,0 +1,39 @@
+# Minimal-infra Docker Compose (Postgres ONLY — ZERO Redis, ZERO S3/RustFS, ZERO RWX volume, ZERO Nginx).
+# For zero-container local dev, simply run: `cargo run --bin cobordum -- serve`
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: cobordum
+      POSTGRES_PASSWORD: cobordum
+      POSTGRES_DB: cobordum
+    ports:
+      - "127.0.0.1:55432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cobordum -d cobordum"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+
+  cobordum:
+    build: .
+    command: ["serve"]
+    environment:
+      OMNARA_DATABASE_URL: postgres://cobordum:cobordum@postgres:5432/cobordum
+      OMNARA_PUBLIC_URL: ${OMNARA_PUBLIC_URL:-http://localhost:8000}
+      OMNARA_ALLOW_INSECURE_DEV_DEFAULTS: ${OMNARA_ALLOW_INSECURE_DEV_DEFAULTS:-1}
+      COBORDUM_SANDBOX_MODE: ${COBORDUM_SANDBOX_MODE:-direct}
+      COBORDUM_LOG_JSON: "true"
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pg-data:

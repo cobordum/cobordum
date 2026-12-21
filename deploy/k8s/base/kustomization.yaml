@@ -1,0 +1,13 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: cobordum
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - migrate-job.yaml
+  - api-deployment.yaml
+  - worker-deployment.yaml
+  - maintenance-deployment.yaml
+  - networkpolicies.yaml
+  - servicemonitor.yaml
+  - ingress.yaml

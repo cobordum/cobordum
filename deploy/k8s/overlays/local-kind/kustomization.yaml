@@ -1,0 +1,17 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+  - postgres-local.yaml
+  - secret-local.yaml
+patches:
+  - target:
+      kind: ConfigMap
+      name: cobordum-config
+    patch: |-
+      - op: replace
+        path: /data/OMNARA_ALLOW_INSECURE_DEV_DEFAULTS
+        value: "1"
+      - op: replace
+        path: /data/OMNARA_PUBLIC_URL
+        value: "http://localhost:8000"

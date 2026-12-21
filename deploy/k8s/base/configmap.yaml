@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cobordum-config
+  namespace: cobordum
+data:
+  OMNARA_PUBLIC_URL: "https://agents.example.com"
+  OMNARA_LOG_LEVEL: "info"
+  COBORDUM_LOG_JSON: "true"
+  # Toggle between standard Omnara mode ("direct") and hardened Dual-Sandbox Contract mode ("dual")
+  COBORDUM_SANDBOX_MODE: "direct"
+  OMNARA_ALLOW_INSECURE_DEV_DEFAULTS: "0"
+  OMNARA_MAINTENANCE_INTERVAL_SECS: "5"

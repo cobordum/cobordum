@@ -1,0 +1,82 @@
+# Optional Dual-Sandbox Deployments (enable via overlay with COBORDUM_SANDBOX_MODE=dual):
+# - Zone A (`cobordum-llm-worker`): Reasoning sandbox ONLY — egress to model providers + control-plane, zero exec privileges.
+# - Zone B (`cobordum-exec-worker`): Execution sandbox ONLY — zero LLM keys, verifies PQC ML-DSA-65 ExecutionGrants.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cobordum-llm-worker
+  namespace: cobordum
+  labels:
+    app.kubernetes.io/name: cobordum-llm-worker
+    cobordum.io/zone: llm-sandbox
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cobordum-llm-worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: cobordum-llm-worker
+        cobordum.io/zone: llm-sandbox
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: llm-worker
+          image: ghcr.io/cobordum/cobordum:latest
+          args: ["llm-worker", "--sandbox-mode", "dual"]
+          envFrom:
+            - configMapRef:
+                name: cobordum-config
+            - secretRef:
+                name: cobordum-secrets
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cobordum-exec-worker
+  namespace: cobordum
+  labels:
+    app.kubernetes.io/name: cobordum-exec-worker
+    cobordum.io/zone: exec-sandbox
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cobordum-exec-worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: cobordum-exec-worker
+        cobordum.io/zone: exec-sandbox
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: exec-worker
+          image: ghcr.io/cobordum/cobordum:latest
+          args: ["exec-worker", "--sandbox-mode", "dual"]
+          envFrom:
+            - configMapRef:
+                name: cobordum-config
+            - secretRef:
+                name: cobordum-secrets
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

@@ -1,0 +1,13 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+  - ../../dual-sandbox
+patches:
+  - target:
+      kind: ConfigMap
+      name: cobordum-config
+    patch: |-
+      - op: replace
+        path: /data/COBORDUM_SANDBOX_MODE
+        value: "dual"

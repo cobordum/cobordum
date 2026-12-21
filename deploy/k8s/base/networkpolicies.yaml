@@ -1,0 +1,66 @@
+# Strict Kubernetes NetworkPolicies enforcing Dual-Sandbox isolation & blocking IMDS (169.254.169.254/32)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: llm-sandbox-isolation
+  namespace: cobordum
+spec:
+  podSelector:
+    matchLabels:
+      cobordum.io/zone: llm-sandbox
+  policyTypes: ["Ingress", "Egress"]
+  ingress: []
+  egress:
+    # DNS
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: UDP
+          port: 53
+    # Postgres + Control Plane API only (NEVER Exec Sandbox directly)
+    - to:
+        - podSelector:
+            matchLabels:
+              cobordum.io/zone: control-plane
+    # Outbound HTTPS to model providers only (explicitly excluding cloud IMDS 169.254.169.254/32)
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: exec-sandbox-isolation
+  namespace: cobordum
+spec:
+  podSelector:
+    matchLabels:
+      cobordum.io/zone: exec-sandbox
+  policyTypes: ["Ingress", "Egress"]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: UDP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              cobordum.io/zone: control-plane
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32
+      ports:
+        - protocol: TCP
+          port: 443

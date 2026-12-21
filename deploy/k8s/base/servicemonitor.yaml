@@ -1,0 +1,44 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: cobordum-api
+  namespace: cobordum
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cobordum-api
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: cobordum-alerts
+  namespace: cobordum
+spec:
+  groups:
+    - name: cobordum.security-and-slo
+      rules:
+        - alert: CobordumContractViolationsSpike
+          expr: rate(cobordum_contract_broker_verdicts_total{verdict="denied"}[5m]) > 1
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Elevated Dual-Sandbox Contract Broker denials"
+        - alert: CobordumGuardrailBlocksSpike
+          expr: rate(cobordum_guardrail_triggers_total{action="block"}[5m]) > 0.5
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Elevated guardrail block rate detected"
+        - alert: CobordumHighApiErrorRate
+          expr: sum(rate(cobordum_http_requests_total{status=~"5.."}[5m])) / sum(rate(cobordum_http_requests_total[5m])) > 0.01
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Cobordum API 5xx error rate > 1%"
