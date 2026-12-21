@@ -20,11 +20,14 @@ RUN --mount=type=cache,id=cargo-registry-cache,target=/usr/local/cargo/registry/
     --mount=type=cache,id=cargo-registry-index,target=/usr/local/cargo/registry/index,sharing=locked \
     --mount=type=cache,id=cargo-git-db,target=/usr/local/cargo/git/db,sharing=locked \
     --mount=type=cache,id=cargo-target-musl-${TARGETARCH},target=/src/target,sharing=locked \
-    RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,stack-size=2097152" \
-    cargo build --release --locked --bin cobordum --bin cobordum-daemon \
-    && mkdir -p /out /data \
-    && cp /src/target/release/cobordum /out/cobordum \
-    && cp /src/target/release/cobordum-daemon /out/cobordum-daemon
+    set -eux; \
+    MUSL_TARGET="$(rustc -vV | awk '/^host:/ {print $2}')"; \
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,stack-size=2097152"; \
+    export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,stack-size=2097152"; \
+    cargo build --release --locked --target "${MUSL_TARGET}" --bin cobordum --bin cobordum-daemon; \
+    mkdir -p /out /data; \
+    cp "/src/target/${MUSL_TARGET}/release/cobordum" /out/cobordum; \
+    cp "/src/target/${MUSL_TARGET}/release/cobordum-daemon" /out/cobordum-daemon
 
 FROM ${DISTROLESS_IMAGE} AS runtime
 ARG OCI_VERSION=0.1.0

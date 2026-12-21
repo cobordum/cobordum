@@ -92,8 +92,8 @@ tempfile = "3"
 wiremock = "0.6"
 
 # Internal workspace crates
-cobordum-domain = { path = "crates/cobordum-domain" }
-cobordum-ports = { path = "crates/cobordum-ports" }
-cobordum-app = { path = "crates/cobordum-app" }
-cobordum-adapters = { path = "crates/cobordum-adapters" }
-cobordum-http = { path = "crates/cobordum-http" }
+cobordum-domain = { path = "crates/cobordum-domain", version = "0.1.0" }
+cobordum-ports = { path = "crates/cobordum-ports", version = "0.1.0" }
+cobordum-app = { path = "crates/cobordum-app", version = "0.1.0" }
+cobordum-adapters = { path = "crates/cobordum-adapters", version = "0.1.0" }
+cobordum-http = { path = "crates/cobordum-http", version = "0.1.0" }
