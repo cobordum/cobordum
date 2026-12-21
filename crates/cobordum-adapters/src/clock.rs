@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use cobordum_ports::clock::{ClockPort, IdGeneratorPort};
-use rand::RngCore;
+use rand::Rng as _;
 use uuid::Uuid;
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -22,7 +22,7 @@ impl IdGeneratorPort for SystemIdGenerator {
 
     fn random_bytes(&self, len: usize) -> Vec<u8> {
         let mut buf = vec![0u8; len];
-        rand::rngs::OsRng.fill_bytes(&mut buf);
+        rand::rng().fill_bytes(&mut buf);
         buf
     }
 }

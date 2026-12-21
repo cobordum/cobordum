@@ -42,7 +42,7 @@ use cobordum_domain::ssrf::SsrfPolicy;
 use cobordum_http::daemon_ws::global_daemon_ws_hub;
 use cobordum_ports::storage::StoredResource;
 use futures::{SinkExt as _, StreamExt as _};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit as _, Mac};
 use sha2::{Digest as _, Sha256};
 use std::net::SocketAddr;
 use std::sync::Arc;
