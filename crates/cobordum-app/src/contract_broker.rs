@@ -260,7 +260,11 @@ impl ContractBrokerService {
         });
         let truncated = redacted.len() > contract.max_result_bytes;
         let bounded: String = if truncated {
-            redacted.chars().take(contract.max_result_bytes).collect()
+            let mut end = contract.max_result_bytes.min(redacted.len());
+            while end > 0 && !redacted.is_char_boundary(end) {
+                end -= 1;
+            }
+            redacted[..end].to_owned()
         } else {
             redacted
         };
@@ -334,6 +338,26 @@ impl ContractBrokerPort for ContractBrokerService {
     ) -> DomainResult<BrokerDecision> {
         self.evaluate_and_mint_grant(contract, intent, permission_mode, human_approved, 0, 0)
             .await
+    }
+
+    async fn authorize_intent_with_counters(
+        &self,
+        contract: &SandboxContract,
+        intent: &ExecutionIntent,
+        permission_mode: ToolPermissionMode,
+        human_approved: bool,
+        tool_calls_in_turn: u32,
+        consecutive_errors: u32,
+    ) -> DomainResult<BrokerDecision> {
+        self.evaluate_and_mint_grant(
+            contract,
+            intent,
+            permission_mode,
+            human_approved,
+            tool_calls_in_turn,
+            consecutive_errors,
+        )
+        .await
     }
 
     async fn verify_receipt(

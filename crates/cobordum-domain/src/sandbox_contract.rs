@@ -33,13 +33,34 @@ pub enum SandboxZone {
 }
 
 /// Information-flow taint provenance attached to intents and tool results.
+/// Ordered strictly as a 3-point join-semilattice: `Trusted < Internal < Untrusted`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaintLevel {
     /// Originated strictly from trusted system/config/verified operator instructions.
     Trusted,
+    /// Originated from internal agent/platform state (between Trusted and Untrusted).
+    Internal,
     /// Influenced by external/untrusted data (web_fetch, user uploads, repo code, MCP outputs).
     Untrusted,
+}
+
+impl TaintLevel {
+    /// Monotonic taint lattice join (`Untrusted > Internal > Trusted`).
+    /// Taint propagated across agent boundaries (`spawn_agent` / `send_agent_message`)
+    /// can NEVER be downgraded or laundered from `Untrusted` to `Trusted`.
+    pub const fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Untrusted, _) | (_, Self::Untrusted) => Self::Untrusted,
+            (Self::Internal, _) | (_, Self::Internal) => Self::Internal,
+            (Self::Trusted, Self::Trusted) => Self::Trusted,
+        }
+    }
+}
+
+/// Pure taint lattice join helper (`Untrusted > Internal > Trusted`).
+pub const fn join_taint(a: TaintLevel, b: TaintLevel) -> TaintLevel {
+    a.join(b)
 }
 
 /// Secret exposure classification preventing exec-only secrets from ever leaking into the LLM sandbox.
@@ -273,6 +294,20 @@ pub enum ContractVerdict {
     },
 }
 
+fn tool_allowed_by_contract(allowed_tools: &BTreeSet<String>, tool_name: &str) -> bool {
+    if allowed_tools.contains(tool_name) {
+        return true;
+    }
+    if let Some(rest) = tool_name.strip_prefix("mcp__")
+        && let Some((server, tool_part)) = rest.split_once("__")
+        && !server.is_empty()
+        && !tool_part.is_empty()
+    {
+        return allowed_tools.contains(&format!("mcp__{server}__*"));
+    }
+    false
+}
+
 /// Pure, deterministic Contract Broker policy evaluation (corresponds 1:1 to `formal/proof_02_dual_sandbox.smt2`).
 pub fn evaluate_contract(
     contract: &SandboxContract,
@@ -290,7 +325,7 @@ pub fn evaluate_contract(
             contract_digest,
         };
     }
-    if !contract.allowed_tools.contains(&intent.tool_name) {
+    if !tool_allowed_by_contract(&contract.allowed_tools, &intent.tool_name) {
         return ContractVerdict::Deny {
             reason: format!(
                 "tool '{}' is not permitted by active sandbox contract",
@@ -517,6 +552,99 @@ mod tests {
     }
 
     #[test]
+    fn mcp_server_wildcard_and_exact_tool_authorization() {
+        let agent_id = PublicId::new(IdKind::Agent);
+        let mut contract = sample_contract(agent_id);
+        contract.allowed_tools.insert("mcp__github__*".to_owned());
+        contract
+            .allowed_tools
+            .insert("mcp__jira__get_issue".to_owned());
+        contract.allowed_capabilities.insert(Capability::McpCall);
+
+        let make_mcp_intent = |tool_name: &str| ExecutionIntent {
+            intent_id: Uuid::now_v7(),
+            tool_call_id: PublicId::new(IdKind::ToolCall),
+            agent_id,
+            turn_id: PublicId::new(IdKind::AgentTurn),
+            tool_name: tool_name.to_owned(),
+            capability: Capability::McpCall,
+            arguments: serde_json::json!({}),
+            target_machine_id: None,
+            target_memory_store: None,
+            taint: TaintLevel::Trusted,
+            idempotency_key: "mcp-k1".to_owned(),
+            issued_at: Utc::now(),
+        };
+
+        // Wildcard matches any tool under mcp__github__*
+        assert!(matches!(
+            evaluate_contract(
+                &contract,
+                &make_mcp_intent("mcp__github__list_issues"),
+                ToolPermissionMode::AlwaysAllow,
+                false,
+                Utc::now(),
+            ),
+            ContractVerdict::Allow { .. }
+        ));
+        // Exact tool match under jira succeeds
+        assert!(matches!(
+            evaluate_contract(
+                &contract,
+                &make_mcp_intent("mcp__jira__get_issue"),
+                ToolPermissionMode::AlwaysAllow,
+                false,
+                Utc::now(),
+            ),
+            ContractVerdict::Allow { .. }
+        ));
+        // Different tool under jira without wildcard is denied
+        assert!(matches!(
+            evaluate_contract(
+                &contract,
+                &make_mcp_intent("mcp__jira__delete_issue"),
+                ToolPermissionMode::AlwaysAllow,
+                false,
+                Utc::now(),
+            ),
+            ContractVerdict::Deny { .. }
+        ));
+        // Different server without wildcard is denied
+        assert!(matches!(
+            evaluate_contract(
+                &contract,
+                &make_mcp_intent("mcp__slack__post_message"),
+                ToolPermissionMode::AlwaysAllow,
+                false,
+                Utc::now(),
+            ),
+            ContractVerdict::Deny { .. }
+        ));
+        // Malformed empty tool part is denied
+        assert!(matches!(
+            evaluate_contract(
+                &contract,
+                &make_mcp_intent("mcp__github__"),
+                ToolPermissionMode::AlwaysAllow,
+                false,
+                Utc::now(),
+            ),
+            ContractVerdict::Deny { .. }
+        ));
+        // AlwaysDeny permission still dominates even when wildcard matches
+        assert!(matches!(
+            evaluate_contract(
+                &contract,
+                &make_mcp_intent("mcp__github__delete_repo"),
+                ToolPermissionMode::AlwaysDeny,
+                true,
+                Utc::now(),
+            ),
+            ContractVerdict::Deny { .. }
+        ));
+    }
+
+    #[test]
     fn redacts_exec_only_secrets_completely() {
         let (clean, count) = redact_exec_secrets(
             "token is super-secret-db-token and again super-secret-db-token",
@@ -525,5 +653,54 @@ mod tests {
         assert_eq!(count, 2);
         assert!(!clean.contains("super-secret-db-token"));
         assert!(clean.contains("[REDACTED_EXEC_SECRET]"));
+    }
+
+    #[test]
+    fn taint_lattice_join_is_strictly_monotonic_and_untrusted_absorbing() {
+        let levels = [TaintLevel::Trusted, TaintLevel::Internal, TaintLevel::Untrusted];
+        assert!(TaintLevel::Trusted < TaintLevel::Internal);
+        assert!(TaintLevel::Internal < TaintLevel::Untrusted);
+
+        for &a in &levels {
+            // Identity & absorption
+            assert_eq!(join_taint(TaintLevel::Trusted, a), a);
+            assert_eq!(join_taint(a, TaintLevel::Trusted), a);
+            assert_eq!(join_taint(TaintLevel::Untrusted, a), TaintLevel::Untrusted);
+            assert_eq!(join_taint(a, TaintLevel::Untrusted), TaintLevel::Untrusted);
+            // Idempotence
+            assert_eq!(a.join(a), a);
+
+            for &b in &levels {
+                let ab = join_taint(a, b);
+                // Monotonicity (never downgrades taint)
+                assert!(ab >= a);
+                assert!(ab >= b);
+                // Commutativity
+                assert_eq!(ab, join_taint(b, a));
+                assert_eq!(ab, a.join(b));
+
+                for &c in &levels {
+                    // Associativity
+                    assert_eq!(join_taint(join_taint(a, b), c), join_taint(a, join_taint(b, c)));
+                }
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_taint_join_semilattice_laws(a_idx in 0usize..3, b_idx in 0usize..3, c_idx in 0usize..3) {
+            let all = [TaintLevel::Trusted, TaintLevel::Internal, TaintLevel::Untrusted];
+            let a = all[a_idx];
+            let b = all[b_idx];
+            let c = all[c_idx];
+
+            let ab = join_taint(a, b);
+            proptest::prop_assert!(ab >= a && ab >= b);
+            proptest::prop_assert_eq!(ab, join_taint(b, a));
+            proptest::prop_assert_eq!(join_taint(ab, c), join_taint(a, join_taint(b, c)));
+            proptest::prop_assert_eq!(join_taint(TaintLevel::Untrusted, a), TaintLevel::Untrusted);
+            proptest::prop_assert_eq!(join_taint(a, TaintLevel::Untrusted), TaintLevel::Untrusted);
+        }
     }
 }

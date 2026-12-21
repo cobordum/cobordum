@@ -6,7 +6,7 @@
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use cobordum_domain::error::{DomainError, DomainResult};
+use cobordum_domain::error::{DomainError, DomainResult, ErrorCode};
 use cobordum_domain::ssrf::SsrfPolicy;
 use cobordum_domain::webhook::{OtelAuthKind, OtelExporter};
 use cobordum_ports::observability::{
@@ -16,7 +16,9 @@ use hmac::{Hmac, Mac};
 use prometheus::{
     Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, Opts, Registry, TextEncoder,
 };
+use regex::Regex;
 use sha2::Sha256;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub struct PrometheusMetrics {
@@ -260,6 +262,46 @@ impl MetricsPort for PrometheusMetrics {
     }
 }
 
+struct LogSecretRegexes {
+    bearer: Regex,
+    cobordum_tokens: Regex,
+    provider_keys: Regex,
+    kv_secrets: Regex,
+}
+
+fn log_secret_regexes() -> Option<&'static LogSecretRegexes> {
+    static CELL: OnceLock<Option<LogSecretRegexes>> = OnceLock::new();
+    CELL.get_or_init(|| {
+        Some(LogSecretRegexes {
+            bearer: Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._\-~+/=]{8,}").ok()?,
+            cobordum_tokens: Regex::new(r"\bcbd[a-z]?_[A-Za-z0-9_\-]{6,}").ok()?,
+            provider_keys: Regex::new(
+                r"\b(sk-ant-[A-Za-z0-9_\-]{12,}|sk-[A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9\-]{10,}|AKIA[0-9A-Z]{16})",
+            )
+            .ok()?,
+            kv_secrets: Regex::new(
+                r#"(?i)\b(token|reset_token|verification_token|verify_token|secret|password|api_key|apikey|access_token|refresh_token)\s*([=:])\s*([^\s&"',;]+)"#,
+            )
+            .ok()?,
+        })
+    })
+    .as_ref()
+}
+
+/// Redacts bearer tokens, Cobordum tokens, API keys, and sensitive query/key-value secrets
+/// before writing strings into structured logs or diagnostics.
+pub fn redact_secrets_for_log(input: &str) -> String {
+    let Some(rx) = log_secret_regexes() else {
+        return "[REDACTED]".to_owned();
+    };
+    let s1 = rx.bearer.replace_all(input, "Bearer [REDACTED]");
+    let s2 = rx.cobordum_tokens.replace_all(&s1, "[REDACTED_COBORDUM_TOKEN]");
+    let s3 = rx.provider_keys.replace_all(&s2, "[REDACTED_API_KEY]");
+    rx.kv_secrets
+        .replace_all(&s3, "$1$2[REDACTED]")
+        .into_owned()
+}
+
 /// Initializes structured JSON tracing for production K8s or pretty logs locally.
 pub fn init_tracing(json_format: bool, level: &str) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -278,19 +320,113 @@ pub fn init_tracing(json_format: bool, level: &str) {
     }
 }
 
-/// Local-dev Console Email adapter (prints email verification / password reset links cleanly).
+/// Local-dev Console Email adapter. Redacts verification/reset tokens and sensitive body contents
+/// in logs unless `COBORDUM_LOG_EMAIL_BODIES=1` is explicitly set in local dev.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ConsoleEmailAdapter;
 
 #[async_trait]
 impl EmailPort for ConsoleEmailAdapter {
     async fn send_email(&self, to: &str, subject: &str, body_text: &str) -> DomainResult<()> {
+        let log_raw = std::env::var("COBORDUM_LOG_EMAIL_BODIES")
+            .ok()
+            .as_deref()
+            == Some("1");
+        let logged_body = if log_raw {
+            body_text.to_owned()
+        } else {
+            redact_secrets_for_log(body_text)
+        };
         tracing::info!(
             email_to = %to,
             email_subject = %subject,
-            email_body = %body_text,
+            email_body = %logged_body,
+            redacted = !log_raw,
             "console email dispatched"
         );
+        Ok(())
+    }
+}
+
+/// Production HTTP Email API adapter (e.g. Resend / Postmark / Mailgun / custom transactional relay)
+/// with SSRF validation and bounded response draining.
+#[derive(Debug, Clone)]
+pub struct HttpEmailAdapter {
+    client: reqwest::Client,
+    ssrf: SsrfPolicy,
+    endpoint_url: String,
+    from_address: String,
+    api_token: Option<String>,
+}
+
+impl HttpEmailAdapter {
+    pub fn new(
+        ssrf: SsrfPolicy,
+        endpoint_url: String,
+        from_address: String,
+        api_token: Option<String>,
+    ) -> DomainResult<Self> {
+        ssrf.validate_endpoint_url(&endpoint_url, "email_provider")?;
+        let client = crate::ssrf_http::build_ssrf_safe_client(
+            ssrf.clone(),
+            Duration::from_secs(15),
+            "cobordum-email/1.0",
+        )?;
+        Ok(Self {
+            client,
+            ssrf,
+            endpoint_url,
+            from_address,
+            api_token,
+        })
+    }
+
+    fn client_for_url(&self, url: &url::Url) -> DomainResult<reqwest::Client> {
+        if self.ssrf.has_port_scoped_allowlist_entries() {
+            crate::ssrf_http::build_ssrf_safe_client_for_url_with_ua(
+                &self.ssrf,
+                url,
+                Duration::from_secs(15),
+                "cobordum-email/1.0",
+            )
+        } else {
+            Ok(self.client.clone())
+        }
+    }
+}
+
+#[async_trait]
+impl EmailPort for HttpEmailAdapter {
+    async fn send_email(&self, to: &str, subject: &str, body_text: &str) -> DomainResult<()> {
+        let parsed = self
+            .ssrf
+            .validate_endpoint_url(&self.endpoint_url, "email_provider")?;
+        let client = self.client_for_url(&parsed)?;
+        let payload = serde_json::json!({
+            "from": self.from_address,
+            "to": to,
+            "subject": subject,
+            "text": body_text,
+        });
+        let mut req = client.post(parsed.as_str()).json(&payload);
+        if let Some(tok) = &self.api_token {
+            req = req.header("Authorization", format!("Bearer {tok}"));
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| DomainError::new(ErrorCode::UpstreamUnavailable, e.to_string()))?;
+        let status = resp.status();
+        let bytes = crate::ssrf_http::read_bounded_response(resp, 64 * 1024)
+            .await
+            .unwrap_or_default();
+        if !status.is_success() {
+            let snippet = redact_secrets_for_log(&String::from_utf8_lossy(&bytes));
+            return Err(DomainError::new(
+                ErrorCode::UpstreamUnavailable,
+                format!("email provider HTTP {status}: {snippet}"),
+            ));
+        }
         Ok(())
     }
 }
@@ -311,6 +447,19 @@ impl HttpOutboundDeliveryAdapter {
         )?;
         Ok(Self { client, ssrf })
     }
+
+    fn client_for_url(&self, url: &url::Url, timeout: Duration) -> DomainResult<reqwest::Client> {
+        if self.ssrf.has_port_scoped_allowlist_entries() {
+            crate::ssrf_http::build_ssrf_safe_client_for_url_with_ua(
+                &self.ssrf,
+                url,
+                timeout,
+                "cobordum/1.0",
+            )
+        } else {
+            Ok(self.client.clone())
+        }
+    }
 }
 
 #[async_trait]
@@ -323,10 +472,10 @@ impl WebhookDeliveryPort for HttpOutboundDeliveryAdapter {
         signing_secret: Option<&[u8]>,
         body_json: &[u8],
     ) -> DomainResult<u16> {
-        self.ssrf.validate_endpoint_url(url, "webhook")?;
-        let mut req = self
-            .client
-            .post(url)
+        let parsed = self.ssrf.validate_endpoint_url(url, "webhook")?;
+        let client = self.client_for_url(&parsed, Duration::from_secs(5))?;
+        let mut req = client
+            .post(parsed.as_str())
             .timeout(Duration::from_secs(5))
             .header("Content-Type", "application/json")
             .header("Webhook-Id", delivery_id)
@@ -349,9 +498,26 @@ impl WebhookDeliveryPort for HttpOutboundDeliveryAdapter {
         let resp = req
             .send()
             .await
-            .map_err(|e| DomainError::new(cobordum_domain::error::ErrorCode::UpstreamUnavailable, e.to_string()))?;
-        Ok(resp.status().as_u16())
+            .map_err(|e| DomainError::new(ErrorCode::UpstreamUnavailable, e.to_string()))?;
+        let status = resp.status().as_u16();
+        let _ = crate::ssrf_http::read_bounded_response(resp, 64 * 1024).await;
+        Ok(status)
     }
+}
+
+fn is_forbidden_hop_by_hop_header(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "upgrade"
+    )
 }
 
 #[async_trait]
@@ -362,16 +528,22 @@ impl OtelDeliveryPort for HttpOutboundDeliveryAdapter {
         auth_secret: Option<&str>,
         payload_json: &serde_json::Value,
     ) -> DomainResult<u16> {
-        self.ssrf
+        let parsed = self
+            .ssrf
             .validate_endpoint_url(&exporter.endpoint_url, "otel_exporter")?;
-        let mut req = self
-            .client
-            .post(&exporter.endpoint_url)
+        let client = self.client_for_url(&parsed, Duration::from_secs(30))?;
+        let mut req = client
+            .post(parsed.as_str())
             .timeout(Duration::from_secs(30))
             .header("Content-Type", "application/json")
             .json(payload_json);
 
         for (k, v) in &exporter.headers {
+            if is_forbidden_hop_by_hop_header(k) {
+                return Err(DomainError::validation(format!(
+                    "forbidden hop-by-hop OTLP header '{k}'"
+                )));
+            }
             req = req.header(k, v);
         }
         if let Some(sec) = auth_secret {
@@ -387,6 +559,11 @@ impl OtelDeliveryPort for HttpOutboundDeliveryAdapter {
                         .and_then(|o| o.get("header_name"))
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or("x-api-key");
+                    if is_forbidden_hop_by_hop_header(hname) {
+                        return Err(DomainError::validation(format!(
+                            "forbidden hop-by-hop OTLP auth header '{hname}'"
+                        )));
+                    }
                     req = req.header(hname, sec);
                 }
                 OtelAuthKind::Basic => {
@@ -404,7 +581,103 @@ impl OtelDeliveryPort for HttpOutboundDeliveryAdapter {
         let resp = req
             .send()
             .await
-            .map_err(|e| DomainError::new(cobordum_domain::error::ErrorCode::UpstreamUnavailable, e.to_string()))?;
-        Ok(resp.status().as_u16())
+            .map_err(|e| DomainError::new(ErrorCode::UpstreamUnavailable, e.to_string()))?;
+        let status = resp.status().as_u16();
+        let _ = crate::ssrf_http::read_bounded_response(resp, 64 * 1024).await;
+        Ok(status)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use cobordum_domain::public_id::{IdKind, PublicId};
+    use std::collections::BTreeMap;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn redacts_tokens_and_keys_in_logs() {
+        let raw = "Verify at https://app.cobordum.dev/verify?token=secret123456 with Bearer eyJhbGciOiJIUzI1NiJ9.abc and cbdm_live_xyz987 and sk-ant-abcdefghijklmnop";
+        let redacted = redact_secrets_for_log(raw);
+        assert!(!redacted.contains("secret123456"));
+        assert!(!redacted.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!redacted.contains("cbdm_live_xyz987"));
+        assert!(!redacted.contains("sk-ant-abcdefghijklmnop"));
+        assert!(redacted.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn http_email_adapter_and_otlp_hop_by_hop_header_blocking() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/emails"))
+            .and(header("Authorization", "Bearer mail-token"))
+            .respond_with(ResponseTemplate::new(202).set_body_string("{\"id\":\"msg_1\"}"))
+            .mount(&server)
+            .await;
+
+        let ssrf = SsrfPolicy {
+            allowlist: vec![],
+            allow_loopback: true,
+        };
+        let mailer = HttpEmailAdapter::new(
+            ssrf.clone(),
+            format!("{}/emails", server.uri()),
+            "noreply@cobordum.dev".to_owned(),
+            Some("mail-token".to_owned()),
+        )
+        .unwrap();
+        mailer
+            .send_email("user@example.com", "Verify", "Click link")
+            .await
+            .unwrap();
+
+        let outbound = HttpOutboundDeliveryAdapter::new(ssrf).unwrap();
+        let mut bad_headers = BTreeMap::new();
+        bad_headers.insert("Host".to_owned(), "evil.internal".to_owned());
+        let exporter = OtelExporter {
+            id: PublicId::new(IdKind::OtelExporter),
+            org_id: PublicId::new(IdKind::Organization),
+            project_id: PublicId::new(IdKind::Project),
+            name: "test".to_owned(),
+            endpoint_url: format!("{}/v1/traces", server.uri()),
+            variant: cobordum_domain::webhook::OtelExporterVariant::Otel,
+            encoding: cobordum_domain::webhook::OtelExporterEncoding::Json,
+            auth_kind: OtelAuthKind::None,
+            auth_options: None,
+            credential_secret_id: None,
+            headers: bad_headers,
+            secret_headers: BTreeMap::new(),
+            sample_percent: 100.0,
+            enabled: true,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let err = outbound
+            .send_otlp_trace(&exporter, None, &serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("forbidden hop-by-hop"));
+
+        // Verify port-scoped SSRF allowlist works cleanly for OTLP and webhook delivery
+        let server_url = url::Url::parse(&server.uri()).unwrap();
+        let port = server_url.port().unwrap();
+        let port_scoped_ssrf =
+            SsrfPolicy::parse_allowlist(&format!("127.0.0.1:{port}"), false).unwrap();
+        let scoped_outbound = HttpOutboundDeliveryAdapter::new(port_scoped_ssrf).unwrap();
+        Mock::given(method("POST"))
+            .and(path("/v1/traces"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&server)
+            .await;
+        let mut good_exporter = exporter;
+        good_exporter.headers.clear();
+        let status = scoped_outbound
+            .send_otlp_trace(&good_exporter, None, &serde_json::json!({"spans": []}))
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
     }
 }

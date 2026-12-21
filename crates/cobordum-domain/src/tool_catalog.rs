@@ -111,7 +111,7 @@ pub fn builtin_tool_catalog() -> Vec<ToolCatalogEntry> {
             "type": "object", "required": ["agent", "task"], "properties": {"agent": {"type": "string"}, "task": {"type": "string"}, "name": {"type": "string"}}
         })),
         entry("read_agent", "Read turns and events from a subagent or peer agent.", true, false, Capability::SubagentControl, serde_json::json!({
-            "type": "object", "required": ["agent_id"], "properties": {"agent_id": {"type": "string"}, "turn_id": {"type": "string"}, "limit": {"type": "integer"}}
+            "type": "object", "required": ["agent_id"], "properties": {"agent_id": {"type": "string"}, "turn_id": {"type": "string"}, "limit": {"type": "integer"}, "wait_ms": {"type": "integer", "minimum": 0, "maximum": 30000}}
         })),
         entry("send_agent_message", "Send a message to a subagent or peer agent.", true, false, Capability::SubagentControl, serde_json::json!({
             "type": "object", "required": ["agent_id", "message"], "properties": {"agent_id": {"type": "string"}, "message": {"type": "string"}}
@@ -183,6 +183,7 @@ pub fn capability_for_tool(name: &str) -> Capability {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -190,5 +191,10 @@ mod tests {
     fn contains_all_33_builtin_tools() {
         let cat = builtin_tool_catalog();
         assert_eq!(cat.len(), 33);
+        let read_agent = cat.iter().find(|t| t.name == "read_agent").unwrap();
+        assert_eq!(
+            read_agent.input_schema["properties"]["wait_ms"],
+            serde_json::json!({"type": "integer", "minimum": 0, "maximum": 30000})
+        );
     }
 }

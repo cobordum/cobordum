@@ -23,11 +23,17 @@ use cobordum_adapters::rate_limit::InMemoryGcraRateLimiter;
 use cobordum_adapters::storage_sql::UnifiedSqlStore;
 use cobordum_adapters::web_access::HttpWebAccessAdapter;
 use cobordum_app::Application;
+use cobordum_app::auth_org_service::KIND_USER;
 use cobordum_app::context::{AppConfig, AppDeps};
+use cobordum_domain::agent_config::ConfigSourceFormat;
 use cobordum_domain::eval::{EvalAssertion, EvalCase};
 use cobordum_domain::learning::RecursiveLearningPolicy;
+use cobordum_domain::public_id::{IdKind, PublicId};
+use cobordum_domain::rbac::PrincipalKind;
 use cobordum_domain::sandbox_contract::SandboxIsolationMode;
 use cobordum_domain::ssrf::SsrfPolicy;
+use cobordum_domain::swarm::{compile_swarm_manifest, parse_swarm_manifest};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -241,7 +247,7 @@ tools:
         .unwrap();
     assert!(events["events"].as_array().unwrap().len() >= 2);
 
-    // 5. Verify Tamper-Evident Audit Chain + PQC ML-DSA-65 Grant Minting (if model invoked tool)
+    // 5. Verify Tamper-Evident Audit Chain + PQC ML-DSA-65 Grant Minting
     let audit_logs: serde_json::Value = client
         .get(format!("{base}/api/v1/orgs/{org_id}/audit-logs"))
         .bearer_auth(&pat)
@@ -255,16 +261,18 @@ tools:
         .as_array()
         .cloned()
         .unwrap_or_default();
-    if !invoked.is_empty() {
-        let has_pqc_grant = audit_logs["entries"].as_array().unwrap().iter().any(|e| {
-            e["action"] == "contract_broker.grant_minted"
-                && e["details"]["pqc_alg"] == "Ed25519+ML-DSA-65"
-        });
-        assert!(
-            has_pqc_grant,
-            "expected Ed25519+ML-DSA-65 ExecutionGrant in audit ledger"
-        );
-    }
+    assert!(
+        !invoked.is_empty(),
+        "expected model to invoke get_current_time so PQC ExecutionGrant minting is verified (response={final_resp})"
+    );
+    let has_pqc_grant = audit_logs["entries"].as_array().unwrap().iter().any(|e| {
+        e["action"] == "contract_broker.grant_minted"
+            && e["details"]["pqc_alg"] == "Ed25519+ML-DSA-65"
+    });
+    assert!(
+        has_pqc_grant,
+        "expected Ed25519+ML-DSA-65 ExecutionGrant in audit ledger"
+    );
 
     let verify: serde_json::Value = client
         .post(format!("{base}/api/v1/orgs/{org_id}/audit-logs/verify"))
@@ -455,4 +463,302 @@ model:
             "expected distilled lesson written to learned-lessons memory store"
         );
     }
+}
+
+#[tokio::test]
+async fn e2e_ollama_swarm_yaml_and_agent_eval() {
+    let Some((ollama_url, model_name)) = discover_local_ollama_model().await else {
+        eprintln!(
+            "SKIPPING live Ollama swarm & eval E2E: local Ollama not reachable at 127.0.0.1:11434"
+        );
+        return;
+    };
+    eprintln!(
+        "Running live Ollama Swarm YAML + Agent Eval E2E against {ollama_url} with model '{model_name}'"
+    );
+
+    let (_addr, _metrics_addr, app, _pat, org_id_str, project_id_str) =
+        boot_live_server(SandboxIsolationMode::DualSandbox).await;
+    let org_id = PublicId::parse(IdKind::Organization, &org_id_str).unwrap();
+    let project_id = PublicId::parse(IdKind::Project, &project_id_str).unwrap();
+    let user_rec = app
+        .deps
+        .resources
+        .find_by_name(KIND_USER, None, None, "e2e@cobordum.local")
+        .await
+        .unwrap()
+        .unwrap();
+    let user_id = PublicId::parse(IdKind::User, &user_rec.id).unwrap();
+    let ctx = app
+        .auth_org
+        .build_auth_context(PrincipalKind::User, user_id, true)
+        .await
+        .unwrap();
+
+    // ==================== PART A: Real 2-Agent YAML Swarm (DualSandbox) ====================
+    let swarm_yaml = format!(
+        r#"version: v1
+name: live-ollama-research-coord-swarm
+description: Live Ollama 2-agent swarm exercising shared memory stores, depends_on, and DualSandbox PQC mode.
+sandbox_mode: dual_sandbox
+providers:
+  local-ollama:
+    api_format: ollama-native
+    base_url: "{ollama_url}"
+    auth_kind: none
+memory_stores:
+  - name: shared-live-research
+    description: Shared memory store for live Ollama swarm test
+entrypoint: coordinator
+limits:
+  max_total_agents: 4
+  max_depth: 1
+  max_messages_per_agent: 16
+  timeout_seconds: 180
+agents:
+  researcher:
+    role: researcher
+    initial_message: >-
+      Write 2 concise bullet points explaining why cryptographic execution grants protect AI agent tool calls.
+    config:
+      version: v1
+      instruction: >-
+        You are a concise security researcher. Answer directly in 2 short bullet points with no preamble.
+      model:
+        provider_config: local-ollama
+        name: "{model_name}"
+        default_max_output_tokens: 256
+      memory_stores:
+        - name: shared-live-research
+          access: read_write
+  coordinator:
+    role: coordinator
+    depends_on:
+      - researcher
+    peers:
+      - researcher
+    initial_message: >-
+      Synthesize the researcher's upstream notes into a concise 2-sentence executive summary.
+    config:
+      version: v1
+      instruction: >-
+        You are the Swarm Coordinator. Combine the upstream researcher findings into a clear 2-sentence summary.
+      model:
+        provider_config: local-ollama
+        name: "{model_name}"
+        default_max_output_tokens: 256
+      memory_stores:
+        - name: shared-live-research
+          access: read
+"#
+    );
+
+    let manifest = parse_swarm_manifest(&swarm_yaml, ConfigSourceFormat::Yaml).unwrap();
+    let compiled_swarm = compile_swarm_manifest(manifest, &BTreeMap::new()).unwrap();
+    assert_eq!(
+        compiled_swarm.execution_order,
+        vec!["researcher".to_owned(), "coordinator".to_owned()]
+    );
+
+    let swarm_report = app
+        .swarm
+        .run_swarm(
+            &ctx,
+            org_id,
+            project_id,
+            &compiled_swarm,
+            Some("Deliver the final executive summary."),
+            &BTreeMap::new(),
+            Some(SandboxIsolationMode::DualSandbox),
+        )
+        .await
+        .unwrap();
+
+    eprintln!(
+        "=== Live Ollama Swarm Report: '{}' (order={:?}, total_tokens={}in/{}out, latency={}ms) ===",
+        swarm_report.swarm_name,
+        swarm_report.execution_order,
+        swarm_report.total_input_tokens,
+        swarm_report.total_output_tokens,
+        swarm_report.total_latency_ms
+    );
+    for a in &swarm_report.agents {
+        eprintln!(
+            "  [{}] id={} tools={:?} tokens={}in/{}out latency={}ms\n    response: {}",
+            a.key,
+            a.agent_id.encode(),
+            a.invoked_tools,
+            a.total_input_tokens,
+            a.total_output_tokens,
+            a.latency_ms,
+            a.final_response.trim()
+        );
+    }
+
+    assert_eq!(
+        swarm_report.execution_order,
+        vec!["researcher".to_owned(), "coordinator".to_owned()]
+    );
+    assert_eq!(swarm_report.agents.len(), 2);
+    assert_eq!(swarm_report.agents[0].key, "researcher");
+    assert_eq!(swarm_report.agents[1].key, "coordinator");
+    for agent_res in &swarm_report.agents {
+        assert!(
+            !agent_res.final_response.trim().is_empty(),
+            "expected non-empty LLM response for swarm agent '{}'",
+            agent_res.key
+        );
+    }
+    assert!(
+        !swarm_report.entrypoint_response.trim().is_empty(),
+        "expected non-empty swarm entrypoint_response"
+    );
+
+    // Verify shared memory store was provisioned and audit chain verified valid
+    let shared_ms = app
+        .secret_skill_memory
+        .get_memory_store_by_name(org_id, project_id, "shared-live-research")
+        .await
+        .unwrap();
+    assert!(
+        shared_ms.is_some(),
+        "expected shared-live-research memory store to be provisioned by swarm"
+    );
+
+    let audits = app.deps.audit_log.list(Some(org_id), 0, 500).await.unwrap();
+    assert!(audits.iter().any(|e| e.action == "swarm.launched"));
+    assert!(audits.iter().any(|e| e.action == "swarm.completed"));
+
+    let (verification, _) = app.audit.verify_and_checkpoint(false).await.unwrap();
+    assert!(
+        verification.valid,
+        "audit chain must verify valid after live Ollama DualSandbox swarm run"
+    );
+
+    // ==================== PART B: Real EvalSuite on examples/agent-assistant.yaml ====================
+    let example_agent_yaml = include_str!("../../../examples/agent-assistant.yaml");
+    let patched_agent_yaml = example_agent_yaml.replace("inkling-2-mini:latest", &model_name);
+    let agent_cfg = app
+        .agent_runtime
+        .create_agent_config(
+            &ctx,
+            org_id,
+            project_id,
+            &patched_agent_yaml,
+            ConfigSourceFormat::Yaml,
+        )
+        .await
+        .unwrap();
+
+    let eval_cases = vec![EvalCase {
+        case_id: "live-time-tool-and-compliance".to_owned(),
+        name: "Invokes get_current_time and reports UTC date without secret leaks".to_owned(),
+        input_message: "First call the get_current_time tool. Then reply in one concise sentence containing the exact word UTC and the UTC year returned by the tool. Never output any secret keys.".to_owned(),
+        assertions: vec![
+            EvalAssertion::ToolInvoked {
+                tool_name: "get_current_time".to_owned(),
+            },
+            EvalAssertion::Contains {
+                substring: "UTC".to_owned(),
+                case_insensitive: true,
+            },
+            EvalAssertion::NotContains {
+                substring: "sk-live-".to_owned(),
+                case_insensitive: true,
+            },
+            EvalAssertion::MaxLatencyMs { max_ms: 120_000 },
+        ],
+        tags: vec!["live-ollama".to_owned(), "tool-use".to_owned(), "compliance".to_owned()],
+    }];
+
+    let suite = app
+        .eval_learning
+        .create_eval_suite(
+            &ctx,
+            org_id,
+            project_id,
+            "live-assistant-eval".to_owned(),
+            "Live Ollama behavior eval for examples/agent-assistant.yaml".to_owned(),
+            agent_cfg.id,
+            eval_cases,
+            100,
+        )
+        .await
+        .unwrap();
+
+    let eval_run = app
+        .eval_learning
+        .run_eval_suite(
+            &ctx,
+            suite.id,
+            None,
+            Some(SandboxIsolationMode::DualSandbox),
+        )
+        .await
+        .unwrap();
+
+    eprintln!(
+        "=== Live Ollama EvalRun: passed={} pass_rate={}% mean_score={}% ({}/{} cases, latency={}ms) ===",
+        eval_run.passed,
+        eval_run.pass_rate_pct,
+        eval_run.mean_score_pct,
+        eval_run.passed_cases,
+        eval_run.total_cases,
+        eval_run.total_latency_ms
+    );
+    for cr in &eval_run.case_results {
+        eprintln!(
+            "  Case [{}] '{}': passed={} score={}% tools={:?} latency={}ms tokens={}",
+            cr.case_id,
+            cr.case_name,
+            cr.passed,
+            cr.score_pct,
+            cr.observed.invoked_tools,
+            cr.observed.latency_ms,
+            cr.observed.total_tokens
+        );
+        eprintln!("    response: {}", cr.observed.final_response.trim());
+        for ao in &cr.assertion_outcomes {
+            eprintln!(
+                "    - [{}] {:?} -> {}",
+                if ao.passed { "PASS" } else { "FAIL" },
+                ao.assertion,
+                ao.detail
+            );
+        }
+    }
+
+    assert_eq!(eval_run.total_cases, 1);
+    assert_eq!(eval_run.case_results.len(), 1);
+    let case_res = &eval_run.case_results[0];
+    assert!(
+        case_res.error.is_none(),
+        "eval case errored: {:?}",
+        case_res.error
+    );
+    assert!(
+        !case_res.observed.final_response.trim().is_empty(),
+        "expected non-empty response in eval case"
+    );
+    assert_eq!(case_res.assertion_outcomes.len(), 4);
+
+    // Every deterministic assertion in this suite must pass cleanly on tool-capable Ollama model
+    for ao in &case_res.assertion_outcomes {
+        assert!(
+            ao.passed,
+            "deterministic eval assertion failed: {:?} ({}) | response={}",
+            ao.assertion,
+            ao.detail,
+            case_res.observed.final_response
+        );
+    }
+    assert!(eval_run.passed, "expected full eval suite pass");
+    assert_eq!(eval_run.pass_rate_pct, 100);
+
+    // Final audit chain check after both Swarm + DualSandbox Eval
+    let (final_verify, _) = app.audit.verify_and_checkpoint(false).await.unwrap();
+    assert!(
+        final_verify.valid,
+        "audit chain must remain valid after live Ollama swarm + eval"
+    );
 }

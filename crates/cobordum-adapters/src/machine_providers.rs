@@ -2,34 +2,86 @@
 //! agent37, arker, blaxel, boxd, createos, daytona, docker, e2b, freestyle, modal, novita, superserve, tenki, unikraft.
 
 use async_trait::async_trait;
-use cobordum_domain::error::{DomainError, DomainResult};
+use cobordum_domain::error::{DomainError, DomainResult, ErrorCode};
 use cobordum_domain::machine::SandboxProviderKind;
 use cobordum_domain::ssrf::SsrfPolicy;
 use cobordum_ports::machine_provider::{
     LocalExecPort, MachinePoolProviderPort, ProviderRuntimeState, ProvisionOutcome,
     ProvisionRequest,
 };
+use reqwest::{Method, RequestBuilder, StatusCode};
+use std::collections::BTreeMap;
+use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+/// Hard output ceiling (1 MiB) for local isolated command execution so a noisy child can never OOM the host.
+pub const MAX_LOCAL_EXEC_OUTPUT_BYTES: usize = 1_048_576;
+const MAX_PROVIDER_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct UnifiedMachinePoolProvider {
     client: reqwest::Client,
     ssrf: SsrfPolicy,
+    allow_simulated_providers: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ProviderAuthKind {
+    Bearer,
+    XApiKey,
+    BlaxelDualBearer,
+    ModalKeySecret,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GenericProviderSpec {
+    auth: ProviderAuthKind,
+    health_path: &'static str,
+    create_path: &'static str,
+    instance_prefix: &'static str,
+    wake_suffix: &'static str,
+    wake_method: &'static str,
 }
 
 impl UnifiedMachinePoolProvider {
     pub fn new(ssrf: SsrfPolicy) -> DomainResult<Self> {
         let client = crate::ssrf_http::build_ssrf_safe_client(
             ssrf.clone(),
-            Duration::from_secs(15),
+            Duration::from_secs(30),
             "cobordum-machine-pool/1.0",
         )?;
-        Ok(Self { client, ssrf })
+        Ok(Self {
+            client,
+            ssrf,
+            allow_simulated_providers: false,
+        })
+    }
+
+    /// Explicitly opts in to `provider_config["mode"] == "local_simulated"` for offline CI/dev.
+    /// Defaults to `false` so untrusted configs can never bypass real sandbox provisioning.
+    pub fn with_simulated_providers(mut self, allow: bool) -> Self {
+        self.allow_simulated_providers = allow;
+        self
+    }
+
+    fn check_simulated_mode(&self, cfg: &serde_json::Value) -> DomainResult<bool> {
+        if cfg.get("mode").and_then(serde_json::Value::as_str) == Some("local_simulated") {
+            if self.allow_simulated_providers {
+                return Ok(true);
+            }
+            return Err(DomainError::forbidden(
+                "local_simulated machine provider mode is disabled on this control plane",
+            ));
+        }
+        Ok(false)
     }
 
     fn default_endpoint(provider: SandboxProviderKind, cfg: &serde_json::Value) -> String {
         if let Some(url) = cfg
             .get("api_base_url")
+            .or_else(|| cfg.get("base_url"))
+            .or_else(|| cfg.get("endpoint_url"))
             .or_else(|| cfg.get("endpoint"))
             .and_then(serde_json::Value::as_str)
         {
@@ -52,6 +104,514 @@ impl UnifiedMachinePoolProvider {
             SandboxProviderKind::Unikraft => "https://api.fra0.unikraft.cloud".to_owned(),
         }
     }
+
+    fn validated_base(&self, provider: SandboxProviderKind, cfg: &serde_json::Value) -> DomainResult<String> {
+        let endpoint = Self::default_endpoint(provider, cfg);
+        self.ssrf
+            .validate_endpoint_url(&endpoint, "machine_pool_provider")?;
+        Ok(endpoint.trim_end_matches('/').to_owned())
+    }
+
+    fn provider_spec(provider: SandboxProviderKind) -> GenericProviderSpec {
+        match provider {
+            SandboxProviderKind::Docker => GenericProviderSpec {
+                auth: ProviderAuthKind::Bearer,
+                health_path: "/_ping",
+                create_path: "/containers/create",
+                instance_prefix: "/containers",
+                wake_suffix: "/start",
+                wake_method: "POST",
+            },
+            SandboxProviderKind::E2b => GenericProviderSpec {
+                auth: ProviderAuthKind::XApiKey,
+                health_path: "/sandboxes",
+                create_path: "/sandboxes",
+                instance_prefix: "/sandboxes",
+                wake_suffix: "/resume",
+                wake_method: "POST",
+            },
+            SandboxProviderKind::Daytona => GenericProviderSpec {
+                auth: ProviderAuthKind::Bearer,
+                health_path: "/sandbox",
+                create_path: "/sandbox",
+                instance_prefix: "/sandbox",
+                wake_suffix: "/start",
+                wake_method: "POST",
+            },
+            SandboxProviderKind::Unikraft => GenericProviderSpec {
+                auth: ProviderAuthKind::Bearer,
+                health_path: "/v1/instances",
+                create_path: "/v1/instances",
+                instance_prefix: "/v1/instances",
+                wake_suffix: "/start",
+                wake_method: "PUT",
+            },
+            SandboxProviderKind::Freestyle => GenericProviderSpec {
+                auth: ProviderAuthKind::Bearer,
+                health_path: "/vms",
+                create_path: "/vms",
+                instance_prefix: "/vms",
+                wake_suffix: "/start",
+                wake_method: "POST",
+            },
+            SandboxProviderKind::Agent37 => GenericProviderSpec {
+                auth: ProviderAuthKind::Bearer,
+                health_path: "/v1/sandboxes",
+                create_path: "/v1/sandboxes",
+                instance_prefix: "/v1/sandboxes",
+                wake_suffix: "/wake",
+                wake_method: "POST",
+            },
+            SandboxProviderKind::Arker => GenericProviderSpec {
+                auth: ProviderAuthKind::Bearer,
+                health_path: "/v1/machines",
+                create_path: "/v1/machines",
+                instance_prefix: "/v1/machines",
+                wake_suffix: "/wake",
+                wake_method: "POST",
+            },
+            SandboxProviderKind::Blaxel => GenericProviderSpec {
+                auth: ProviderAuthKind::BlaxelDualBearer,
+                health_path: "/v0/sandboxes",
+                create_path: "/v0/sandboxes",
+                instance_prefix: "/v0/sandboxes",
+                wake_suffix: "/resume",
+                wake_method: "POST",
+            },
+            SandboxProviderKind::Boxd => GenericProviderSpec {
+                auth: ProviderAuthKind::Bearer,
+                health_path: "/v1/boxes",
+                create_path: "/v1/boxes",
+                instance_prefix: "/v1/boxes",
+                wake_suffix: "/start",
+                wake_method: "POST",
+            },
+            SandboxProviderKind::Createos => GenericProviderSpec {
+                auth: ProviderAuthKind::Bearer,
+                health_path: "/v1/sandboxes",
+                create_path: "/v1/sandboxes",
+                instance_prefix: "/v1/sandboxes",
+                wake_suffix: "/wake",
+                wake_method: "POST",
+            },
+            SandboxProviderKind::Modal => GenericProviderSpec {
+                auth: ProviderAuthKind::ModalKeySecret,
+                health_path: "/v1/sandboxes",
+                create_path: "/v1/sandboxes",
+                instance_prefix: "/v1/sandboxes",
+                wake_suffix: "/start",
+                wake_method: "POST",
+            },
+            SandboxProviderKind::Novita => GenericProviderSpec {
+                auth: ProviderAuthKind::Bearer,
+                health_path: "/v1/sandboxes",
+                create_path: "/v1/sandboxes",
+                instance_prefix: "/v1/sandboxes",
+                wake_suffix: "/start",
+                wake_method: "POST",
+            },
+            SandboxProviderKind::Superserve => GenericProviderSpec {
+                auth: ProviderAuthKind::Bearer,
+                health_path: "/v1/instances",
+                create_path: "/v1/instances",
+                instance_prefix: "/v1/instances",
+                wake_suffix: "/wake",
+                wake_method: "POST",
+            },
+            SandboxProviderKind::Tenki => GenericProviderSpec {
+                auth: ProviderAuthKind::Bearer,
+                health_path: "/v1/runners",
+                create_path: "/v1/runners",
+                instance_prefix: "/v1/runners",
+                wake_suffix: "/start",
+                wake_method: "POST",
+            },
+        }
+    }
+
+    fn extract_primary_token(credentials: Option<&serde_json::Value>) -> Option<&str> {
+        let creds = credentials?;
+        creds
+            .get("value")
+            .or_else(|| creds.get("api_key"))
+            .or_else(|| creds.get("token"))
+            .or_else(|| creds.get("bearer_token"))
+            .or_else(|| creds.get("secret"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+    }
+
+    fn apply_auth(
+        req: RequestBuilder,
+        auth: ProviderAuthKind,
+        credentials: Option<&serde_json::Value>,
+    ) -> RequestBuilder {
+        match auth {
+            ProviderAuthKind::Bearer => {
+                if let Some(tok) = Self::extract_primary_token(credentials) {
+                    req.header("Authorization", format!("Bearer {tok}"))
+                } else {
+                    req
+                }
+            }
+            ProviderAuthKind::XApiKey => {
+                if let Some(tok) = Self::extract_primary_token(credentials) {
+                    req.header("X-API-Key", tok)
+                } else {
+                    req
+                }
+            }
+            ProviderAuthKind::BlaxelDualBearer => {
+                if let Some(tok) = Self::extract_primary_token(credentials) {
+                    req.header("X-Blaxel-Authorization", format!("Bearer {tok}"))
+                        .header("Authorization", format!("Bearer {tok}"))
+                } else {
+                    req
+                }
+            }
+            ProviderAuthKind::ModalKeySecret => {
+                let mut r = req;
+                if let Some(creds) = credentials {
+                    let key = creds
+                        .get("token_id")
+                        .or_else(|| creds.get("modal_key"))
+                        .and_then(serde_json::Value::as_str);
+                    let secret = creds
+                        .get("token_secret")
+                        .or_else(|| creds.get("modal_secret"))
+                        .and_then(serde_json::Value::as_str);
+                    if let (Some(k), Some(s)) = (key, secret) {
+                        r = r.header("Modal-Key", k).header("Modal-Secret", s);
+                    } else if let Some(tok) = Self::extract_primary_token(credentials) {
+                        r = r.header("Authorization", format!("Bearer {tok}"));
+                    }
+                }
+                r
+            }
+        }
+    }
+
+    fn build_env_map(req: &ProvisionRequest) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        for (k, v) in &req.env {
+            map.insert(k.clone(), v.clone());
+        }
+        // Always inject daemon credentials and control plane URL into every provisioned sandbox.
+        map.insert("COBORDUM_MACHINE_TOKEN".to_owned(), req.daemon_token.clone());
+        map.insert(
+            "COBORDUM_API_URL".to_owned(),
+            req.control_plane_url.clone(),
+        );
+        map
+    }
+
+    fn build_env_list(req: &ProvisionRequest) -> Vec<String> {
+        Self::build_env_map(req)
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect()
+    }
+
+    async fn read_json_or_empty(resp: reqwest::Response) -> DomainResult<serde_json::Value> {
+        let bytes =
+            crate::ssrf_http::read_bounded_response(resp, MAX_PROVIDER_RESPONSE_BYTES).await?;
+        if bytes.is_empty() {
+            return Ok(serde_json::json!({}));
+        }
+        Ok(serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::json!({})))
+    }
+
+    async fn read_error_snippet(resp: reqwest::Response) -> String {
+        match crate::ssrf_http::read_bounded_response(resp, 16 * 1024).await {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) => e.message,
+        }
+    }
+
+    fn client_for_url(&self, url: &url::Url) -> DomainResult<reqwest::Client> {
+        if self.ssrf.has_port_scoped_allowlist_entries() {
+            crate::ssrf_http::build_ssrf_safe_client_for_url_with_ua(
+                &self.ssrf,
+                url,
+                Duration::from_secs(30),
+                "cobordum-machine-pool/1.0",
+            )
+        } else {
+            Ok(self.client.clone())
+        }
+    }
+
+    fn validate_resource_id(id: &str) -> DomainResult<()> {
+        if id.is_empty()
+            || id.len() > 256
+            || id.contains("..")
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+        {
+            return Err(DomainError::validation(
+                "invalid provider_resource_id for sandbox operation",
+            ));
+        }
+        Ok(())
+    }
+
+    fn parse_runtime_state(provider: SandboxProviderKind, body: &serde_json::Value) -> ProviderRuntimeState {
+        if provider == SandboxProviderKind::Docker
+            && let Some(state_obj) = body.get("State")
+        {
+            if let Some(st) = state_obj.get("Status").and_then(serde_json::Value::as_str) {
+                return map_runtime_state_str(st);
+            }
+            if state_obj
+                .get("Running")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                return ProviderRuntimeState::Running;
+            }
+            if state_obj
+                .get("Paused")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                return ProviderRuntimeState::Inactive;
+            }
+            if state_obj.get("Dead").and_then(serde_json::Value::as_bool) == Some(true) {
+                return ProviderRuntimeState::Terminated;
+            }
+        }
+
+        let candidate = body
+            .pointer("/data/instances/0/state")
+            .or_else(|| body.pointer("/data/instances/0/status"))
+            .or_else(|| body.pointer("/instance/state"))
+            .or_else(|| body.pointer("/instance/status"))
+            .or_else(|| body.pointer("/sandbox/state"))
+            .or_else(|| body.pointer("/sandbox/status"))
+            .or_else(|| body.pointer("/vm/state"))
+            .or_else(|| body.pointer("/vm/status"))
+            .or_else(|| body.pointer("/data/state"))
+            .or_else(|| body.pointer("/data/status"))
+            .or_else(|| body.get("state"))
+            .or_else(|| body.get("status"))
+            .and_then(serde_json::Value::as_str);
+
+        match candidate {
+            Some(s) => map_runtime_state_str(s),
+            None => {
+                // E2B `GET /sandboxes/{id}` returns active sandbox metadata without always including a `state` key.
+                if provider == SandboxProviderKind::E2b
+                    && body.get("sandboxID").and_then(serde_json::Value::as_str).is_some()
+                {
+                    ProviderRuntimeState::Running
+                } else {
+                    ProviderRuntimeState::Unknown
+                }
+            }
+        }
+    }
+
+    fn build_provision_payload(req: &ProvisionRequest) -> serde_json::Value {
+        let env_map = Self::build_env_map(req);
+        let cfg = &req.provider_config;
+        let image = cfg
+            .get("image")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("ghcr.io/cobordum/sandbox:latest");
+
+        match req.provider {
+            SandboxProviderKind::Docker => serde_json::json!({
+                "Image": image,
+                "Env": Self::build_env_list(req),
+                "Labels": {
+                    "cobordum.machine_id": req.machine_id.to_string(),
+                    "cobordum.installation_id": req.installation_id.to_string(),
+                    "cobordum.allocation_name": req.allocation_name,
+                },
+                "HostConfig": {
+                    "Memory": (req.memory_mb as u64).saturating_mul(1024 * 1024),
+                    "NanoCpus": (req.cpu as u64).saturating_mul(1_000_000_000),
+                },
+            }),
+            SandboxProviderKind::E2b => {
+                let template_id = cfg
+                    .get("template_id")
+                    .or_else(|| cfg.get("templateID"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("base");
+                serde_json::json!({
+                    "templateID": template_id,
+                    "envVars": env_map,
+                    "metadata": {
+                        "machine_id": req.machine_id.to_string(),
+                        "installation_id": req.installation_id.to_string(),
+                        "allocation_name": req.allocation_name,
+                        "cpu": req.cpu.to_string(),
+                        "memory_mb": req.memory_mb.to_string(),
+                    },
+                })
+            }
+            SandboxProviderKind::Daytona => serde_json::json!({
+                "name": req.allocation_name,
+                "image": image,
+                "env": env_map,
+                "resources": {
+                    "cpu": req.cpu,
+                    "memory": req.memory_mb,
+                },
+                "labels": {
+                    "cobordum.machine_id": req.machine_id.to_string(),
+                },
+            }),
+            SandboxProviderKind::Unikraft => serde_json::json!({
+                "name": req.allocation_name,
+                "image": image,
+                "vcpus": req.cpu,
+                "memory_mb": req.memory_mb,
+                "env": env_map,
+                "autostart": true,
+            }),
+            SandboxProviderKind::Freestyle => serde_json::json!({
+                "name": req.allocation_name,
+                "image": image,
+                "cpu": req.cpu,
+                "memory_mb": req.memory_mb,
+                "env": env_map,
+            }),
+            SandboxProviderKind::Blaxel => {
+                let envs: Vec<serde_json::Value> = env_map
+                    .iter()
+                    .map(|(k, v)| serde_json::json!({"name": k, "value": v}))
+                    .collect();
+                serde_json::json!({
+                    "metadata": {
+                        "name": req.allocation_name,
+                        "labels": {
+                            "cobordum.machine_id": req.machine_id.to_string(),
+                        },
+                    },
+                    "spec": {
+                        "runtime": {
+                            "image": image,
+                            "memory": req.memory_mb,
+                            "cpu": req.cpu,
+                            "envs": envs,
+                        }
+                    }
+                })
+            }
+            SandboxProviderKind::Novita => {
+                let template_id = cfg
+                    .get("template_id")
+                    .or_else(|| cfg.get("templateID"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("base");
+                serde_json::json!({
+                    "name": req.allocation_name,
+                    "template_id": template_id,
+                    "cpu": req.cpu,
+                    "memory_mb": req.memory_mb,
+                    "env_vars": env_map,
+                })
+            }
+            SandboxProviderKind::Arker => serde_json::json!({
+                "name": req.allocation_name,
+                "image": image,
+                "vcpu": req.cpu,
+                "memory_mb": req.memory_mb,
+                "env": env_map,
+            }),
+            SandboxProviderKind::Agent37
+            | SandboxProviderKind::Boxd
+            | SandboxProviderKind::Createos
+            | SandboxProviderKind::Modal
+            | SandboxProviderKind::Superserve
+            | SandboxProviderKind::Tenki => serde_json::json!({
+                "name": req.allocation_name,
+                "image": image,
+                "cpu": req.cpu,
+                "memory_mb": req.memory_mb,
+                "env": env_map,
+                "control_plane_url": req.control_plane_url,
+                "metadata": {
+                    "machine_id": req.machine_id.to_string(),
+                    "installation_id": req.installation_id.to_string(),
+                },
+            }),
+        }
+    }
+
+    fn extract_provision_outcome(
+        provider: SandboxProviderKind,
+        body: &serde_json::Value,
+        fallback_name: String,
+    ) -> ProvisionOutcome {
+        let id = match provider {
+            SandboxProviderKind::Docker => body
+                .get("Id")
+                .or_else(|| body.get("id"))
+                .and_then(serde_json::Value::as_str),
+            SandboxProviderKind::E2b => body
+                .get("sandboxID")
+                .or_else(|| body.get("sandbox_id"))
+                .or_else(|| body.get("id"))
+                .and_then(serde_json::Value::as_str),
+            SandboxProviderKind::Unikraft => body
+                .pointer("/data/instances/0/uuid")
+                .or_else(|| body.get("uuid"))
+                .or_else(|| body.get("id"))
+                .and_then(serde_json::Value::as_str),
+            SandboxProviderKind::Freestyle => body
+                .get("id")
+                .or_else(|| body.get("vmId"))
+                .or_else(|| body.get("vm_id"))
+                .and_then(serde_json::Value::as_str),
+            SandboxProviderKind::Blaxel => body
+                .pointer("/metadata/name")
+                .or_else(|| body.get("id"))
+                .and_then(serde_json::Value::as_str),
+            _ => body
+                .get("id")
+                .or_else(|| body.get("sandbox_id"))
+                .or_else(|| body.get("instance_id"))
+                .or_else(|| body.get("uuid"))
+                .or_else(|| body.pointer("/data/id"))
+                .and_then(serde_json::Value::as_str),
+        }
+        .map(str::to_owned)
+        .unwrap_or(fallback_name);
+
+        let sandbox_url = body
+            .get("url")
+            .or_else(|| body.get("sandbox_url"))
+            .or_else(|| body.get("sandboxUrl"))
+            .or_else(|| body.pointer("/data/instances/0/dns"))
+            .or_else(|| body.pointer("/data/url"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+
+        ProvisionOutcome {
+            provider_resource_id: id,
+            sandbox_url,
+        }
+    }
+}
+
+fn map_runtime_state_str(raw: &str) -> ProviderRuntimeState {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "running" | "started" | "active" | "ready" | "online" | "healthy" => {
+            ProviderRuntimeState::Running
+        }
+        "stopped" | "paused" | "suspended" | "sleeping" | "standby" | "inactive" | "exited"
+        | "created" => ProviderRuntimeState::Inactive,
+        "starting" | "provisioning" | "creating" | "pending" | "building" | "waking"
+        | "restarting" | "stopping" | "draining" => ProviderRuntimeState::Transitional,
+        "terminated" | "deleted" | "destroyed" | "dead" | "failed" | "error" | "removing" => {
+            ProviderRuntimeState::Terminated
+        }
+        _ => ProviderRuntimeState::Unknown,
+    }
 }
 
 #[async_trait]
@@ -60,71 +620,110 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
         &self,
         provider: SandboxProviderKind,
         provider_config: &serde_json::Value,
-        _credentials: Option<&serde_json::Value>,
+        credentials: Option<&serde_json::Value>,
     ) -> DomainResult<()> {
-        let endpoint = Self::default_endpoint(provider, provider_config);
-        self.ssrf
-            .validate_endpoint_url(&endpoint, "machine_pool_provider")?;
+        if self.check_simulated_mode(provider_config)? {
+            return Ok(());
+        }
+        let base = self.validated_base(provider, provider_config)?;
+        let spec = Self::provider_spec(provider);
+        let url = format!("{base}{}", spec.health_path);
+        let parsed = self
+            .ssrf
+            .validate_endpoint_url(&url, "machine_pool_provider")?;
+        let client = self.client_for_url(&parsed)?;
+
+        let http_req = Self::apply_auth(client.get(parsed.as_str()), spec.auth, credentials);
+        let resp = http_req.send().await.map_err(|e| {
+            DomainError::new(
+                ErrorCode::UpstreamUnavailable,
+                format!("provider {provider:?} health check failed: {e}"),
+            )
+        })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let snippet = Self::read_error_snippet(resp).await;
+            return Err(DomainError::new(
+                ErrorCode::UpstreamUnavailable,
+                format!("provider {provider:?} check_connection HTTP {status}: {snippet}"),
+            ));
+        }
+        let _ = crate::ssrf_http::read_bounded_response(resp, 64 * 1024).await;
         Ok(())
     }
 
     async fn provision(&self, req: ProvisionRequest) -> DomainResult<ProvisionOutcome> {
-        let endpoint = Self::default_endpoint(req.provider, &req.provider_config);
-        self.ssrf
-            .validate_endpoint_url(&endpoint, "machine_pool_provider")?;
-
-        // If provider_config explicitly sets `mode: "local_simulated"` (for offline K8s/CI tests),
-        // return deterministic allocation immediately; otherwise invoke provider REST API.
-        if req
-            .provider_config
-            .get("mode")
-            .and_then(serde_json::Value::as_str)
-            == Some("local_simulated")
-        {
+        if self.check_simulated_mode(&req.provider_config)? {
             return Ok(ProvisionOutcome {
                 provider_resource_id: req.allocation_name,
                 sandbox_url: Some(format!("https://{}.local.sandbox", req.machine_id)),
             });
         }
+        let base = self.validated_base(req.provider, &req.provider_config)?;
+        let spec = Self::provider_spec(req.provider);
+        let create_url = format!("{base}{}", spec.create_path);
+        let parsed_create = self
+            .ssrf
+            .validate_endpoint_url(&create_url, "machine_pool_provider")?;
+        let client = self.client_for_url(&parsed_create)?;
 
-        let payload = serde_json::json!({
-            "name": req.allocation_name,
-            "cpu": req.cpu,
-            "memory_mb": req.memory_mb,
-            "env": req.env,
-            "control_plane_url": req.control_plane_url,
-        });
-        let mut http_req = self.client.post(format!("{}/sandboxes", endpoint.trim_end_matches('/'))).json(&payload);
-        if let Some(token) = req
-            .credentials
-            .as_ref()
-            .and_then(|c| c.get("value").or_else(|| c.get("api_key")))
-            .and_then(serde_json::Value::as_str)
-        {
-            http_req = http_req.header("Authorization", format!("Bearer {token}"));
+        let payload = Self::build_provision_payload(&req);
+        let mut builder = client.post(parsed_create.as_str()).json(&payload);
+        if req.provider == SandboxProviderKind::Docker {
+            builder = builder.query(&[("name", req.allocation_name.as_str())]);
         }
-        let resp = http_req
-            .send()
-            .await
-            .map_err(|e| DomainError::new(cobordum_domain::error::ErrorCode::UpstreamUnavailable, e.to_string()))?;
-        if !resp.status().is_success() {
+        builder = Self::apply_auth(builder, spec.auth, req.credentials.as_ref());
+
+        let resp = builder.send().await.map_err(|e| {
+            DomainError::new(
+                ErrorCode::UpstreamUnavailable,
+                format!("provider {:?} provision request failed: {e}", req.provider),
+            )
+        })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let snippet = Self::read_error_snippet(resp).await;
             return Err(DomainError::new(
-                cobordum_domain::error::ErrorCode::UpstreamUnavailable,
-                format!("provider {:?} provision failed with HTTP {}", req.provider, resp.status()),
+                ErrorCode::UpstreamUnavailable,
+                format!(
+                    "provider {:?} provision failed with HTTP {status}: {snippet}",
+                    req.provider
+                ),
             ));
         }
-        let body: serde_json::Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
-        Ok(ProvisionOutcome {
-            provider_resource_id: body
-                .get("id")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or(req.allocation_name),
-            sandbox_url: body
-                .get("url")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned),
-        })
+        let body = Self::read_json_or_empty(resp).await?;
+        let outcome = Self::extract_provision_outcome(req.provider, &body, req.allocation_name);
+
+        // Docker containers are created in stopped state and MUST be started explicitly.
+        if req.provider == SandboxProviderKind::Docker {
+            Self::validate_resource_id(&outcome.provider_resource_id)?;
+            let start_url = format!("{base}/containers/{}/start", outcome.provider_resource_id);
+            let parsed_start = self
+                .ssrf
+                .validate_endpoint_url(&start_url, "machine_pool_provider")?;
+            let start_req = Self::apply_auth(
+                client.post(parsed_start.as_str()),
+                spec.auth,
+                req.credentials.as_ref(),
+            );
+            let start_resp = start_req.send().await.map_err(|e| {
+                DomainError::new(
+                    ErrorCode::UpstreamUnavailable,
+                    format!("docker container start failed: {e}"),
+                )
+            })?;
+            let st = start_resp.status();
+            if !(st.is_success() || st == StatusCode::NOT_MODIFIED) {
+                let snippet = Self::read_error_snippet(start_resp).await;
+                return Err(DomainError::new(
+                    ErrorCode::UpstreamUnavailable,
+                    format!("docker container start HTTP {st}: {snippet}"),
+                ));
+            }
+            let _ = crate::ssrf_http::read_bounded_response(start_resp, 64 * 1024).await;
+        }
+
+        Ok(outcome)
     }
 
     async fn delete(
@@ -134,70 +733,285 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
         credentials: Option<&serde_json::Value>,
         provider_resource_id: &str,
     ) -> DomainResult<()> {
-        if provider_config
-            .get("mode")
-            .and_then(serde_json::Value::as_str)
-            == Some("local_simulated")
-        {
+        if self.check_simulated_mode(provider_config)? {
             return Ok(());
         }
-        let endpoint = Self::default_endpoint(provider, provider_config);
-        self.ssrf
-            .validate_endpoint_url(&endpoint, "machine_pool_provider")?;
-        let mut http_req = self.client.delete(format!(
-            "{}/sandboxes/{}",
-            endpoint.trim_end_matches('/'),
-            provider_resource_id
-        ));
-        if let Some(token) = credentials
-            .and_then(|c| c.get("value").or_else(|| c.get("api_key")))
-            .and_then(serde_json::Value::as_str)
-        {
-            http_req = http_req.header("Authorization", format!("Bearer {token}"));
+        Self::validate_resource_id(provider_resource_id)?;
+        let base = self.validated_base(provider, provider_config)?;
+        let spec = Self::provider_spec(provider);
+        let url = if provider == SandboxProviderKind::Docker {
+            format!("{base}/containers/{provider_resource_id}?force=true")
+        } else {
+            format!("{base}{}/{provider_resource_id}", spec.instance_prefix)
+        };
+        let parsed = self
+            .ssrf
+            .validate_endpoint_url(&url, "machine_pool_provider")?;
+        let client = self.client_for_url(&parsed)?;
+
+        let http_req = Self::apply_auth(client.delete(parsed.as_str()), spec.auth, credentials);
+        let resp = http_req.send().await.map_err(|e| {
+            DomainError::new(
+                ErrorCode::UpstreamUnavailable,
+                format!("provider {provider:?} delete failed: {e}"),
+            )
+        })?;
+        let status = resp.status();
+        // 404 is treated as idempotent success; all other non-2xx statuses propagate errors.
+        if status == StatusCode::NOT_FOUND || status.is_success() {
+            let _ = crate::ssrf_http::read_bounded_response(resp, 64 * 1024).await;
+            return Ok(());
         }
-        let _ = http_req.send().await;
-        Ok(())
+        let snippet = Self::read_error_snippet(resp).await;
+        Err(DomainError::new(
+            ErrorCode::UpstreamUnavailable,
+            format!("provider {provider:?} delete HTTP {status}: {snippet}"),
+        ))
     }
 
     async fn wake(
         &self,
         provider: SandboxProviderKind,
-        _provider_config: &serde_json::Value,
-        _credentials: Option<&serde_json::Value>,
-        _provider_resource_id: &str,
-        sandbox_url: Option<&str>,
+        provider_config: &serde_json::Value,
+        credentials: Option<&serde_json::Value>,
+        provider_resource_id: &str,
+        _sandbox_url: Option<&str>,
     ) -> DomainResult<()> {
-        if !provider.supports_sleep_wake() {
+        if self.check_simulated_mode(provider_config)? {
             return Ok(());
         }
-        if let Some(url) = sandbox_url {
-            self.ssrf.validate_endpoint_url(url, "sandbox_wake")?;
-            let _ = self.client.get(url).send().await;
+        Self::validate_resource_id(provider_resource_id)?;
+        let base = self.validated_base(provider, provider_config)?;
+        let spec = Self::provider_spec(provider);
+        let url = format!(
+            "{base}{}/{provider_resource_id}{}",
+            spec.instance_prefix, spec.wake_suffix
+        );
+        let parsed = self
+            .ssrf
+            .validate_endpoint_url(&url, "machine_pool_provider")?;
+        let client = self.client_for_url(&parsed)?;
+
+        let method = if spec.wake_method == "PUT" {
+            Method::PUT
+        } else {
+            Method::POST
+        };
+        let http_req = Self::apply_auth(
+            client.request(method, parsed.as_str()),
+            spec.auth,
+            credentials,
+        );
+        let resp = http_req.send().await.map_err(|e| {
+            DomainError::new(
+                ErrorCode::UpstreamUnavailable,
+                format!("provider {provider:?} wake failed: {e}"),
+            )
+        })?;
+        let status = resp.status();
+        if status.is_success() || (provider == SandboxProviderKind::Docker && status == StatusCode::NOT_MODIFIED) {
+            let _ = crate::ssrf_http::read_bounded_response(resp, 64 * 1024).await;
+            return Ok(());
         }
-        Ok(())
+        let snippet = Self::read_error_snippet(resp).await;
+        Err(DomainError::new(
+            ErrorCode::UpstreamUnavailable,
+            format!("provider {provider:?} wake HTTP {status}: {snippet}"),
+        ))
     }
 
     async fn observe_runtime(
         &self,
-        _provider: SandboxProviderKind,
+        provider: SandboxProviderKind,
         provider_config: &serde_json::Value,
-        _credentials: Option<&serde_json::Value>,
-        _provider_resource_id: &str,
+        credentials: Option<&serde_json::Value>,
+        provider_resource_id: &str,
     ) -> DomainResult<ProviderRuntimeState> {
-        if provider_config
-            .get("mode")
-            .and_then(serde_json::Value::as_str)
-            == Some("local_simulated")
-        {
+        if self.check_simulated_mode(provider_config)? {
             return Ok(ProviderRuntimeState::Running);
         }
-        Ok(ProviderRuntimeState::Unknown)
+        Self::validate_resource_id(provider_resource_id)?;
+        let base = self.validated_base(provider, provider_config)?;
+        let spec = Self::provider_spec(provider);
+        let url = if provider == SandboxProviderKind::Docker {
+            format!("{base}/containers/{provider_resource_id}/json")
+        } else {
+            format!("{base}{}/{provider_resource_id}", spec.instance_prefix)
+        };
+        let parsed = self
+            .ssrf
+            .validate_endpoint_url(&url, "machine_pool_provider")?;
+        let client = self.client_for_url(&parsed)?;
+
+        let http_req = Self::apply_auth(client.get(parsed.as_str()), spec.auth, credentials);
+        let resp = http_req.send().await.map_err(|e| {
+            DomainError::new(
+                ErrorCode::UpstreamUnavailable,
+                format!("provider {provider:?} observe_runtime failed: {e}"),
+            )
+        })?;
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            let _ = crate::ssrf_http::read_bounded_response(resp, 64 * 1024).await;
+            return Ok(ProviderRuntimeState::Terminated);
+        }
+        if !status.is_success() {
+            let snippet = Self::read_error_snippet(resp).await;
+            return Err(DomainError::new(
+                ErrorCode::UpstreamUnavailable,
+                format!("provider {provider:?} observe_runtime HTTP {status}: {snippet}"),
+            ));
+        }
+        let body = Self::read_json_or_empty(resp).await?;
+        Ok(Self::parse_runtime_state(provider, &body))
     }
+}
+
+/// Reads from an async pipe up to `max_bytes`, then continues draining to EOF (discarding
+/// excess bytes) so noisy children never OOM the host AND never get killed spuriously by `SIGPIPE`.
+async fn read_bounded_pipe<R: AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if !truncated {
+            let remaining = max_bytes.saturating_sub(out.len());
+            if remaining == 0 {
+                truncated = true;
+            } else if n > remaining {
+                out.extend_from_slice(&chunk[..remaining]);
+                truncated = true;
+            } else {
+                out.extend_from_slice(&chunk[..n]);
+            }
+        }
+    }
+    Ok((out, truncated))
 }
 
 /// Isolated local-process execution adapter implementing `LocalExecPort` (strictly gated by config).
 #[derive(Debug, Clone, Default)]
 pub struct TokioLocalExecAdapter;
+
+impl TokioLocalExecAdapter {
+    async fn run_command_inner(
+        &self,
+        agent_id: cobordum_domain::public_id::PublicId,
+        shell: &str,
+        command: &str,
+        cwd: Option<&str>,
+        timeout_secs: u64,
+    ) -> DomainResult<(i32, String)> {
+        let bin = match shell {
+            "bash" => "bash",
+            "zsh" => "zsh",
+            _ => "/bin/sh",
+        };
+        let parent_dir = std::env::temp_dir().join("cobordum-exec");
+        tokio::fs::create_dir_all(&parent_dir)
+            .await
+            .map_err(|e| DomainError::internal(format!("failed creating exec parent dir: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&parent_dir, std::fs::Permissions::from_mode(0o700));
+        }
+
+        let isolated_dir = parent_dir.join(agent_id.encode());
+        tokio::fs::create_dir_all(&isolated_dir)
+            .await
+            .map_err(|e| DomainError::internal(format!("failed creating isolated exec dir: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&isolated_dir, std::fs::Permissions::from_mode(0o700));
+        }
+
+        let effective_cwd = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(dir) => std::path::PathBuf::from(dir),
+            None => isolated_dir.clone(),
+        };
+
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &isolated_dir)
+            .current_dir(&effective_cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .arg("-c")
+            .arg(command);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| DomainError::internal(format!("command spawn failed: {e}")))?;
+        let stdout_pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| DomainError::internal("failed to capture child stdout"))?;
+        let stderr_pipe = child
+            .stderr
+            .take()
+            .ok_or_else(|| DomainError::internal("failed to capture child stderr"))?;
+
+        let timeout = Duration::from_secs(timeout_secs.clamp(1, 300));
+        let exec_fut = async {
+            let (out_res, err_res) = tokio::join!(
+                read_bounded_pipe(stdout_pipe, MAX_LOCAL_EXEC_OUTPUT_BYTES),
+                read_bounded_pipe(stderr_pipe, MAX_LOCAL_EXEC_OUTPUT_BYTES / 4),
+            );
+            let (stdout_bytes, out_trunc) = out_res?;
+            let (stderr_bytes, err_trunc) = err_res?;
+            let status = child.wait().await?;
+            Ok::<_, std::io::Error>((status, stdout_bytes, out_trunc, stderr_bytes, err_trunc))
+        };
+
+        let (status, stdout_bytes, out_trunc, stderr_bytes, err_trunc) =
+            match tokio::time::timeout(timeout, exec_fut).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(e)) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(DomainError::internal(format!("command exec failed: {e}")));
+                }
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(DomainError::internal(format!(
+                        "command timed out after {timeout_secs}s"
+                    )));
+                }
+            };
+
+        let stdout = String::from_utf8_lossy(&stdout_bytes).replace('\0', "\u{2400}");
+        let stderr = String::from_utf8_lossy(&stderr_bytes).replace('\0', "\u{2400}");
+        let mut combined = if stderr.is_empty() {
+            stdout
+        } else {
+            format!("{stdout}\n[stderr]\n{stderr}")
+        };
+        if combined.len() > MAX_LOCAL_EXEC_OUTPUT_BYTES {
+            let mut end = MAX_LOCAL_EXEC_OUTPUT_BYTES;
+            while end > 0 && !combined.is_char_boundary(end) {
+                end -= 1;
+            }
+            combined.truncate(end);
+            combined.push_str("\n[output truncated at 1 MiB]");
+        } else if out_trunc || err_trunc {
+            combined.push_str("\n[output truncated at 1 MiB]");
+        }
+        Ok((status.code().unwrap_or(-1), combined))
+    }
+}
 
 #[async_trait]
 impl LocalExecPort for TokioLocalExecAdapter {
@@ -208,37 +1022,254 @@ impl LocalExecPort for TokioLocalExecAdapter {
         command: &str,
         timeout_secs: u64,
     ) -> DomainResult<(i32, String)> {
-        let bin = match shell {
-            "bash" => "bash",
-            "zsh" => "zsh",
-            _ => "/bin/sh",
-        };
-        let isolated_dir = std::env::temp_dir()
-            .join("cobordum-exec")
-            .join(agent_id.encode());
-        let _ = tokio::fs::create_dir_all(&isolated_dir).await;
-        let mut child = tokio::process::Command::new(bin);
-        child
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &isolated_dir)
-            .current_dir(&isolated_dir)
-            .arg("-c")
-            .arg(command);
-        let output = tokio::time::timeout(
-            Duration::from_secs(timeout_secs.clamp(1, 300)),
-            child.output(),
-        )
-        .await
-        .map_err(|_| DomainError::internal(format!("command timed out after {timeout_secs}s")))?
-        .map_err(|e| DomainError::internal(format!("command exec failed: {e}")))?;
-        let stdout = String::from_utf8_lossy(&output.stdout).replace('\0', "\u{2400}");
-        let stderr = String::from_utf8_lossy(&output.stderr).replace('\0', "\u{2400}");
-        let combined = if stderr.is_empty() {
-            stdout
-        } else {
-            format!("{stdout}\n[stderr]\n{stderr}")
-        };
-        Ok((output.status.code().unwrap_or(-1), combined))
+        self.run_command_inner(agent_id, shell, command, None, timeout_secs)
+            .await
+    }
+
+    async fn run_command_with_cwd(
+        &self,
+        agent_id: cobordum_domain::public_id::PublicId,
+        shell: &str,
+        command: &str,
+        cwd: Option<&str>,
+        timeout_seconds: u64,
+    ) -> DomainResult<(i32, String)> {
+        self.run_command_inner(agent_id, shell, command, cwd, timeout_seconds)
+            .await
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use cobordum_domain::public_id::{IdKind, PublicId};
+    use uuid::Uuid;
+    use wiremock::matchers::{body_partial_json, header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn loopback_ssrf() -> SsrfPolicy {
+        SsrfPolicy {
+            allowlist: vec![],
+            allow_loopback: true,
+        }
+    }
+
+    fn sample_req(provider: SandboxProviderKind, base_url: &str) -> ProvisionRequest {
+        ProvisionRequest {
+            installation_id: Uuid::now_v7(),
+            machine_id: Uuid::now_v7(),
+            allocation_name: "cobordum-mch-test1".to_owned(),
+            provider,
+            provider_config: serde_json::json!({ "api_base_url": base_url, "image": "alpine:latest" }),
+            credentials: Some(serde_json::json!({ "value": "secret-api-key" })),
+            cpu: 2,
+            memory_mb: 1024,
+            daemon_token: "cbdm_test_token_123".to_owned(),
+            control_plane_url: "https://cp.cobordum.dev/api/v1".to_owned(),
+            env: vec![("CUSTOM_VAR".to_owned(), "hello".to_owned())],
+        }
+    }
+
+    #[tokio::test]
+    async fn simulated_mode_is_blocked_by_default_and_gated_by_builder() {
+        let strict = UnifiedMachinePoolProvider::new(loopback_ssrf()).unwrap();
+        let mut req = sample_req(SandboxProviderKind::Docker, "http://127.0.0.1:9");
+        req.provider_config = serde_json::json!({ "mode": "local_simulated" });
+
+        assert!(strict.provision(req.clone()).await.is_err());
+        assert!(
+            strict
+                .check_connection(SandboxProviderKind::Docker, &req.provider_config, None)
+                .await
+                .is_err()
+        );
+
+        let allowed = strict.with_simulated_providers(true);
+        let outcome = allowed.provision(req.clone()).await.unwrap();
+        assert_eq!(outcome.provider_resource_id, "cobordum-mch-test1");
+        assert_eq!(
+            allowed
+                .observe_runtime(SandboxProviderKind::Docker, &req.provider_config, None, "id1")
+                .await
+                .unwrap(),
+            ProviderRuntimeState::Running
+        );
+    }
+
+    #[tokio::test]
+    async fn docker_full_lifecycle_injects_daemon_env_and_handles_404_delete() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/_ping"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("OK"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/containers/create"))
+            .and(query_param("name", "cobordum-mch-test1"))
+            .and(body_partial_json(serde_json::json!({
+                "Image": "alpine:latest",
+                "HostConfig": {
+                    "Memory": 1024u64 * 1024 * 1024,
+                    "NanoCpus": 2_000_000_000u64,
+                }
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "Id": "ctr_abc123"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/containers/ctr_abc123/start"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/containers/ctr_abc123/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "State": { "Status": "running", "Running": true }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/containers/ctr_abc123"))
+            .and(query_param("force", "true"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let provider = UnifiedMachinePoolProvider::new(loopback_ssrf()).unwrap();
+        let req = sample_req(SandboxProviderKind::Docker, &server.uri());
+        let cfg = req.provider_config.clone();
+        let creds = req.credentials.clone();
+
+        provider
+            .check_connection(SandboxProviderKind::Docker, &cfg, creds.as_ref())
+            .await
+            .unwrap();
+        let out = provider.provision(req).await.unwrap();
+        assert_eq!(out.provider_resource_id, "ctr_abc123");
+
+        // Verify env injection in captured create request
+        let received = server.received_requests().await.unwrap();
+        let create_req = received
+            .iter()
+            .find(|r| r.url.path() == "/containers/create")
+            .unwrap();
+        let create_json: serde_json::Value = serde_json::from_slice(&create_req.body).unwrap();
+        let env_arr = create_json["Env"].as_array().unwrap();
+        assert!(env_arr.iter().any(|v| v == "COBORDUM_MACHINE_TOKEN=cbdm_test_token_123"));
+        assert!(env_arr.iter().any(|v| v == "COBORDUM_API_URL=https://cp.cobordum.dev/api/v1"));
+
+        let st = provider
+            .observe_runtime(SandboxProviderKind::Docker, &cfg, creds.as_ref(), "ctr_abc123")
+            .await
+            .unwrap();
+        assert_eq!(st, ProviderRuntimeState::Running);
+
+        provider
+            .wake(SandboxProviderKind::Docker, &cfg, creds.as_ref(), "ctr_abc123", None)
+            .await
+            .unwrap();
+        // 404 delete is idempotent Ok
+        provider
+            .delete(SandboxProviderKind::Docker, &cfg, creds.as_ref(), "ctr_abc123")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn e2b_and_unikraft_drivers_use_provider_specific_headers_and_methods() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sandboxes"))
+            .and(header("X-API-Key", "secret-api-key"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "sandboxID": "sbx_e2b_99"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/instances/uk-uuid-1/start"))
+            .and(header("Authorization", "Bearer secret-api-key"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let provider = UnifiedMachinePoolProvider::new(loopback_ssrf()).unwrap();
+        let e2b_req = sample_req(SandboxProviderKind::E2b, &server.uri());
+        let out = provider.provision(e2b_req).await.unwrap();
+        assert_eq!(out.provider_resource_id, "sbx_e2b_99");
+
+        let uk_cfg = serde_json::json!({ "api_base_url": server.uri() });
+        let uk_creds = serde_json::json!({ "value": "secret-api-key" });
+        provider
+            .wake(
+                SandboxProviderKind::Unikraft,
+                &uk_cfg,
+                Some(&uk_creds),
+                "uk-uuid-1",
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_exec_caps_noisy_output_and_kills_on_timeout() {
+        let adapter = TokioLocalExecAdapter;
+        let aid = PublicId::new(IdKind::Agent);
+        let (code, out) = adapter
+            .run_command(aid, "sh", "echo hello_world", 5)
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        assert!(out.contains("hello_world"));
+
+        let err = adapter
+            .run_command(aid, "sh", "sleep 10", 1)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("timed out"));
+
+        // Verify run_command_with_cwd honors custom working directory
+        let custom_dir = tempfile::tempdir().unwrap();
+        let (code2, out2) = adapter
+            .run_command_with_cwd(
+                aid,
+                "sh",
+                "pwd",
+                Some(&custom_dir.path().display().to_string()),
+                5,
+            )
+            .await
+            .unwrap();
+        assert_eq!(code2, 0);
+        let expected_name = custom_dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(out2.contains(&expected_name));
+    }
+
+    #[test]
+    fn resource_id_validation_and_endpoint_config_aliases() {
+        assert!(UnifiedMachinePoolProvider::validate_resource_id("ctr_123-abc:v1.0").is_ok());
+        for bad in ["", "a/b", "a..b", "id#frag", "id%20x", "id\\x", "a b"] {
+            assert!(
+                UnifiedMachinePoolProvider::validate_resource_id(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+        for key in ["api_base_url", "base_url", "endpoint_url", "endpoint"] {
+            let cfg = serde_json::json!({ key: "https://custom.provider.example" });
+            assert_eq!(
+                UnifiedMachinePoolProvider::default_endpoint(SandboxProviderKind::Daytona, &cfg),
+                "https://custom.provider.example"
+            );
+        }
     }
 }

@@ -83,4 +83,31 @@ pub trait LocalExecPort: Send + Sync {
         command: &str,
         timeout_secs: u64,
     ) -> DomainResult<(i32, String)>;
+
+    async fn run_command_with_cwd(
+        &self,
+        agent_id: cobordum_domain::public_id::PublicId,
+        shell: &str,
+        command: &str,
+        _cwd: Option<&str>,
+        timeout_seconds: u64,
+    ) -> DomainResult<(i32, String)> {
+        self.run_command(agent_id, shell, command, timeout_seconds)
+            .await
+    }
+}
+
+/// Driven port for dispatching real-time WebSocket wire messages to connected machine daemons.
+#[async_trait]
+pub trait DaemonDispatchPort: Send + Sync {
+    async fn is_machine_connected(
+        &self,
+        machine_id: cobordum_domain::public_id::PublicId,
+    ) -> bool;
+
+    async fn dispatch_message(
+        &self,
+        machine_id: cobordum_domain::public_id::PublicId,
+        msg: cobordum_domain::machine::DaemonWsMessage,
+    ) -> DomainResult<()>;
 }

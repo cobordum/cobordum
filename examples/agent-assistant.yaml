@@ -1,0 +1,15 @@
+version: v1
+instruction: >-
+  You are a precise, helpful Cobordum engineering assistant.
+  Always call get_current_time before answering any question about the current date, day, or UTC timestamp.
+  Keep answers concise, factual, and free of speculation.
+model:
+  provider_config: local-ollama
+  name: inkling-2-mini:latest
+  default_max_output_tokens: 512
+tools:
+  get_current_time:
+    type: built_in
+    enabled: true
+    permission:
+      mode: always_allow

@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use cobordum_domain::audit::{AuditCheckpoint, AuditEntry, AuditRecordInput};
 use cobordum_domain::error::DomainResult;
 use cobordum_domain::events::AgentEvent;
@@ -49,6 +50,40 @@ pub trait ResourceStorePort: Send + Sync {
         project_id: Option<&str>,
         name: &str,
     ) -> DomainResult<Option<StoredResource>>;
+    async fn list_by_state(
+        &self,
+        kind: &str,
+        state: &str,
+        limit: usize,
+    ) -> DomainResult<Vec<StoredResource>> {
+        let rows = self.list(kind, None, None, None, false).await?;
+        Ok(rows
+            .into_iter()
+            .filter(|r| r.state.as_deref() == Some(state))
+            .take(limit)
+            .collect())
+    }
+    /// Atomically transitions `state` from `from_state` to `to_state` for a non-deleted resource.
+    /// Returns `Ok(true)` if the row matched `from_state` and was updated, `Ok(false)` otherwise.
+    async fn transition_state(
+        &self,
+        kind: &str,
+        id: &str,
+        from_state: &str,
+        to_state: &str,
+        updated_at: DateTime<Utc>,
+    ) -> DomainResult<bool> {
+        let Some(mut rec) = self.get(kind, id).await? else {
+            return Ok(false);
+        };
+        if rec.deleted_at.is_some() || rec.state.as_deref() != Some(from_state) {
+            return Ok(false);
+        }
+        rec.state = Some(to_state.to_owned());
+        rec.updated_at = updated_at;
+        self.upsert(rec).await?;
+        Ok(true)
+    }
 }
 
 /// Segregated persistence port for append-only agent event logs & durable execution state.
@@ -81,6 +116,9 @@ pub trait AgentEventStorePort: Send + Sync {
     ) -> DomainResult<bool>;
     async fn release_runtime_lock(&self, agent_id: PublicId, lock_id: Uuid) -> DomainResult<()>;
     async fn reap_expired_runtime_locks(&self) -> DomainResult<usize>;
+    async fn request_cancel_runtime_lock(&self, _agent_id: PublicId) -> DomainResult<()> {
+        Ok(())
+    }
 }
 
 /// Segregated Blob storage port (DB-backed by default for zero-S3 K8s/local; optional S3 adapter).

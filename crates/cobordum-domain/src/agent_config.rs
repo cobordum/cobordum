@@ -299,13 +299,20 @@ pub fn compile_agent_config(
     source: &str,
     format: ConfigSourceFormat,
 ) -> DomainResult<CompiledAgentConfig> {
-    let mut def: AgentConfigDefinition = match format {
+    let def: AgentConfigDefinition = match format {
         ConfigSourceFormat::Yaml => serde_yaml::from_str(source)
             .map_err(|e| DomainError::validation(format!("invalid YAML agent config: {e}")))?,
         ConfigSourceFormat::Json => serde_json::from_str(source)
             .map_err(|e| DomainError::validation(format!("invalid JSON agent config: {e}")))?,
     };
+    compile_agent_config_definition(def)
+}
 
+/// Validates an already-deserialized `AgentConfigDefinition`, injects Cobordum's implicit default tools,
+/// and computes the canonical SHA-256 effective definition hash.
+pub fn compile_agent_config_definition(
+    mut def: AgentConfigDefinition,
+) -> DomainResult<CompiledAgentConfig> {
     if let Some(v) = &def.version
         && v != "v1"
     {
@@ -328,6 +335,50 @@ pub fn compile_agent_config(
         return Err(DomainError::validation(format!(
             "max_depth must be between 1 and {MAX_SUBAGENT_DEPTH}"
         )));
+    }
+    if let Some(subagents) = &def.subagents {
+        for (key, sub) in subagents {
+            if key.trim().is_empty() {
+                return Err(DomainError::validation("subagent key cannot be empty"));
+            }
+            match sub.kind.as_str() {
+                "self" => {}
+                "profile" => {
+                    if sub
+                        .profile
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                    {
+                        return Err(DomainError::validation(format!(
+                            "subagent '{key}' of type 'profile' requires a non-empty profile"
+                        )));
+                    }
+                }
+                other => {
+                    return Err(DomainError::validation(format!(
+                        "subagent '{key}' has invalid type '{other}' (expected 'self' or 'profile')"
+                    )));
+                }
+            }
+            if let Some(model_override) = &sub.model {
+                if let Some(provider_cfg) = &model_override.provider_config
+                    && provider_cfg.trim().is_empty()
+                {
+                    return Err(DomainError::validation(format!(
+                        "subagent '{key}' model.provider_config override cannot be empty"
+                    )));
+                }
+                if let Some(model_name) = &model_override.name
+                    && model_name.trim().is_empty()
+                {
+                    return Err(DomainError::validation(format!(
+                        "subagent '{key}' model.name override cannot be empty"
+                    )));
+                }
+            }
+        }
     }
     let has_subagents = def.subagents.as_ref().is_some_and(|s| !s.is_empty());
     if def.max_subagents.is_some() && !has_subagents {
@@ -516,7 +567,8 @@ pub fn compile_agent_config(
             });
     }
 
-    let canonical_bytes = serde_json::to_vec(&(&def, &effective_tools)).unwrap_or_default();
+    let canonical_bytes = serde_json::to_vec(&(&def, &effective_tools))
+        .map_err(|e| DomainError::internal(format!("canonical hash serialization failed: {e}")))?;
     let mut h = Sha256::new();
     h.update(&canonical_bytes);
     let hash = hex::encode(h.finalize());
@@ -528,6 +580,21 @@ pub fn compile_agent_config(
     })
 }
 
+fn is_stripped_subagent_tool(name: &str) -> bool {
+    name.starts_with("int__")
+        || name == "list_interaction_handlers"
+        || name == "set_interaction_handler"
+        || name == "list_github_repositories"
+}
+
+const DEPTH_CAP_STRIPPED_TOOLS: [&str; 5] = [
+    "spawn_agent",
+    "stop_agent",
+    "list_agents",
+    "read_agent",
+    "send_agent_message",
+];
+
 /// Derives child subagent config enforcing Cobordum's exact stripping & depth inheritance rules.
 pub fn derive_subagent_config(
     base: &CompiledAgentConfig,
@@ -538,12 +605,12 @@ pub fn derive_subagent_config(
     child.definition.agents = None;
     child.definition.interaction_handlers = None;
     child.definition.git_credentials = None;
-    child.effective_tools.retain(|name, _| {
-        !name.starts_with("int__")
-            && name != "list_interaction_handlers"
-            && name != "set_interaction_handler"
-            && name != "list_github_repositories"
-    });
+    if let Some(def_tools) = &mut child.definition.tools {
+        def_tools.retain(|name, _| !is_stripped_subagent_tool(name));
+    }
+    child
+        .effective_tools
+        .retain(|name, _| !is_stripped_subagent_tool(name));
 
     let effective_max_depth = child
         .definition
@@ -551,9 +618,14 @@ pub fn derive_subagent_config(
         .unwrap_or(DEFAULT_SUBAGENT_DEPTH)
         .min(MAX_SUBAGENT_DEPTH);
     if current_depth >= effective_max_depth {
-        child.effective_tools.remove("spawn_agent");
         child.definition.subagents = None;
         child.definition.max_subagents = None;
+        for tool in DEPTH_CAP_STRIPPED_TOOLS {
+            if let Some(def_tools) = &mut child.definition.tools {
+                def_tools.remove(tool);
+            }
+            child.effective_tools.remove(tool);
+        }
     }
 
     if let Some(instr) = &sub.instruction
@@ -567,9 +639,15 @@ pub fn derive_subagent_config(
     }
 
     if let Some(m) = &sub.model {
-        if let (Some(p), Some(n)) = (&m.provider_config, &m.name) {
-            child.definition.model.provider_config = p.clone();
-            child.definition.model.name = n.clone();
+        if let Some(p) = &m.provider_config
+            && !p.trim().is_empty()
+        {
+            child.definition.model.provider_config = p.trim().to_owned();
+        }
+        if let Some(n) = &m.name
+            && !n.trim().is_empty()
+        {
+            child.definition.model.name = n.trim().to_owned();
         }
         if m.context_window_tokens.is_some() {
             child.definition.model.context_window_tokens = m.context_window_tokens;
@@ -608,6 +686,7 @@ pub fn validate_env_var_name(name: &str) -> DomainResult<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -630,5 +709,195 @@ memory_stores:
         assert!(compiled.effective_tools.contains_key("create_machine"));
         assert!(compiled.effective_tools.contains_key("storage_write"));
         assert!(compiled.effective_tools.contains_key("storage_read"));
+    }
+
+    #[test]
+    fn validates_subagent_kind_and_profile() {
+        let valid_yaml = r#"
+version: v1
+instruction: "Orchestrator"
+model:
+  provider_config: local-ollama
+  name: qwen3:8b
+subagents:
+  helper:
+    type: self
+  specialist:
+    type: profile
+    profile: security-auditor
+"#;
+        let compiled = compile_agent_config(valid_yaml, ConfigSourceFormat::Yaml).unwrap();
+        assert!(compiled.effective_tools.contains_key("spawn_agent"));
+        assert!(compiled.effective_tools.contains_key("stop_agent"));
+        assert!(compiled.effective_tools.contains_key("send_agent_message"));
+
+        let missing_profile = r#"
+version: v1
+instruction: "Orchestrator"
+model:
+  provider_config: local-ollama
+  name: qwen3:8b
+subagents:
+  specialist:
+    type: profile
+"#;
+        assert!(compile_agent_config(missing_profile, ConfigSourceFormat::Yaml).is_err());
+
+        let invalid_kind = r#"
+version: v1
+instruction: "Orchestrator"
+model:
+  provider_config: local-ollama
+  name: qwen3:8b
+subagents:
+  specialist:
+    type: remote
+"#;
+        assert!(compile_agent_config(invalid_kind, ConfigSourceFormat::Yaml).is_err());
+
+        // Blank model override fields must be rejected
+        let blank_model_name = r#"
+version: v1
+instruction: "Orchestrator"
+model:
+  provider_config: local-ollama
+  name: qwen3:8b
+subagents:
+  helper:
+    type: self
+    model:
+      name: "   "
+"#;
+        assert!(compile_agent_config(blank_model_name, ConfigSourceFormat::Yaml).is_err());
+
+        let blank_provider_override = r#"
+version: v1
+instruction: "Orchestrator"
+model:
+  provider_config: local-ollama
+  name: qwen3:8b
+subagents:
+  helper:
+    type: self
+    model:
+      provider_config: ""
+"#;
+        assert!(compile_agent_config(blank_provider_override, ConfigSourceFormat::Yaml).is_err());
+    }
+
+    #[test]
+    fn derive_subagent_strips_tools_from_definition_and_effective_and_survives_recompilation() {
+        let parent_yaml = r#"
+version: v1
+instruction: "Parent orchestrator"
+model:
+  provider_config: local-ollama
+  name: qwen3:8b
+max_depth: 1
+git_credentials:
+  integration: github-prod
+  read_only: true
+agents:
+  all_project_agents: true
+tools:
+  list_github_repositories:
+    enabled: true
+  list_interaction_handlers:
+    enabled: true
+  set_interaction_handler:
+    enabled: true
+  int__slack__post:
+    enabled: true
+  spawn_agent:
+    enabled: true
+  stop_agent:
+    enabled: true
+  list_agents:
+    enabled: true
+  read_agent:
+    enabled: true
+  send_agent_message:
+    enabled: true
+  get_current_time:
+    enabled: true
+subagents:
+  worker:
+    type: self
+"#;
+        let parent = compile_agent_config(parent_yaml, ConfigSourceFormat::Yaml).unwrap();
+        let sub = parent
+            .definition
+            .subagents
+            .as_ref()
+            .unwrap()
+            .get("worker")
+            .unwrap()
+            .clone();
+
+        // Derive at depth == effective_max_depth (1 >= 1)
+        let child = derive_subagent_config(&parent, &sub, 1);
+        let recompiled = compile_agent_config_definition(child.definition.clone()).unwrap();
+
+        let forbidden = [
+            "list_github_repositories",
+            "list_interaction_handlers",
+            "set_interaction_handler",
+            "int__slack__post",
+            "spawn_agent",
+            "stop_agent",
+            "list_agents",
+            "read_agent",
+            "send_agent_message",
+        ];
+        for tool in forbidden {
+            assert!(
+                !child
+                    .definition
+                    .tools
+                    .as_ref()
+                    .unwrap()
+                    .contains_key(tool),
+                "expected '{tool}' to be stripped from child.definition.tools"
+            );
+            assert!(
+                !child.effective_tools.contains_key(tool),
+                "expected '{tool}' to be stripped from child.effective_tools"
+            );
+            assert!(
+                !recompiled.effective_tools.contains_key(tool),
+                "expected recompilation NOT to resurrect '{tool}'"
+            );
+        }
+        assert!(recompiled.effective_tools.contains_key("get_current_time"));
+    }
+
+    #[test]
+    fn derive_subagent_applies_partial_model_overrides_independently() {
+        let parent_yaml = r#"
+version: v1
+instruction: "Parent"
+model:
+  provider_config: local-ollama
+  name: qwen3:8b
+subagents:
+  only_name:
+    type: self
+    model:
+      name: qwen3:32b
+  only_provider:
+    type: self
+    model:
+      provider_config: cloud-openai
+"#;
+        let parent = compile_agent_config(parent_yaml, ConfigSourceFormat::Yaml).unwrap();
+        let subs = parent.definition.subagents.as_ref().unwrap();
+
+        let child_name = derive_subagent_config(&parent, subs.get("only_name").unwrap(), 0);
+        assert_eq!(child_name.definition.model.provider_config, "local-ollama");
+        assert_eq!(child_name.definition.model.name, "qwen3:32b");
+
+        let child_prov = derive_subagent_config(&parent, subs.get("only_provider").unwrap(), 0);
+        assert_eq!(child_prov.definition.model.provider_config, "cloud-openai");
+        assert_eq!(child_prov.definition.model.name, "qwen3:8b");
     }
 }

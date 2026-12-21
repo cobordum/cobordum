@@ -27,5 +27,6 @@ pub mod sandbox_contract;
 pub mod secret;
 pub mod skill;
 pub mod ssrf;
+pub mod swarm;
 pub mod tool_catalog;
 pub mod webhook;

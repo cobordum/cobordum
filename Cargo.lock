@@ -520,6 +520,7 @@ name = "cobordum-app"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "chrono-tz",
@@ -529,12 +530,14 @@ dependencies = [
  "hmac",
  "proptest",
  "regex",
+ "rust_decimal",
  "serde",
  "serde_json",
  "sha2",
  "subtle",
  "tokio",
  "tracing",
+ "url",
  "uuid",
 ]
 
@@ -542,6 +545,7 @@ dependencies = [
 name = "cobordum-cli"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "clap",
@@ -553,10 +557,13 @@ dependencies = [
  "futures",
  "regex",
  "reqwest",
+ "serde",
  "serde_json",
+ "serde_yaml",
  "tempfile",
  "tokio",
  "tracing",
+ "wiremock",
 ]
 
 [[package]]
@@ -565,15 +572,24 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "clap",
+ "cobordum-adapters",
  "cobordum-domain",
+ "cobordum-ports",
  "futures",
+ "hex",
  "reqwest",
+ "serde",
  "serde_json",
+ "sha2",
+ "sha3",
+ "subtle",
+ "tempfile",
  "tokio",
  "tokio-tungstenite 0.26.2",
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "wiremock",
 ]
 
 [[package]]
@@ -604,24 +620,32 @@ dependencies = [
 name = "cobordum-http"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "cobordum-adapters",
  "cobordum-app",
  "cobordum-domain",
  "cobordum-ports",
+ "dashmap",
  "ed25519-dalek",
  "futures",
  "hex",
  "hmac",
+ "reqwest",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sha2",
  "subtle",
  "tokio",
+ "tokio-tungstenite 0.26.2",
  "tower-http",
  "tracing",
+ "url",
  "uuid",
+ "wiremock",
 ]
 
 [[package]]

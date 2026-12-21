@@ -10,6 +10,7 @@ pub mod contract_broker;
 pub mod eval_learning_service;
 pub mod platform_service;
 pub mod secret_skill_memory_service;
+pub mod swarm_service;
 
 use crate::agent_runtime_service::AgentRuntimeService;
 use crate::audit_service::AuditService;
@@ -19,6 +20,7 @@ use crate::contract_broker::ContractBrokerService;
 use crate::eval_learning_service::EvalLearningService;
 use crate::platform_service::PlatformService;
 use crate::secret_skill_memory_service::SecretSkillMemoryService;
+use crate::swarm_service::SwarmService;
 use std::sync::Arc;
 
 /// Facade bundling all Clean Architecture application services for driving adapters (HTTP, CLI, MCP).
@@ -32,6 +34,7 @@ pub struct Application {
     pub agent_runtime: AgentRuntimeService,
     pub eval_learning: EvalLearningService,
     pub platform: PlatformService,
+    pub swarm: SwarmService,
 }
 
 impl std::fmt::Debug for Application {
@@ -65,6 +68,14 @@ impl Application {
             audit.clone(),
             agent_runtime.clone(),
             secret_skill_memory.clone(),
+            auth_org.clone(),
+        );
+        let swarm = SwarmService::new(
+            Arc::clone(&deps),
+            audit.clone(),
+            agent_runtime.clone(),
+            secret_skill_memory.clone(),
+            platform.clone(),
         );
         Self {
             deps,
@@ -75,6 +86,7 @@ impl Application {
             agent_runtime,
             eval_learning,
             platform,
+            swarm,
         }
     }
 }

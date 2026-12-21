@@ -5,13 +5,16 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use cobordum_app::Application;
-use cobordum_domain::events::SseStreamEvent;
+use cobordum_domain::events::{AgentEvent, SseStreamEvent};
 use cobordum_domain::public_id::{IdKind, PublicId};
 use cobordum_domain::rbac::Action;
 use futures::stream::{self, StreamExt};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::time::Duration;
+
+const REPLAY_PAGE_SIZE: usize = 500;
 
 #[derive(Debug, Deserialize)]
 pub struct StreamEventsQuery {
@@ -28,11 +31,46 @@ impl Drop for SseGaugeGuard {
     }
 }
 
+/// Paginates all durable events for `agent_id` strictly after `after_sequence` until a short page.
+async fn list_events_paginated(
+    app: &Application,
+    agent_id: PublicId,
+    after_sequence: i64,
+) -> Result<Vec<AgentEvent>, cobordum_domain::error::DomainError> {
+    let mut all = Vec::new();
+    let mut cursor = after_sequence;
+    loop {
+        let page = app
+            .deps
+            .events
+            .list_events(agent_id, cursor, REPLAY_PAGE_SIZE)
+            .await?;
+        if page.is_empty() {
+            break;
+        }
+        let Some(last) = page.last() else {
+            break;
+        };
+        if last.sequence <= cursor {
+            break;
+        }
+        cursor = last.sequence;
+        let len = page.len();
+        all.extend(page);
+        if len < REPLAY_PAGE_SIZE {
+            break;
+        }
+    }
+    Ok(all)
+}
+
 /// Race-free Cobordum SSE stream:
 /// 1. Subscribes to live EventBus BEFORE reading replay events (zero missed events!).
-/// 2. Replays durable events from `after_sequence` / `Last-Event-ID`.
-/// 3. Deduplicates live durable events with sequence <= `last_replayed_seq`.
-/// 4. Tracks active SSE streams accurately via RAII Prometheus gauge guard.
+/// 2. Paginates ALL durable replay events from `after_sequence` / `Last-Event-ID`.
+/// 3. Tracks `last_replayed_seq` independently per `agent_id` (`BTreeMap<PublicId, i64>`) so
+///    subagent sequences `1..N` are never dropped when the root agent has already advanced past `N`.
+/// 4. Filters live events strictly to `aid` (or the root agent tree when streaming `root_agent_id`).
+/// 5. Tracks active SSE streams accurately via RAII Prometheus gauge guard.
 pub async fn stream_agent_events(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
@@ -56,16 +94,26 @@ pub async fn stream_agent_events(
         })
         .unwrap_or(0);
     let include_deltas = query.stream_deltas.unwrap_or(false);
+    let streaming_root = aid == agent.root_agent_id;
 
-    // Subscribe FIRST on root_agent_id (matches ModelOutputDelta & ToolCallUpdate fan-out)
-    // so events committed during replay are buffered instead of dropped!
-    let live_rx = app
-        .deps
-        .event_bus
-        .subscribe_agent_stream(agent.root_agent_id)
-        .await?;
-    let replay_events = app.deps.events.list_events(aid, after_seq, 500).await?;
-    let last_replayed_seq = replay_events.last().map_or(after_seq, |e| e.sequence);
+    // Subscribe FIRST: root streams subscribe on root_agent_id (receiving root + descendant fan-out),
+    // while direct subagent streams subscribe on aid so sibling/root deltas never leak across streams!
+    let sub_id = if streaming_root {
+        agent.root_agent_id
+    } else {
+        aid
+    };
+    let live_rx = app.deps.event_bus.subscribe_agent_stream(sub_id).await?;
+    let replay_events = list_events_paginated(&app, aid, after_seq).await?;
+
+    let mut last_replayed_by_agent: BTreeMap<PublicId, i64> = BTreeMap::new();
+    last_replayed_by_agent.insert(aid, after_seq);
+    for ev in &replay_events {
+        let entry = last_replayed_by_agent.entry(ev.agent_id).or_insert(0);
+        if ev.sequence > *entry {
+            *entry = ev.sequence;
+        }
+    }
 
     app.deps.metrics.inc_active_sse_streams();
     let guard = SseGaugeGuard(app);
@@ -75,20 +123,51 @@ pub async fn stream_agent_events(
         Ok::<Event, Infallible>(to_axum_sse_event(&sse_ev))
     }));
 
-    let live_stream = live_rx.filter_map(move |ev| {
-        let _keep_guard = &guard;
-        async move {
-            if !include_deltas && matches!(ev, SseStreamEvent::ModelOutputDelta(_)) {
-                return None;
+    let root_id = agent.root_agent_id;
+    let live_stream = stream::unfold(
+        (live_rx, last_replayed_by_agent, guard),
+        move |(mut rx, mut seen_by_agent, guard)| async move {
+            while let Some(ev) = rx.next().await {
+                if !include_deltas && matches!(ev, SseStreamEvent::ModelOutputDelta(_)) {
+                    continue;
+                }
+                match &ev {
+                    SseStreamEvent::AgentEvent(ae) => {
+                        if streaming_root {
+                            if ae.root_agent_id != root_id {
+                                continue;
+                            }
+                        } else if ae.agent_id != aid {
+                            continue;
+                        }
+                        let last_seq = seen_by_agent.get(&ae.agent_id).copied().unwrap_or(0);
+                        if ae.sequence <= last_seq {
+                            continue;
+                        }
+                        seen_by_agent.insert(ae.agent_id, ae.sequence);
+                    }
+                    SseStreamEvent::ToolCallUpdate(u) => {
+                        if streaming_root {
+                            if u.root_agent_id != root_id {
+                                continue;
+                            }
+                        } else if u.agent_id != aid {
+                            continue;
+                        }
+                    }
+                    SseStreamEvent::ModelOutputDelta(delta) => {
+                        if !streaming_root && delta.agent_id != Some(aid) {
+                            continue;
+                        }
+                    }
+                    SseStreamEvent::Error { .. } => {}
+                }
+                let frame = Ok::<Event, Infallible>(to_axum_sse_event(&ev));
+                return Some((frame, (rx, seen_by_agent, guard)));
             }
-            if let SseStreamEvent::AgentEvent(ref ae) = ev
-                && ae.sequence <= last_replayed_seq
-            {
-                return None;
-            }
-            Some(Ok(to_axum_sse_event(&ev)))
-        }
-    });
+            None
+        },
+    );
 
     let combined = replay_stream.chain(live_stream);
     let mut resp = Sse::new(combined)

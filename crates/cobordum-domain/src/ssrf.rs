@@ -173,6 +173,30 @@ impl SsrfPolicy {
         }
     }
 
+    /// Checks whether `raw_ip` is permitted by this SSRF policy for any port (matching only
+    /// un-scoped allowlist entries with `e.port == 0`; port-scoped entries like `10.0.1.5:11434`
+    /// are NOT bypassed during port-agnostic DNS resolution).
+    pub fn is_ip_allowed_any_port(&self, raw_ip: IpAddr) -> bool {
+        let ip = canonicalize_ip(raw_ip);
+        match classify_ip(ip) {
+            IpClass::Never => false,
+            IpClass::Public => true,
+            IpClass::Private => {
+                if self.allow_loopback && ip.is_loopback() {
+                    return true;
+                }
+                self.allowlist
+                    .iter()
+                    .any(|e| e.port == 0 && e.network.contains(&ip))
+            }
+        }
+    }
+
+    /// Returns true if any allowlist entry restricts access to a specific port (`e.port != 0`).
+    pub fn has_port_scoped_allowlist_entries(&self) -> bool {
+        self.allowlist.iter().any(|e| e.port != 0)
+    }
+
     /// Validate customer-provided outbound endpoint URLs (webhooks, OTel exporters, MCP, models).
     pub fn validate_endpoint_url(&self, raw: &str, label: &str) -> DomainResult<Url> {
         if raw.len() > 2048 {
@@ -265,6 +289,7 @@ fn split_optional_port(s: &str) -> DomainResult<(&str, u16)> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -276,15 +301,48 @@ mod tests {
             allow_loopback: true,
         };
         assert!(!policy.is_ip_allowed(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 80));
+        assert!(!policy.is_ip_allowed_any_port(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
         // IPv4-mapped IPv6 IMDS
         let mapped: IpAddr = "::ffff:169.254.169.254".parse().unwrap();
         assert!(!policy.is_ip_allowed(mapped, 80));
+        assert!(!policy.is_ip_allowed_any_port(mapped));
         // NAT64 IMDS
         let nat64: IpAddr = "64:ff9b::169.254.169.254".parse().unwrap();
         assert!(!policy.is_ip_allowed(nat64, 80));
+        assert!(!policy.is_ip_allowed_any_port(nat64));
         // Public IP allowed
         assert!(policy.is_ip_allowed(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443));
+        assert!(policy.is_ip_allowed_any_port(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
         // Loopback allowed when allow_loopback=true
         assert!(policy.is_ip_allowed(IpAddr::V4(Ipv4Addr::LOCALHOST), 11434));
+        assert!(policy.is_ip_allowed_any_port(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    }
+
+    #[test]
+    fn port_scoped_allowlist_works_with_any_port_resolver_and_url_port_check() {
+        let policy = SsrfPolicy::parse_allowlist("10.0.1.5:11434", false).unwrap();
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 5));
+
+        assert!(policy.has_port_scoped_allowlist_entries());
+        // Port-scoped allowlist entries must NOT be matched by port-agnostic resolution checks.
+        assert!(!policy.is_ip_allowed_any_port(ip));
+        assert!(policy.is_ip_allowed(ip, 11434));
+        assert!(!policy.is_ip_allowed(ip, 8080));
+        assert!(!policy.is_ip_allowed_any_port(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 6))));
+
+        assert!(
+            policy
+                .validate_endpoint_url("http://10.0.1.5:11434/api/chat", "model_provider")
+                .is_ok()
+        );
+        assert!(
+            policy
+                .validate_endpoint_url("http://10.0.1.5:8080/api/chat", "model_provider")
+                .is_err()
+        );
+
+        let unscoped = SsrfPolicy::parse_allowlist("10.0.1.5", false).unwrap();
+        assert!(!unscoped.has_port_scoped_allowlist_entries());
+        assert!(unscoped.is_ip_allowed_any_port(ip));
     }
 }

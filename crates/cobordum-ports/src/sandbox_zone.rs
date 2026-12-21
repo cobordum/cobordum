@@ -25,6 +25,21 @@ pub trait ContractBrokerPort: Send + Sync {
         human_approved: bool,
     ) -> DomainResult<BrokerDecision>;
 
+    /// Evaluates an `ExecutionIntent` with live per-turn loop-breaker counters
+    /// (`tool_calls_in_turn`, `consecutive_errors`).
+    async fn authorize_intent_with_counters(
+        &self,
+        contract: &SandboxContract,
+        intent: &ExecutionIntent,
+        permission_mode: ToolPermissionMode,
+        human_approved: bool,
+        _tool_calls_in_turn: u32,
+        _consecutive_errors: u32,
+    ) -> DomainResult<BrokerDecision> {
+        self.authorize_intent(contract, intent, permission_mode, human_approved)
+            .await
+    }
+
     async fn verify_receipt(
         &self,
         grant: &ExecutionGrant,

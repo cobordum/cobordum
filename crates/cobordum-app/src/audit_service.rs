@@ -41,6 +41,7 @@ impl AuditService {
             .unwrap_or_default()
             .trim_matches('"')
             .to_owned();
+        let action_str = action.into();
         let entry = self
             .deps
             .audit_log
@@ -49,7 +50,7 @@ impl AuditService {
                 project_id,
                 actor_id,
                 category,
-                action: action.into(),
+                action: action_str.clone(),
                 resource_id,
                 outcome,
                 trace_id: None,
@@ -57,7 +58,15 @@ impl AuditService {
                 details,
                 occurred_at: self.deps.clock.now(),
             })
-            .await?;
+            .await
+            .inspect_err(|err| {
+                tracing::error!(
+                    action = %action_str,
+                    category = %cat_label,
+                    error = %err,
+                    "failed to append tamper-evident audit log entry"
+                );
+            })?;
         self.deps.metrics.record_audit_entry(&cat_label);
         Ok(entry)
     }
@@ -87,7 +96,11 @@ impl AuditService {
             if page.is_empty() {
                 break;
             }
-            cursor = page.last().map_or(cursor, |e| e.sequence);
+            let last_seq = page.last().map_or(cursor, |e| e.sequence);
+            if last_seq <= cursor {
+                break;
+            }
+            cursor = last_seq;
             let len = page.len();
             all_entries.extend(page);
             if len < 1000 {
@@ -95,6 +108,32 @@ impl AuditService {
             }
         }
         let mut verification = verify_audit_chain(&all_entries);
+        // H1: ALWAYS verify any existing checkpoint BEFORE signing a new one so truncation or
+        // history rewrite is never masked by overwriting the prior checkpoint!
+        let latest = self.deps.audit_log.latest_checkpoint().await?;
+        if verification.valid
+            && let Some(ref cp) = latest
+        {
+            if let Err(e) = self.verify_checkpoint_signature(cp).await {
+                verification.valid = false;
+                verification.failure_reason =
+                    Some(format!("PQC checkpoint signature verification failed: {e}"));
+            } else {
+                let matches_entry = cp
+                    .sequence
+                    .checked_sub(1)
+                    .and_then(|idx| usize::try_from(idx).ok())
+                    .and_then(|idx| all_entries.get(idx))
+                    .is_some_and(|e| e.sequence == cp.sequence && e.entry_hash == cp.tip_hash);
+                if !matches_entry {
+                    verification.valid = false;
+                    verification.failure_reason = Some(format!(
+                        "audit log does not match signed checkpoint at sequence {} (possible truncation or history rewrite)",
+                        cp.sequence
+                    ));
+                }
+            }
+        }
         if verification.valid && create_checkpoint && verification.tip_sequence > 0 {
             let msg = format!(
                 "cobordum-audit-checkpoint-v1:{}:{}",
@@ -110,15 +149,6 @@ impl AuditService {
             };
             self.deps.audit_log.save_checkpoint(cp.clone()).await?;
             return Ok((verification, Some(cp)));
-        }
-        let latest = self.deps.audit_log.latest_checkpoint().await?;
-        if verification.valid
-            && let Some(ref cp) = latest
-            && let Err(e) = self.verify_checkpoint_signature(cp).await
-        {
-            verification.valid = false;
-            verification.failure_reason =
-                Some(format!("PQC checkpoint signature verification failed: {e}"));
         }
         Ok((verification, latest))
     }

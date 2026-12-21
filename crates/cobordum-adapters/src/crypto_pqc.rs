@@ -32,6 +32,7 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 const HYBRID_SIG_CONTEXT: &[u8] = b"cobordum-hybrid-ed25519-mldsa65-v1";
+const HYBRID_SIG_ALG: &str = "Ed25519+ML-DSA-65";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct HybridPublicKeyBundle {
@@ -93,6 +94,102 @@ impl HybridPqcSigner {
             pq_sk,
         })
     }
+
+    /// Pure static verifier verifying BOTH classical Ed25519 (`verify_strict`) and NIST FIPS 204
+    /// ML-DSA-65 signatures against raw base64-encoded public keys.
+    pub fn verify_with_public_key(
+        ed25519_pk_b64: &str,
+        ml_dsa_65_pk_b64: &str,
+        message: &[u8],
+        signature_b64: &str,
+    ) -> DomainResult<()> {
+        let ed_pk_bytes: [u8; 32] = B64
+            .decode(ed25519_pk_b64.trim())
+            .map_err(|_| DomainError::contract_violation("invalid base64 Ed25519 public key"))?
+            .try_into()
+            .map_err(|_| DomainError::contract_violation("invalid Ed25519 public key length"))?;
+        let ed_pk = VerifyingKey::from_bytes(&ed_pk_bytes)
+            .map_err(|_| DomainError::contract_violation("malformed Ed25519 public key"))?;
+
+        let pq_pk_bytes: [u8; ml_dsa_65::PK_LEN] = B64
+            .decode(ml_dsa_65_pk_b64.trim())
+            .map_err(|_| DomainError::contract_violation("invalid base64 ML-DSA-65 public key"))?
+            .try_into()
+            .map_err(|_| DomainError::contract_violation("invalid ML-DSA-65 public key length"))?;
+        let pq_pk = ml_dsa_65::PublicKey::try_from_bytes(pq_pk_bytes)
+            .map_err(|_| DomainError::contract_violation("malformed ML-DSA-65 public key"))?;
+
+        Self::verify_with_parsed_keys(&ed_pk, &pq_pk, message, signature_b64)
+    }
+
+    /// Pure static verifier accepting a base64-encoded `HybridPublicKeyBundle`
+    /// (the format returned by `GET /api/v1/pqc/public-keys`).
+    pub fn verify_with_public_key_bundle_b64(
+        public_key_bundle_b64: &str,
+        message: &[u8],
+        signature_b64: &str,
+    ) -> DomainResult<()> {
+        let raw = B64
+            .decode(public_key_bundle_b64.trim())
+            .map_err(|_| DomainError::contract_violation("invalid base64 PQC public key bundle"))?;
+        let bundle: HybridPublicKeyBundle = serde_json::from_slice(&raw)
+            .map_err(|_| DomainError::contract_violation("malformed PQC public key bundle"))?;
+        if bundle.alg != HYBRID_SIG_ALG {
+            return Err(DomainError::contract_violation(
+                "PQC public key bundle algorithm mismatch",
+            ));
+        }
+        Self::verify_with_public_key(
+            &bundle.ed25519_pk_b64,
+            &bundle.ml_dsa_65_pk_b64,
+            message,
+            signature_b64,
+        )
+    }
+
+    fn verify_with_parsed_keys(
+        ed_pk: &VerifyingKey,
+        pq_pk: &ml_dsa_65::PublicKey,
+        message: &[u8],
+        signature_b64: &str,
+    ) -> DomainResult<()> {
+        let raw = B64
+            .decode(signature_b64)
+            .map_err(|_| DomainError::contract_violation("invalid base64 hybrid signature"))?;
+        let bundle: HybridSignatureBundle = serde_json::from_slice(&raw)
+            .map_err(|_| DomainError::contract_violation("malformed hybrid signature bundle"))?;
+        if bundle.alg != HYBRID_SIG_ALG {
+            return Err(DomainError::contract_violation(
+                "hybrid signature algorithm mismatch",
+            ));
+        }
+
+        // 1. Verify classical Ed25519 signature strictly
+        let ed_bytes = B64
+            .decode(&bundle.ed25519_sig_b64)
+            .map_err(|_| DomainError::contract_violation("invalid Ed25519 signature encoding"))?;
+        let ed_arr: [u8; 64] = ed_bytes
+            .try_into()
+            .map_err(|_| DomainError::contract_violation("invalid Ed25519 signature length"))?;
+        let ed_sig = EdSignature::from_bytes(&ed_arr);
+        ed_pk
+            .verify_strict(message, &ed_sig)
+            .map_err(|_| DomainError::contract_violation("Ed25519 signature verification failed"))?;
+
+        // 2. Verify NIST FIPS 204 ML-DSA-65 post-quantum signature
+        let pq_bytes = B64
+            .decode(&bundle.ml_dsa_65_sig_b64)
+            .map_err(|_| DomainError::contract_violation("invalid ML-DSA-65 signature encoding"))?;
+        let pq_arr: [u8; ml_dsa_65::SIG_LEN] = pq_bytes
+            .try_into()
+            .map_err(|_| DomainError::contract_violation("invalid ML-DSA-65 signature length"))?;
+        if !pq_pk.verify(message, &pq_arr, HYBRID_SIG_CONTEXT) {
+            return Err(DomainError::contract_violation(
+                "ML-DSA-65 post-quantum signature verification failed",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl PqcSignerPort for HybridPqcSigner {
@@ -101,7 +198,7 @@ impl PqcSignerPort for HybridPqcSigner {
     }
 
     fn algorithm_name(&self) -> &'static str {
-        "Ed25519+ML-DSA-65"
+        HYBRID_SIG_ALG
     }
 
     fn public_key_bundle_b64(&self) -> String {
@@ -130,42 +227,7 @@ impl PqcSignerPort for HybridPqcSigner {
     }
 
     fn verify_hybrid(&self, message: &[u8], signature_b64: &str) -> DomainResult<()> {
-        let raw = B64
-            .decode(signature_b64)
-            .map_err(|_| DomainError::contract_violation("invalid base64 hybrid signature"))?;
-        let bundle: HybridSignatureBundle = serde_json::from_slice(&raw)
-            .map_err(|_| DomainError::contract_violation("malformed hybrid signature bundle"))?;
-        if bundle.alg != self.algorithm_name() {
-            return Err(DomainError::contract_violation(
-                "hybrid signature algorithm mismatch",
-            ));
-        }
-
-        // 1. Verify classical Ed25519 signature
-        let ed_bytes = B64
-            .decode(&bundle.ed25519_sig_b64)
-            .map_err(|_| DomainError::contract_violation("invalid Ed25519 signature encoding"))?;
-        let ed_arr: [u8; 64] = ed_bytes
-            .try_into()
-            .map_err(|_| DomainError::contract_violation("invalid Ed25519 signature length"))?;
-        let ed_sig = EdSignature::from_bytes(&ed_arr);
-        self.ed_pk
-            .verify_strict(message, &ed_sig)
-            .map_err(|_| DomainError::contract_violation("Ed25519 signature verification failed"))?;
-
-        // 2. Verify NIST FIPS 204 ML-DSA-65 post-quantum signature
-        let pq_bytes = B64
-            .decode(&bundle.ml_dsa_65_sig_b64)
-            .map_err(|_| DomainError::contract_violation("invalid ML-DSA-65 signature encoding"))?;
-        let pq_arr: [u8; ml_dsa_65::SIG_LEN] = pq_bytes
-            .try_into()
-            .map_err(|_| DomainError::contract_violation("invalid ML-DSA-65 signature length"))?;
-        if !self.pq_pk.verify(message, &pq_arr, HYBRID_SIG_CONTEXT) {
-            return Err(DomainError::contract_violation(
-                "ML-DSA-65 post-quantum signature verification failed",
-            ));
-        }
-        Ok(())
+        Self::verify_with_parsed_keys(&self.ed_pk, &self.pq_pk, message, signature_b64)
     }
 }
 
@@ -194,10 +256,27 @@ impl std::fmt::Debug for HybridPqcKem {
 
 impl HybridPqcKem {
     pub fn generate() -> DomainResult<Self> {
-        let x_sk = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let mut seed = Zeroizing::new([0u8; 32]);
+        rand::rngs::OsRng.fill_bytes(seed.as_mut());
+        Self::from_seed(&seed)
+    }
+
+    /// Deterministically derives both X25519 and NIST FIPS 203 ML-KEM-768 keypairs from a persistent
+    /// 32-byte seed so multi-replica deployments share consistent encapsulation keys.
+    pub fn from_seed(seed: &[u8; 32]) -> DomainResult<Self> {
+        let hk = Hkdf::<Sha3_256>::new(Some(b"cobordum-pqc-kem-v1"), seed);
+        let mut x_seed = Zeroizing::new([0u8; 32]);
+        let mut d_seed = Zeroizing::new([0u8; 32]);
+        let mut z_seed = Zeroizing::new([0u8; 32]);
+        hk.expand(b"x25519", x_seed.as_mut())
+            .map_err(|_| DomainError::internal("HKDF x25519 seed expand failed"))?;
+        hk.expand(b"ml-kem-768-d", d_seed.as_mut())
+            .map_err(|_| DomainError::internal("HKDF ml-kem-768 d expand failed"))?;
+        hk.expand(b"ml-kem-768-z", z_seed.as_mut())
+            .map_err(|_| DomainError::internal("HKDF ml-kem-768 z expand failed"))?;
+        let x_sk = x25519_dalek::StaticSecret::from(*x_seed);
         let x_pk = x25519_dalek::PublicKey::from(&x_sk);
-        let (pq_ek, pq_dk) = ml_kem_768::KG::try_keygen()
-            .map_err(|e| DomainError::internal(format!("ML-KEM-768 keygen failed: {e}")))?;
+        let (pq_ek, pq_dk) = ml_kem_768::KG::keygen_from_seed(*d_seed, *z_seed);
         Ok(Self {
             x_sk,
             x_pk,
@@ -206,14 +285,25 @@ impl HybridPqcKem {
         })
     }
 
-    fn derive_wrap_key(x_shared: &[u8], pq_shared: &[u8]) -> DomainResult<Zeroizing<[u8; 32]>> {
+    /// Derives the AES-256-GCM wrap key via HKDF-SHA3-256 binding both shared secrets AND
+    /// transcript public context (`eph_pk || peer_x_pk || pq_ct`) per NIST SP 800-227 / X-Wing style combiners.
+    fn derive_wrap_key(
+        x_shared: &[u8],
+        pq_shared: &[u8],
+        eph_pk: &[u8; 32],
+        peer_x_pk: &[u8; 32],
+        pq_ct: &[u8],
+    ) -> DomainResult<Zeroizing<[u8; 32]>> {
         let mut ikm = Zeroizing::new(Vec::with_capacity(x_shared.len() + pq_shared.len()));
         ikm.extend_from_slice(x_shared);
         ikm.extend_from_slice(pq_shared);
         let hk = Hkdf::<Sha3_256>::new(Some(b"cobordum-hybrid-kem-v1"), &ikm);
         let mut okm = Zeroizing::new([0u8; 32]);
-        hk.expand(b"aes-256-gcm-wrap-key", okm.as_mut())
-            .map_err(|_| DomainError::internal("HKDF-SHA3-256 expand failed"))?;
+        hk.expand_multi_info(
+            &[b"aes-256-gcm-wrap-key", eph_pk, peer_x_pk, pq_ct],
+            okm.as_mut(),
+        )
+        .map_err(|_| DomainError::internal("HKDF-SHA3-256 expand failed"))?;
         Ok(okm)
     }
 }
@@ -242,6 +332,11 @@ impl PqcKemPort for HybridPqcKem {
             .map_err(|_| DomainError::validation("invalid peer hybrid KEM public key"))?;
         let peer: HybridKemPublicBundle = serde_json::from_slice(&raw)
             .map_err(|_| DomainError::validation("malformed peer hybrid KEM bundle"))?;
+        if peer.alg != self.algorithm_name() {
+            return Err(DomainError::validation(
+                "peer hybrid KEM algorithm mismatch",
+            ));
+        }
         let x_bytes: [u8; 32] = B64
             .decode(&peer.x25519_pk_b64)
             .map_err(|_| DomainError::validation("invalid peer X25519 key"))?
@@ -260,12 +355,24 @@ impl PqcKemPort for HybridPqcKem {
         let eph_sk = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
         let eph_pk = x25519_dalek::PublicKey::from(&eph_sk);
         let x_shared = eph_sk.diffie_hellman(&peer_x_pk);
+        if !x_shared.was_contributory() {
+            return Err(DomainError::validation(
+                "non-contributory peer X25519 public key",
+            ));
+        }
 
         let (pq_shared, pq_ct) = peer_pq_ek
             .try_encaps()
             .map_err(|e| DomainError::internal(format!("ML-KEM-768 encaps failed: {e}")))?;
+        let pq_ct_bytes = pq_ct.into_bytes();
 
-        let wrap_key = Self::derive_wrap_key(x_shared.as_bytes(), &pq_shared.into_bytes())?;
+        let wrap_key = Self::derive_wrap_key(
+            x_shared.as_bytes(),
+            &pq_shared.into_bytes(),
+            eph_pk.as_bytes(),
+            peer_x_pk.as_bytes(),
+            &pq_ct_bytes,
+        )?;
         let cipher = Aes256Gcm::new_from_slice(wrap_key.as_ref())
             .map_err(|_| DomainError::internal("AES-256-GCM init failed"))?;
         let mut nonce_bytes = [0u8; 12];
@@ -283,7 +390,7 @@ impl PqcKemPort for HybridPqcKem {
         Ok(HybridKemEncapsulation {
             algorithm: self.algorithm_name().to_owned(),
             x25519_ephemeral_pk_b64: B64.encode(eph_pk.as_bytes()),
-            ml_kem_ciphertext_b64: B64.encode(pq_ct.into_bytes()),
+            ml_kem_ciphertext_b64: B64.encode(pq_ct_bytes),
             wrapped_payload_b64: B64.encode(ciphertext),
             nonce_b64: B64.encode(nonce_bytes),
         })
@@ -300,6 +407,11 @@ impl PqcKemPort for HybridPqcKem {
             .map_err(|_| DomainError::validation("invalid ephemeral X25519 pk length"))?;
         let eph_pk = x25519_dalek::PublicKey::from(eph_bytes);
         let x_shared = self.x_sk.diffie_hellman(&eph_pk);
+        if !x_shared.was_contributory() {
+            return Err(DomainError::unauthorized(
+                "non-contributory X25519 ephemeral key in hybrid KEM",
+            ));
+        }
 
         let ct_bytes: [u8; ml_kem_768::CT_LEN] = B64
             .decode(&encap.ml_kem_ciphertext_b64)
@@ -313,7 +425,13 @@ impl PqcKemPort for HybridPqcKem {
             .try_decaps(&pq_ct)
             .map_err(|e| DomainError::internal(format!("ML-KEM-768 decaps failed: {e}")))?;
 
-        let wrap_key = Self::derive_wrap_key(x_shared.as_bytes(), &pq_shared.into_bytes())?;
+        let wrap_key = Self::derive_wrap_key(
+            x_shared.as_bytes(),
+            &pq_shared.into_bytes(),
+            eph_pk.as_bytes(),
+            self.x_pk.as_bytes(),
+            &ct_bytes,
+        )?;
         let cipher = Aes256Gcm::new_from_slice(wrap_key.as_ref())
             .map_err(|_| DomainError::internal("AES-256-GCM init failed"))?;
         let nonce_bytes: [u8; 12] = B64
@@ -477,8 +595,10 @@ impl SecretEnvelopePort for Aes256GcmEnvelopeCrypto {
         rand::rngs::OsRng.fill_bytes(dek.as_mut());
 
         let (wrapped_dek, dek_nonce) = self.wrap_dek(&self.active_key_id, &dek, &aad_bytes)?;
-        let payload_json = serde_json::to_vec(payload)
-            .map_err(|e| DomainError::internal(format!("secret serialize failed: {e}")))?;
+        let payload_json = Zeroizing::new(
+            serde_json::to_vec(payload)
+                .map_err(|e| DomainError::internal(format!("secret serialize failed: {e}")))?,
+        );
 
         let cipher = Aes256Gcm::new_from_slice(dek.as_ref())
             .map_err(|_| DomainError::internal("DEK cipher init failed"))?;
@@ -488,7 +608,7 @@ impl SecretEnvelopePort for Aes256GcmEnvelopeCrypto {
             .encrypt(
                 Nonce::from_slice(&payload_nonce),
                 Payload {
-                    msg: &payload_json,
+                    msg: payload_json.as_slice(),
                     aad: &aad_bytes,
                 },
             )
@@ -511,6 +631,12 @@ impl SecretEnvelopePort for Aes256GcmEnvelopeCrypto {
         aad: &SecretEnvelopeAad,
         envelope: &EncryptedSecretEnvelope,
     ) -> DomainResult<BTreeMap<String, String>> {
+        if envelope.scheme != SECRET_ENVELOPE_SCHEME {
+            return Err(DomainError::validation(format!(
+                "unsupported secret envelope scheme '{}'",
+                envelope.scheme
+            )));
+        }
         let aad_bytes = aad.canonical_bytes();
         let wrapped_dek = B64
             .decode(&envelope.encrypted_dek_b64)
@@ -533,17 +659,19 @@ impl SecretEnvelopePort for Aes256GcmEnvelopeCrypto {
 
         let cipher = Aes256Gcm::new_from_slice(dek.as_ref())
             .map_err(|_| DomainError::internal("DEK cipher init failed"))?;
-        let plain = cipher
-            .decrypt(
-                Nonce::from_slice(&payload_nonce),
-                Payload {
-                    msg: &ct,
-                    aad: &aad_bytes,
-                },
-            )
-            .map_err(|_| DomainError::unauthorized("secret payload decryption failed"))?;
+        let plain = Zeroizing::new(
+            cipher
+                .decrypt(
+                    Nonce::from_slice(&payload_nonce),
+                    Payload {
+                        msg: &ct,
+                        aad: &aad_bytes,
+                    },
+                )
+                .map_err(|_| DomainError::unauthorized("secret payload decryption failed"))?,
+        );
 
-        let map: BTreeMap<String, String> = serde_json::from_slice(&plain)
+        let map: BTreeMap<String, String> = serde_json::from_slice(plain.as_slice())
             .map_err(|e| DomainError::internal(format!("secret deserialize failed: {e}")))?;
         let actual_keys: Vec<String> = map.keys().cloned().collect();
         if actual_keys != envelope.payload_keys {
@@ -559,6 +687,12 @@ impl SecretEnvelopePort for Aes256GcmEnvelopeCrypto {
         aad: &SecretEnvelopeAad,
         envelope: &EncryptedSecretEnvelope,
     ) -> DomainResult<EncryptedSecretEnvelope> {
+        if envelope.scheme != SECRET_ENVELOPE_SCHEME {
+            return Err(DomainError::validation(format!(
+                "unsupported secret envelope scheme '{}'",
+                envelope.scheme
+            )));
+        }
         let aad_bytes = aad.canonical_bytes();
         let wrapped_dek = B64
             .decode(&envelope.encrypted_dek_b64)
@@ -698,33 +832,72 @@ impl PasswordHasherPort for Argon2idPasswordHasher {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use cobordum_domain::secret::SecretKind;
 
     #[test]
-    fn hybrid_ed25519_ml_dsa_65_sign_verify_and_tamper_reject() {
+    fn hybrid_ed25519_ml_dsa_65_sign_verify_static_and_tamper_reject() {
         let signer = HybridPqcSigner::generate("pqc-sig-1").unwrap();
         let msg = b"cobordum dual-sandbox execution grant payload";
         let sig = signer.sign_hybrid(msg).unwrap();
         signer.verify_hybrid(msg, &sig).unwrap();
         assert!(signer.verify_hybrid(b"tampered message", &sig).is_err());
+
+        // Pure static verification using public key bundle
+        let bundle = signer.public_key_bundle_b64();
+        HybridPqcSigner::verify_with_public_key_bundle_b64(&bundle, msg, &sig).unwrap();
+        assert!(
+            HybridPqcSigner::verify_with_public_key_bundle_b64(&bundle, b"tampered", &sig).is_err()
+        );
+        let other = HybridPqcSigner::generate("pqc-sig-2").unwrap();
+        assert!(
+            HybridPqcSigner::verify_with_public_key_bundle_b64(
+                &other.public_key_bundle_b64(),
+                msg,
+                &sig,
+            )
+            .is_err()
+        );
     }
 
     #[test]
-    fn hybrid_x25519_ml_kem_768_seal_open_roundtrip() {
-        let receiver = HybridPqcKem::generate().unwrap();
+    fn hybrid_x25519_ml_kem_768_from_seed_transcript_binding_and_checks() {
+        let seed = [0x42u8; 32];
+        let receiver1 = HybridPqcKem::from_seed(&seed).unwrap();
+        let receiver2 = HybridPqcKem::from_seed(&seed).unwrap();
+        assert_eq!(
+            receiver1.public_encapsulation_key_b64(),
+            receiver2.public_encapsulation_key_b64()
+        );
+
         let sender = HybridPqcKem::generate().unwrap();
-        let peer_pk = receiver.public_encapsulation_key_b64();
-        let encap = sender
+        let peer_pk = receiver1.public_encapsulation_key_b64();
+        let mut encap = sender
             .seal_for_peer(&peer_pk, b"exec-only-secret-material")
             .unwrap();
-        let opened = receiver.open_sealed(&encap).unwrap();
+        let opened = receiver2.open_sealed(&encap).unwrap();
         assert_eq!(opened, b"exec-only-secret-material");
+
+        // Reject low-order all-zero X25519 ephemeral key (non-contributory)
+        encap.x25519_ephemeral_pk_b64 = B64.encode([0u8; 32]);
+        assert!(receiver2.open_sealed(&encap).is_err());
+
+        // Reject peer bundle with mismatched algorithm
+        let bad_bundle = B64.encode(
+            serde_json::to_vec(&HybridKemPublicBundle {
+                alg: "X25519-only".to_owned(),
+                x25519_pk_b64: B64.encode([1u8; 32]),
+                ml_kem_768_ek_b64: B64.encode([1u8; ml_kem_768::EK_LEN]),
+            })
+            .unwrap(),
+        );
+        assert!(sender.seal_for_peer(&bad_bundle, b"msg").is_err());
     }
 
     #[test]
-    fn secret_envelope_encrypt_decrypt_and_key_rotation() {
+    fn secret_envelope_encrypt_decrypt_scheme_check_and_key_rotation() {
         let mut ring = HashMap::new();
         ring.insert("k1".to_owned(), [1u8; 32]);
         ring.insert("k2".to_owned(), [2u8; 32]);
@@ -749,9 +922,18 @@ mod tests {
         assert_eq!(rotated.key_id, "k2");
         assert_eq!(c2.decrypt_payload(&aad, &rotated).unwrap(), payload);
 
-        let sealed = c2.seal_stateless_token("mcp-oauth-state", b"state-123").unwrap();
+        // Reject tampered scheme in decrypt_payload and rewrap_envelope
+        let mut bad_scheme = rotated.clone();
+        bad_scheme.scheme = "invalid-scheme-v0".to_owned();
+        assert!(c2.decrypt_payload(&aad, &bad_scheme).is_err());
+        assert!(c2.rewrap_envelope(&aad, &bad_scheme).is_err());
+
+        let sealed = c2
+            .seal_stateless_token("mcp-oauth-state", b"state-123")
+            .unwrap();
         assert_eq!(
-            c2.unseal_stateless_token("mcp-oauth-state", &sealed).unwrap(),
+            c2.unseal_stateless_token("mcp-oauth-state", &sealed)
+                .unwrap(),
             b"state-123"
         );
         assert!(c2.unseal_stateless_token("wrong-purpose", &sealed).is_err());

@@ -47,6 +47,11 @@ impl RecursiveLearningPolicy {
                 "target_score_pct must be between 0 and 100",
             ));
         }
+        if !self.require_eval_gate {
+            return Err(DomainError::validation(
+                "require_eval_gate must be true; un-gated recursive learning is forbidden",
+            ));
+        }
         Ok(())
     }
 }
@@ -198,13 +203,14 @@ pub fn verify_no_permission_weakening(
 }
 
 /// Eval-gate decision: determines whether to promote, roll back, or converge.
+/// Fails closed (`RolledBack`) if `require_eval_gate` is false or any contract violation occurred.
 pub fn decide_generation_promotion(
     policy: &RecursiveLearningPolicy,
     base_score_pct: u8,
     candidate_score_pct: u8,
     candidate_contract_violations: usize,
 ) -> GenerationOutcome {
-    if candidate_contract_violations > 0 {
+    if !policy.require_eval_gate || candidate_contract_violations > 0 {
         return GenerationOutcome::RolledBack;
     }
     if candidate_score_pct >= policy.target_score_pct && candidate_score_pct >= base_score_pct {
@@ -246,6 +252,16 @@ mod tests {
         assert_eq!(
             decide_generation_promotion(&pol, 85, 100, 0),
             GenerationOutcome::ConvergedTargetReached
+        );
+
+        let ungated = RecursiveLearningPolicy {
+            require_eval_gate: false,
+            ..RecursiveLearningPolicy::default()
+        };
+        assert!(ungated.validate().is_err());
+        assert_eq!(
+            decide_generation_promotion(&ungated, 70, 100, 0),
+            GenerationOutcome::RolledBack
         );
     }
 }

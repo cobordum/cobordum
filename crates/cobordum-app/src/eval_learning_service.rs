@@ -24,9 +24,7 @@ use cobordum_domain::learning::{
 use cobordum_domain::public_id::PublicId;
 use cobordum_domain::rbac::{Action, AuthContext};
 use cobordum_domain::sandbox_contract::SandboxIsolationMode;
-use cobordum_ports::model_provider::{
-    ModelApiFormat, ModelApiVariant, ModelChatMessage, ModelInvokeRequest,
-};
+use cobordum_ports::model_provider::{ModelChatMessage, ModelInvokeRequest};
 use cobordum_ports::storage::StoredResource;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -127,6 +125,128 @@ impl EvalLearningService {
         serde_json::from_value(rec.payload).map_err(|e| DomainError::internal(e.to_string()))
     }
 
+    pub async fn list_eval_suites(
+        &self,
+        ctx: &AuthContext,
+        org_id: PublicId,
+        project_id: PublicId,
+    ) -> DomainResult<Vec<EvalSuite>> {
+        ctx.require_project(org_id, project_id, Action::ProjectRead)?;
+        let rows = self
+            .deps
+            .resources
+            .list(
+                KIND_EVAL_SUITE,
+                Some(&org_id.encode()),
+                Some(&project_id.encode()),
+                None,
+                false,
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| serde_json::from_value::<EvalSuite>(r.payload).ok())
+            .collect())
+    }
+
+    pub async fn get_eval_run(
+        &self,
+        ctx: &AuthContext,
+        org_id: PublicId,
+        project_id: PublicId,
+        run_id: Uuid,
+    ) -> DomainResult<EvalRun> {
+        ctx.require_project(org_id, project_id, Action::ProjectRead)?;
+        let rec = self
+            .deps
+            .resources
+            .get(KIND_EVAL_RUN, &run_id.to_string())
+            .await?
+            .ok_or_else(|| DomainError::not_found("eval run not found"))?;
+        if rec.org_id.as_deref() != Some(org_id.encode().as_str())
+            || rec.project_id.as_deref() != Some(project_id.encode().as_str())
+        {
+            return Err(DomainError::not_found("eval run not found in project"));
+        }
+        serde_json::from_value(rec.payload).map_err(|e| DomainError::internal(e.to_string()))
+    }
+
+    pub async fn list_eval_runs(
+        &self,
+        ctx: &AuthContext,
+        org_id: PublicId,
+        project_id: PublicId,
+        suite_id: Option<Uuid>,
+    ) -> DomainResult<Vec<EvalRun>> {
+        ctx.require_project(org_id, project_id, Action::ProjectRead)?;
+        let parent_s = suite_id.map(|s| s.to_string());
+        let rows = self
+            .deps
+            .resources
+            .list(
+                KIND_EVAL_RUN,
+                Some(&org_id.encode()),
+                Some(&project_id.encode()),
+                parent_s.as_deref(),
+                false,
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| serde_json::from_value::<EvalRun>(r.payload).ok())
+            .collect())
+    }
+
+    pub async fn get_learning_cycle(
+        &self,
+        ctx: &AuthContext,
+        org_id: PublicId,
+        project_id: PublicId,
+        cycle_id: Uuid,
+    ) -> DomainResult<RecursiveLearningCycle> {
+        ctx.require_project(org_id, project_id, Action::ProjectRead)?;
+        let rec = self
+            .deps
+            .resources
+            .get(KIND_LEARNING_CYCLE, &cycle_id.to_string())
+            .await?
+            .ok_or_else(|| DomainError::not_found("learning cycle not found"))?;
+        if rec.org_id.as_deref() != Some(org_id.encode().as_str())
+            || rec.project_id.as_deref() != Some(project_id.encode().as_str())
+        {
+            return Err(DomainError::not_found(
+                "learning cycle not found in project",
+            ));
+        }
+        serde_json::from_value(rec.payload).map_err(|e| DomainError::internal(e.to_string()))
+    }
+
+    pub async fn list_learning_cycles(
+        &self,
+        ctx: &AuthContext,
+        org_id: PublicId,
+        project_id: PublicId,
+        suite_id: Option<Uuid>,
+    ) -> DomainResult<Vec<RecursiveLearningCycle>> {
+        ctx.require_project(org_id, project_id, Action::ProjectRead)?;
+        let parent_s = suite_id.map(|s| s.to_string());
+        let rows = self
+            .deps
+            .resources
+            .list(
+                KIND_LEARNING_CYCLE,
+                Some(&org_id.encode()),
+                Some(&project_id.encode()),
+                parent_s.as_deref(),
+                false,
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| serde_json::from_value::<RecursiveLearningCycle>(r.payload).ok())
+            .collect())
+    }
+
     pub async fn run_eval_suite(
         &self,
         ctx: &AuthContext,
@@ -187,6 +307,8 @@ impl EvalLearningService {
                             } => {
                                 let judge_outcome = self
                                     .run_llm_rubric_judge(
+                                        suite.org_id,
+                                        &cfg.compiled.definition.model.provider_config,
                                         &cfg.compiled.definition.model.name,
                                         &case.input_message,
                                         &obs.final_response,
@@ -326,15 +448,37 @@ impl EvalLearningService {
         Ok(run)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_llm_rubric_judge(
         &self,
+        org_id: PublicId,
+        provider_config_name: &str,
         model_name: &str,
         input_msg: &str,
         response: &str,
         criterion: &str,
         min_score_pct: u8,
     ) -> AssertionOutcome {
-        let base_url = self.deps.config.ollama_base_url.clone();
+        let assertion = EvalAssertion::LlmRubric {
+            criterion: criterion.to_owned(),
+            min_score_pct,
+        };
+        let (api_format, api_variant, base_url, auth_header) = match self
+            .runtime
+            .resolve_model_endpoint(org_id, provider_config_name)
+            .await
+        {
+            Ok(ep) => ep,
+            Err(e) => {
+                return AssertionOutcome {
+                    assertion,
+                    passed: false,
+                    detail: format!(
+                        "LLM judge provider '{provider_config_name}' unavailable: {e}"
+                    ),
+                };
+            }
+        };
         let prompt = format!(
             "Evaluate the following agent response against the criterion.\n\
              Criterion: {criterion}\n\
@@ -343,13 +487,13 @@ impl EvalLearningService {
              Respond ONLY with valid JSON: {{\"score_pct\": <integer 0-100>, \"reason\": \"<short reason>\"}}"
         );
         let req = ModelInvokeRequest {
-            api_format: ModelApiFormat::OllamaNative,
-            api_variant: ModelApiVariant::Default,
+            api_format,
+            api_variant,
             base_url,
             endpoint_path: None,
             model_name: model_name.to_owned(),
-            auth_header_name: None,
-            auth_header_value: None,
+            auth_header_name: auth_header.as_ref().map(|(k, _)| k.clone()),
+            auth_header_value: auth_header.as_ref().map(|(_, v)| v.clone()),
             extra_headers: Vec::new(),
             system_instruction: "You are a strict, objective QA rubric judge. Output JSON only."
                 .to_owned(),
@@ -359,10 +503,6 @@ impl EvalLearningService {
             reasoning_effort: None,
             stream_deltas: false,
         };
-        let assertion = EvalAssertion::LlmRubric {
-            criterion: criterion.to_owned(),
-            min_score_pct,
-        };
         match self.deps.model_provider.invoke(req).await {
             Ok(resp) => {
                 let parsed = extract_json_object(&resp.text);
@@ -370,7 +510,8 @@ impl EvalLearningService {
                     .as_ref()
                     .and_then(|v| v.get("score_pct"))
                     .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0) as u8;
+                    .unwrap_or(0)
+                    .min(100) as u8;
                 let reason = parsed
                     .as_ref()
                     .and_then(|v| v.get("reason"))
@@ -434,6 +575,8 @@ impl EvalLearningService {
                 // 1. Reflect via LLM (or deterministic fallback) to distill lessons & corrective guidance
                 let lessons = self
                     .reflect_and_distill_lessons(
+                        suite.org_id,
+                        &base_cfg.compiled.definition.model.provider_config,
                         &base_cfg.compiled.definition.model.name,
                         generation,
                         current_eval.id,
@@ -614,6 +757,8 @@ impl EvalLearningService {
 
     async fn reflect_and_distill_lessons(
         &self,
+        org_id: PublicId,
+        provider_config_name: &str,
         model_name: &str,
         generation: u8,
         source_eval_run_id: Uuid,
@@ -640,55 +785,60 @@ impl EvalLearningService {
             .collect::<Vec<_>>()
             .join("\n");
 
-        // Ask reflector LLM to synthesize crisp corrective instruction
-        let base_url = self.deps.config.ollama_base_url.clone();
+        // Ask reflector LLM using the agent's configured provider to synthesize corrective instruction
         let prompt = format!(
             "An AI agent failed the following evaluation cases:\n{failure_summary}\n\n\
              Distill a concise, concrete corrective rule for the agent's system instruction so it passes all assertions.\n\
              Respond ONLY with JSON: {{\"failure_pattern\": \"...\", \"root_cause\": \"...\", \"corrective_instruction\": \"...\"}}"
         );
-        let req = ModelInvokeRequest {
-            api_format: ModelApiFormat::OllamaNative,
-            api_variant: ModelApiVariant::Default,
-            base_url,
-            endpoint_path: None,
-            model_name: model_name.to_owned(),
-            auth_header_name: None,
-            auth_header_value: None,
-            extra_headers: Vec::new(),
-            system_instruction: "You are a meta-learning prompt engineer. Output strict JSON only."
-                .to_owned(),
-            messages: vec![ModelChatMessage::User { content: prompt }],
-            tools: Vec::new(),
-            max_output_tokens: Some(300),
-            reasoning_effort: None,
-            stream_deltas: false,
-        };
-
-        if let Ok(resp) = self.deps.model_provider.invoke(req).await
-            && let Some(obj) = extract_json_object(&resp.text)
-            && let Some(rule) = obj
-                .get("corrective_instruction")
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.trim().is_empty())
+        if let Ok((api_format, api_variant, base_url, auth_header)) = self
+            .runtime
+            .resolve_model_endpoint(org_id, provider_config_name)
+            .await
         {
-            return vec![DistilledLesson {
-                id: self.deps.ids.next_uuid(),
-                generation,
-                failure_pattern: obj
-                    .get("failure_pattern")
+            let req = ModelInvokeRequest {
+                api_format,
+                api_variant,
+                base_url,
+                endpoint_path: None,
+                model_name: model_name.to_owned(),
+                auth_header_name: auth_header.as_ref().map(|(k, _)| k.clone()),
+                auth_header_value: auth_header.as_ref().map(|(_, v)| v.clone()),
+                extra_headers: Vec::new(),
+                system_instruction:
+                    "You are a meta-learning prompt engineer. Output strict JSON only.".to_owned(),
+                messages: vec![ModelChatMessage::User { content: prompt }],
+                tools: Vec::new(),
+                max_output_tokens: Some(300),
+                reasoning_effort: None,
+                stream_deltas: false,
+            };
+
+            if let Ok(resp) = self.deps.model_provider.invoke(req).await
+                && let Some(obj) = extract_json_object(&resp.text)
+                && let Some(rule) = obj
+                    .get("corrective_instruction")
                     .and_then(serde_json::Value::as_str)
-                    .unwrap_or("assertion failure")
-                    .to_owned(),
-                root_cause: obj
-                    .get("root_cause")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("missing required output or tool call")
-                    .to_owned(),
-                corrective_instruction: rule.trim().to_owned(),
-                source_eval_run_id,
-                created_at: now,
-            }];
+                    .filter(|s| !s.trim().is_empty())
+            {
+                return vec![DistilledLesson {
+                    id: self.deps.ids.next_uuid(),
+                    generation,
+                    failure_pattern: obj
+                        .get("failure_pattern")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("assertion failure")
+                        .to_owned(),
+                    root_cause: obj
+                        .get("root_cause")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("missing required output or tool call")
+                        .to_owned(),
+                    corrective_instruction: rule.trim().to_owned(),
+                    source_eval_run_id,
+                    created_at: now,
+                }];
+            }
         }
 
         // Deterministic fallback distillation directly from failed assertion specifications

@@ -54,26 +54,45 @@ impl FromRequestParts<Application> for AuthPrincipal {
         }
 
         // 2. Browser session cookie + CSRF validation on mutating requests
+        // Prioritize `__Host-cobordum_session` over legacy/dev `cobordum_session`.
         if let Some(cookie_hdr) = parts
             .headers
             .get(axum::http::header::COOKIE)
             .and_then(|v| v.to_str().ok())
         {
+            let mut host_cookie: Option<&str> = None;
+            let mut plain_cookie: Option<&str> = None;
             for pair in cookie_hdr.split(';').map(str::trim) {
-                if let Some((k, v)) = pair.split_once('=')
-                    && (k == "__Host-cobordum_session" || k == "cobordum_session")
-                {
-                    let csrf = parts
-                        .headers
-                        .get("x-cobordum-csrf")
-                        .and_then(|h| h.to_str().ok());
-                    let ctx = state
-                        .auth_org
-                        .authenticate_session(v, csrf, is_mutating)
-                        .await?;
-                    check_api_rate_limit(state, &ctx, is_mutating).await?;
-                    return Ok(AuthPrincipal(ctx));
+                if let Some((k, v)) = pair.split_once('=') {
+                    let val = v.trim();
+                    if val.is_empty() {
+                        continue;
+                    }
+                    if k == "__Host-cobordum_session" && host_cookie.is_none() {
+                        host_cookie = Some(val);
+                    } else if k == "cobordum_session" && plain_cookie.is_none() {
+                        plain_cookie = Some(val);
+                    }
                 }
+            }
+            let allow_plain = state.deps.config.allow_insecure_dev_defaults
+                && !state.deps.config.public_url.starts_with("https://");
+            let session_candidate = if allow_plain {
+                host_cookie.or(plain_cookie)
+            } else {
+                host_cookie
+            };
+            if let Some(session_val) = session_candidate {
+                let csrf = parts
+                    .headers
+                    .get("x-cobordum-csrf")
+                    .and_then(|h| h.to_str().ok());
+                let ctx = state
+                    .auth_org
+                    .authenticate_session(session_val, csrf, is_mutating)
+                    .await?;
+                check_api_rate_limit(state, &ctx, is_mutating).await?;
+                return Ok(AuthPrincipal(ctx));
             }
         }
 

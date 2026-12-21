@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-Z3_BIN="${Z3_BIN:-/opt/homebrew/bin/z3}"
+Z3_BIN="${Z3_BIN:-$(command -v z3 2>/dev/null || echo /opt/homebrew/bin/z3)}"
 EVIDENCE_OUT="${SCRIPT_DIR}/evidence.json"
 
 if [[ ! -x "${Z3_BIN}" ]]; then
@@ -34,6 +34,7 @@ proof_files = [
     "proof_05_audit_chain.smt2",
     "proof_06_compaction.smt2",
     "proof_07_guardrails_learning.smt2",
+    "proof_08_swarm_multiagent.smt2",
 ]
 
 ver_proc = subprocess.run([z3_bin, "--version"], capture_output=True, text=True, check=True)

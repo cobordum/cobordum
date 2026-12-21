@@ -34,6 +34,9 @@ pub struct AppConfig {
     pub ollama_base_url: String,
     /// Explicitly gates host-process `run_command` fallback (false in production; use `cobordum-daemon`).
     pub allow_local_host_exec: bool,
+    /// When true in DualSandbox mode, Zone A persists PQC-signed ExecutionGrants for an external
+    /// Zone B `exec-worker` to execute and return signed ExecutionResultReceipts.
+    pub remote_exec_zone_b: bool,
 }
 
 impl Default for AppConfig {
@@ -57,6 +60,7 @@ impl Default for AppConfig {
                     .to_owned(),
             ollama_base_url: "http://127.0.0.1:11434".to_owned(),
             allow_local_host_exec: false,
+            remote_exec_zone_b: false,
         }
     }
 }

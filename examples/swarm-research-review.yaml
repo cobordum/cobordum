@@ -1,0 +1,98 @@
+version: v1
+name: research-and-review-swarm
+description: Multi-agent coordinator, researcher, and reviewer swarm sharing a virtual memory store.
+sandbox_mode: dual_sandbox
+providers:
+  local-ollama:
+    api_format: ollama-native
+    base_url: http://127.0.0.1:11434
+    auth_kind: none
+memory_stores:
+  - name: shared-research
+    description: Shared workspace for research briefs and review notes.
+entrypoint: coordinator
+limits:
+  max_total_agents: 8
+  max_depth: 2
+  max_messages_per_agent: 32
+  timeout_seconds: 180
+agents:
+  researcher:
+    role: researcher
+    initial_message: >-
+      Produce a concise technical brief summarizing Cobordum's Dual-Sandbox Contract Broker
+      and save key bullet points to /memory/shared-research/brief.md.
+    config:
+      version: v1
+      instruction: >-
+        You are the Research Specialist. Gather structured technical facts, write concise notes
+        to /memory/shared-research/brief.md using storage_write, and spawn a fact_checker subagent
+        when deeper verification is helpful.
+      model:
+        provider_config: local-ollama
+        name: inkling-2-mini:latest
+        default_max_output_tokens: 768
+      memory_stores:
+        - name: shared-research
+          access: read_write
+      tools:
+        get_current_time:
+          type: built_in
+          enabled: true
+      subagents:
+        fact_checker:
+          type: self
+          description: Focused subagent that double-checks technical claims.
+          instruction:
+            append: "Verify claims strictly and return a 3-bullet verification summary."
+          max_instances: 2
+      max_subagents: 2
+      max_depth: 1
+  reviewer:
+    role: reviewer
+    depends_on:
+      - researcher
+    peers:
+      - researcher
+    initial_message: >-
+      Audit the researcher's brief in /memory/shared-research/brief.md for accuracy,
+      security invariants, and clarity, then summarize your findings.
+    config:
+      version: v1
+      instruction: >-
+        You are the Security & Quality Reviewer. Read /memory/shared-research/brief.md using
+        storage_read, evaluate correctness and security rigor, and provide actionable review feedback.
+      model:
+        provider_config: local-ollama
+        name: inkling-2-mini:latest
+        default_max_output_tokens: 768
+      memory_stores:
+        - name: shared-research
+          access: read
+  coordinator:
+    role: coordinator
+    depends_on:
+      - researcher
+      - reviewer
+    peers:
+      - researcher
+      - reviewer
+    initial_message: >-
+      Synthesize the researcher brief and reviewer audit into a final executive summary.
+    config:
+      version: v1
+      instruction: >-
+        You are the Swarm Coordinator. Combine the upstream research and review outputs into a
+        clear, concise final deliverable. You may inspect peer outputs via list_agents/read_agent
+        or read /memory/shared-research/brief.md when needed.
+      model:
+        provider_config: local-ollama
+        name: inkling-2-mini:latest
+        default_max_output_tokens: 1024
+      memory_stores:
+        - name: shared-research
+          access: read
+      tools:
+        get_current_time:
+          type: built_in
+          enabled: true

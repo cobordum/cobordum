@@ -135,7 +135,7 @@ pub struct ProcessRecord {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Exact 17 Cobordum daemon WebSocket wire message types (`{"type": "...", "payload": {...}}`).
+/// Exact 18 Cobordum daemon WebSocket wire message types (`{"type": "...", "payload": {...}}`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum DaemonWsMessage {

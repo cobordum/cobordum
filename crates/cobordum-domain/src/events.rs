@@ -371,6 +371,8 @@ pub struct StreamDeltaError {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelOutputDeltaEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<PublicId>,
     pub turn_id: PublicId,
     pub model_call_context_id: PublicId,
     pub seq: u64,
