@@ -1,13 +1,15 @@
 # syntax=docker/dockerfile:1.7
-# Single unified multi-stage distroless build (zero Nginx, ripgrep, or chroot-sandbox sidecars).
-# Builder is digest-pinned to Debian 12 (bookworm, glibc 2.36) to match gcr.io/distroless/cc-debian12:nonroot.
+# Single unified multi-stage static-distroless build (zero Nginx, zero libc6/libssl3 CVEs, zero shell).
+# Compiles static musl binaries natively on linux/amd64 and linux/arm64 into gcr.io/distroless/static-debian13:nonroot.
 
-ARG RUST_IMAGE=rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
-ARG DISTROLESS_IMAGE=gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
+ARG RUST_IMAGE=rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32
+ARG DISTROLESS_IMAGE=gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 
 FROM ${RUST_IMAGE} AS builder
 ARG TARGETARCH
 WORKDIR /src
+
+RUN apk add --no-cache musl-dev gcc linux-headers
 
 # Deliberately omit rust-toolchain.toml so the minimal official rust image never downloads clippy/rustfmt
 COPY Cargo.toml Cargo.lock clippy.toml ./
@@ -17,11 +19,15 @@ COPY crates ./crates
 RUN --mount=type=cache,id=cargo-registry-cache,target=/usr/local/cargo/registry/cache,sharing=locked \
     --mount=type=cache,id=cargo-registry-index,target=/usr/local/cargo/registry/index,sharing=locked \
     --mount=type=cache,id=cargo-git-db,target=/usr/local/cargo/git/db,sharing=locked \
-    --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
-    cargo build --release --locked --bin cobordum --bin cobordum-daemon \
-    && mkdir -p /out /data \
-    && cp /src/target/release/cobordum /out/cobordum \
-    && cp /src/target/release/cobordum-daemon /out/cobordum-daemon
+    --mount=type=cache,id=cargo-target-musl-${TARGETARCH},target=/src/target,sharing=locked \
+    set -eux; \
+    MUSL_TARGET="$(rustc -vV | awk '/^host:/ {print $2}')"; \
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,stack-size=2097152"; \
+    export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,stack-size=2097152"; \
+    cargo build --release --locked --target "${MUSL_TARGET}" --bin cobordum --bin cobordum-daemon; \
+    mkdir -p /out /data; \
+    cp "/src/target/${MUSL_TARGET}/release/cobordum" /out/cobordum; \
+    cp "/src/target/${MUSL_TARGET}/release/cobordum-daemon" /out/cobordum-daemon
 
 FROM ${DISTROLESS_IMAGE} AS runtime
 ARG OCI_VERSION=0.1.0

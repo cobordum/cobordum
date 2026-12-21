@@ -47,7 +47,8 @@ def main() -> int:
     cargo_deny_passed = False
     rsa_absent_from_graph = False
 
-    # 1. Enforce approved advisory ignore allowlist in .cargo/audit.toml & deny.toml AND verify `rsa` is uncompiled
+    # 1. Enforce strict advisory ignore allowlists in .cargo/audit.toml (ZERO ignores) & deny.toml (informational unmaintained only)
+    #    AND verify `rsa` is strictly absent from the compiled dependency graph.
     rc_tree, out_tree, err_tree, dur_tree = run_cmd(
         ["cargo", "tree", "--locked", "--workspace", "--target", "all", "--prefix", "none", "--format", "{p}"],
         cwd=root,
@@ -55,6 +56,11 @@ def main() -> int:
     rsa_absent_from_graph = rc_tree == 0 and not any(
         ln.strip().split(" ", 1)[0] == "rsa" for ln in out_tree.splitlines() if ln.strip()
     )
+    approved_unmaintained_ignores = {
+        "RUSTSEC-2026-0543",
+        "RUSTSEC-2026-0555",
+        "RUSTSEC-2024-0449",
+    }
     ignore_policy_ok = True
     try:
         audit_cfg_path = root / ".cargo" / "audit.toml"
@@ -62,17 +68,26 @@ def main() -> int:
         if audit_cfg_path.is_file():
             audit_cfg = tomllib.loads(audit_cfg_path.read_text(encoding="utf-8"))
             audit_ignores = set(audit_cfg.get("advisories", {}).get("ignore", []) or [])
-        unapproved_audit = sorted(audit_ignores - {"RUSTSEC-2023-0071"})
-        if unapproved_audit:
+        if audit_ignores:
             ignore_policy_ok = False
-            errors.append(f"Unapproved advisory ignore(s) in .cargo/audit.toml: {unapproved_audit}")
+            errors.append(f"Unapproved advisory ignore(s) in .cargo/audit.toml: {sorted(audit_ignores)}")
 
         deny_cfg_path = root / "deny.toml"
         deny_cfg = tomllib.loads(deny_cfg_path.read_text(encoding="utf-8"))
-        deny_ignores = list(deny_cfg.get("advisories", {}).get("ignore", []) or [])
-        if deny_ignores:
+        raw_deny_ignores = list(deny_cfg.get("advisories", {}).get("ignore", []) or [])
+        deny_ignore_ids = set()
+        for item in raw_deny_ignores:
+            if isinstance(item, str):
+                deny_ignore_ids.add(item)
+            elif isinstance(item, dict) and "id" in item:
+                deny_ignore_ids.add(str(item["id"]))
+            else:
+                ignore_policy_ok = False
+                errors.append(f"Unsupported deny.toml advisory ignore entry: {item!r}")
+        unapproved_deny = sorted(deny_ignore_ids - approved_unmaintained_ignores)
+        if unapproved_deny:
             ignore_policy_ok = False
-            errors.append(f"Unapproved advisory ignore(s) in deny.toml: {deny_ignores}")
+            errors.append(f"Unapproved advisory ignore(s) in deny.toml: {unapproved_deny}")
     except Exception as exc:
         ignore_policy_ok = False
         errors.append(f"Failed parsing .cargo/audit.toml or deny.toml: {exc}")
@@ -109,7 +124,12 @@ def main() -> int:
             audit_warnings = sum(len(v) for v in warnings_map.values() if isinstance(v, list))
             audit_ok = rc == 0 and vulns_found == 0
             if vulns_found > 0:
-                errors.append(f"cargo-audit detected {vulns_found} vulnerabilities")
+                vuln_ids = [
+                    str((v.get("advisory") or {}).get("id", "unknown"))
+                    for v in (vulns.get("list") or [])
+                    if isinstance(v, dict)
+                ]
+                errors.append(f"cargo-audit detected {vulns_found} vulnerabilities: {vuln_ids}")
             elif rc != 0:
                 errors.append(f"cargo-audit exited {rc}: {err.strip()[:300]}")
         except json.JSONDecodeError as exc:
@@ -133,7 +153,7 @@ def main() -> int:
         )
         cargo_deny_passed = rc == 0
         if not cargo_deny_passed:
-            errors.append(f"cargo-deny failed (rc={rc}): {(err or out).strip()[-500:]}")
+            errors.append(f"cargo-deny failed (rc={rc}): {(err or out).strip()[:1200]}")
         checks.append(
             {
                 "id": "cargo_deny",

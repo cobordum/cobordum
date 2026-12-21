@@ -1,0 +1,7 @@
+# Match Linux/macOS 8 MiB default main-thread stack size on Windows MSVC
+# (prevents stack overflow in debug builds with async state machines + NIST FIPS 203/204 PQC buffers).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:8388608"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:8388608"]

@@ -350,7 +350,9 @@ impl PqcKemPort for HybridPqcKem {
         let peer_pq_ek = ml_kem_768::EncapsKey::try_from_bytes(ek_bytes)
             .map_err(|e| DomainError::validation(format!("invalid ML-KEM-768 ek: {e}")))?;
 
-        let eph_sk = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let mut eph_seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut eph_seed);
+        let eph_sk = x25519_dalek::StaticSecret::from(eph_seed);
         let eph_pk = x25519_dalek::PublicKey::from(&eph_sk);
         let x_shared = eph_sk.diffie_hellman(&peer_x_pk);
         if !x_shared.was_contributory() {

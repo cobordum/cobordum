@@ -119,10 +119,12 @@ jobs:
             runner: ubuntu-24.04
             cc_env: CC_x86_64_unknown_linux_musl
             linker_env: CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER
+            rustflags_env: CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
             cc_env: CC_aarch64_unknown_linux_musl
             linker_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER
+            rustflags_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -148,11 +150,12 @@ jobs:
           TARGET_TRIPLE: ${{ matrix.target }}
           CC_ENV_NAME: ${{ matrix.cc_env }}
           LINKER_ENV_NAME: ${{ matrix.linker_env }}
+          RUSTFLAGS_ENV_NAME: ${{ matrix.rustflags_env }}
         run: |
           set -euo pipefail
           export "${CC_ENV_NAME}=musl-gcc"
           export "${LINKER_ENV_NAME}=musl-gcc"
-          export RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,stack-size=2097152 --remap-path-prefix=${GITHUB_WORKSPACE}=/src"
+          export "${RUSTFLAGS_ENV_NAME}=-C target-feature=+crt-static -C link-arg=-Wl,-z,stack-size=2097152 --remap-path-prefix=${GITHUB_WORKSPACE}=/src"
           cargo build --release --locked --target "${TARGET_TRIPLE}" \
             --bin cobordum --bin cobordum-daemon
 
