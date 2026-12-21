@@ -52,7 +52,7 @@ cron = "0.17"
 sha2 = "0.10"
 sha3 = "0.10"
 hmac = "0.12"
-hkdf = "0.12"
+hkdf = "0.13"
 subtle = "2"
 zeroize = { version = "1", features = ["derive"] }
 ipnet = "2"
