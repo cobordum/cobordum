@@ -998,7 +998,14 @@ impl PlatformService {
                             .unwrap_or("");
                         match PublicId::parse(IdKind::Agent, aid_str) {
                             Ok(aid) => match self.runtime.get_agent_internal(aid).await {
-                                Ok(a) => serde_json::to_value(a).unwrap_or(serde_json::Value::Null),
+                                Ok(a) => {
+                                    // Strict RBAC tenant check — prevents cross-tenant IDOR via /mcp!
+                                    if !ctx.can_project(a.org_id, a.project_id, Action::AgentRead) {
+                                        serde_json::json!({"error": "forbidden: agent outside principal tenant scope"})
+                                    } else {
+                                        serde_json::to_value(a).unwrap_or(serde_json::Value::Null)
+                                    }
+                                }
                                 Err(e) => serde_json::json!({"error": e.message}),
                             },
                             Err(e) => serde_json::json!({"error": e.message}),
@@ -1019,13 +1026,14 @@ impl PlatformService {
                         });
                     }
                 };
+                let is_err = result.get("error").is_some();
                 serde_json::json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {
                         "content": [{"type": "text", "text": result.to_string()}],
                         "structuredContent": result,
-                        "isError": false,
+                        "isError": is_err,
                     }
                 })
             }

@@ -7,18 +7,19 @@ use crate::daemon_ws::daemon_runtime_socket;
 use crate::error::{ApiError, ApiResult};
 use crate::sse::stream_agent_events;
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::IntoResponse;
+use axum::extract::{MatchedPath, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use cobordum_app::Application;
 use cobordum_app::agent_runtime_service::{
-    KIND_AGENT, KIND_AGENT_INPUT, KIND_AGENT_PROFILE, KIND_ARTIFACT,
-    KIND_CONFIGURED_MODEL, KIND_INTERACTION, KIND_MODEL_PROVIDER, KIND_TOOL_CALL,
+    AgentInputRecord, AgentProfile, KIND_AGENT, KIND_AGENT_INPUT, KIND_AGENT_PROFILE,
+    KIND_ARTIFACT, KIND_CONFIGURED_MODEL, KIND_INTERACTION, KIND_MODEL_PROVIDER, KIND_TOOL_CALL,
 };
 use cobordum_app::auth_org_service::{
-    KIND_ACTOR, KIND_INVITATION, KIND_ORG_API_KEY, KIND_ORG_MEMBER,
+    KIND_ACTOR, KIND_INVITATION, KIND_ORG_API_KEY, KIND_PROJECT,
 };
 use cobordum_app::eval_learning_service::{KIND_EVAL_RUN, KIND_EVAL_SUITE, KIND_LEARNING_CYCLE};
 use cobordum_app::platform_service::{
@@ -31,8 +32,8 @@ use cobordum_app::secret_skill_memory_service::{
 };
 use cobordum_domain::agent_config::{ConfigSourceFormat, MemoryStoreAccess};
 use cobordum_domain::budget::{BudgetInterval, BudgetScope};
-use cobordum_domain::cron::CronTriggerTarget;
-use cobordum_domain::error::DomainError;
+use cobordum_domain::cron::{CronTrigger, CronTriggerTarget, render_cron_template};
+use cobordum_domain::error::{DomainError, DomainResult};
 use cobordum_domain::eval::EvalCase;
 use cobordum_domain::events::ContentBlock;
 use cobordum_domain::execution::{AgentInputDeliveryMode, ToolCallOutcome};
@@ -49,13 +50,19 @@ use cobordum_domain::webhook::{
     OtelAuthKind, OtelExporterEncoding, OtelExporterVariant, WebhookEventType, WebhookScopeType,
 };
 use cobordum_ports::model_provider::{ModelApiFormat, ModelApiVariant};
+use cobordum_ports::storage::StoredResource;
+use hmac::{Hmac, Mac};
 use serde::Deserialize;
+use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::time::Instant;
-use tower_http::cors::CorsLayer;
+use subtle::ConstantTimeEq;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
+
+type HmacSha256 = Hmac<Sha256>;
 
 const OPENAPI_YAML: &str = include_str!("../../../api/openapi/openapi.yaml");
 
@@ -225,6 +232,32 @@ pub fn build_router(app: Application) -> Router {
         .route("/orgs/{orgID}/projects/{projectID}/learning-cycles", get(list_learning_cycles).post(run_learning_cycle))
         .route("/orgs/{orgID}/projects/{projectID}/learning-cycles/{cycleID}", get(get_learning_cycle));
 
+    let cors_layer = if app.deps.config.allow_insecure_dev_defaults {
+        CorsLayer::permissive()
+    } else if let Ok(origin) = HeaderValue::from_str(&app.deps.config.public_url) {
+        CorsLayer::new()
+            .allow_origin(AllowOrigin::exact(origin))
+            .allow_methods([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::PATCH,
+                Method::DELETE,
+                Method::OPTIONS,
+            ])
+            .allow_headers([
+                header::AUTHORIZATION,
+                header::CONTENT_TYPE,
+                header::ACCEPT,
+                HeaderName::from_static("x-csrf-token"),
+                HeaderName::from_static("idempotency-key"),
+                HeaderName::from_static("traceparent"),
+            ])
+            .allow_credentials(true)
+    } else {
+        CorsLayer::new()
+    };
+
     Router::new()
         .nest("/api/v1", v1)
         // ---- Health, Readiness, Prometheus Metrics, OpenAPI, Installer ----
@@ -254,10 +287,146 @@ pub fn build_router(app: Application) -> Router {
         .route("/api/integrations/slack/actions", post(slack_actions_webhook))
         .route("/api/integrations/discord/{application_id}/interactions", post(discord_interactions_webhook))
         .route("/api/integrations/github/events", post(github_events_webhook))
+        .layer(middleware::from_fn_with_state(
+            app.clone(),
+            http_observability_middleware,
+        ))
         .layer(RequestBodyLimitLayer::new(48 * 1024 * 1024))
-        .layer(CorsLayer::permissive())
+        .layer(cors_layer)
         .layer(TraceLayer::new_for_http())
         .with_state(app)
+}
+
+/// Global HTTP observability middleware: propagates W3C `traceparent` and records Prometheus
+/// request count + latency histograms for every matched route.
+async fn http_observability_middleware(
+    State(app): State<Application>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let start = Instant::now();
+    let method = req.method().as_str().to_owned();
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|m| m.as_str().to_owned())
+        .unwrap_or_else(|| req.uri().path().to_owned());
+    let traceparent = req
+        .headers()
+        .get("traceparent")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| s.len() >= 55 && s.starts_with("00-"))
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let tid = Uuid::new_v4().simple().to_string();
+            let sid = &Uuid::new_v4().simple().to_string()[..16];
+            format!("00-{tid}-{sid}-01")
+        });
+
+    let span = tracing::info_span!(
+        "http.request",
+        http.method = %method,
+        http.route = %route,
+        traceparent = %traceparent,
+    );
+    let _enter = span.enter();
+    let mut resp = next.run(req).await;
+    let status = resp.status().as_u16();
+    app.deps
+        .metrics
+        .record_http_request(&method, &route, status, start.elapsed().as_secs_f64());
+    if let Ok(hv) = HeaderValue::from_str(&traceparent) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("traceparent"), hv);
+    }
+    resp
+}
+
+/// Enforces strict multi-tenant ownership on every fetched resource to prevent cross-tenant IDORs.
+fn verify_scope(
+    rec: &StoredResource,
+    org_id: Option<&str>,
+    project_id: Option<&str>,
+    parent_id: Option<&str>,
+    not_found_msg: &str,
+) -> DomainResult<()> {
+    if let Some(o) = org_id
+        && rec.org_id.as_deref() != Some(o)
+    {
+        return Err(DomainError::not_found(not_found_msg));
+    }
+    if let Some(p) = project_id
+        && rec.project_id.as_deref() != Some(p)
+    {
+        return Err(DomainError::not_found(not_found_msg));
+    }
+    if let Some(par) = parent_id
+        && rec.parent_id.as_deref() != Some(par)
+    {
+        return Err(DomainError::not_found(not_found_msg));
+    }
+    Ok(())
+}
+
+/// Loads a resource, verifies its tenant scope, and merges safe mutable fields from a PATCH/PUT body.
+async fn get_scoped_resource(
+    app: &Application,
+    kind: &str,
+    id: &str,
+    org_id: Option<&str>,
+    project_id: Option<&str>,
+    parent_id: Option<&str>,
+    not_found_msg: &str,
+) -> DomainResult<StoredResource> {
+    let rec = app
+        .deps
+        .resources
+        .get(kind, id)
+        .await?
+        .ok_or_else(|| DomainError::not_found(not_found_msg))?;
+    verify_scope(&rec, org_id, project_id, parent_id, not_found_msg)?;
+    Ok(rec)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn patch_scoped_resource(
+    app: &Application,
+    kind: &str,
+    id: &str,
+    org_id: Option<&str>,
+    project_id: Option<&str>,
+    parent_id: Option<&str>,
+    patch_body: serde_json::Value,
+    not_found_msg: &str,
+) -> DomainResult<serde_json::Value> {
+    let mut rec =
+        get_scoped_resource(app, kind, id, org_id, project_id, parent_id, not_found_msg).await?;
+    let immutable = [
+        "id",
+        "org_id",
+        "project_id",
+        "created_at",
+        "secret_hash",
+        "token_hash",
+        "password_hash",
+        "encrypted_payload",
+    ];
+    if let (Some(dst), Some(src)) = (rec.payload.as_object_mut(), patch_body.as_object()) {
+        for (k, v) in src {
+            if !immutable.contains(&k.as_str()) {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        let now = app.deps.clock.now();
+        dst.insert("updated_at".to_owned(), serde_json::json!(now));
+        if let Some(new_name) = dst.get("name").and_then(serde_json::Value::as_str) {
+            rec.name = Some(new_name.to_owned());
+        }
+        rec.updated_at = now;
+    }
+    let out = rec.payload.clone();
+    app.deps.resources.upsert(rec).await?;
+    Ok(out)
 }
 
 // ==================== SYSTEM / OBSERVABILITY / WELL-KNOWN HANDLERS ====================
@@ -428,6 +597,14 @@ async fn auth_signup(
     State(app): State<Application>,
     Json(req): Json<SignupReq>,
 ) -> ApiResult<impl IntoResponse> {
+    let key = format!("auth:signup:{}", req.email.trim().to_ascii_lowercase());
+    let rl = app.deps.rate_limiter.check(&key, 5, 60, 5).await?;
+    if !rl.allowed {
+        return Err(ApiError(DomainError::rate_limited(
+            "too many signup attempts; try again later",
+            rl.retry_after_seconds,
+        )));
+    }
     let _ = app.auth_org.signup_request(&req.email).await?;
     Ok((StatusCode::ACCEPTED, Json(serde_json::json!({"status": "ok"}))))
 }
@@ -444,6 +621,17 @@ async fn auth_verify_email(
     State(app): State<Application>,
     Json(req): Json<VerifyEmailReq>,
 ) -> ApiResult<impl IntoResponse> {
+    let rl = app
+        .deps
+        .rate_limiter
+        .check("auth:verify_email", 10, 60, 10)
+        .await?;
+    if !rl.allowed {
+        return Err(ApiError(DomainError::rate_limited(
+            "too many email verification attempts",
+            rl.retry_after_seconds,
+        )));
+    }
     let tokens = app
         .auth_org
         .verify_signup_and_create_user(&req.token, &req.password, &req.display_name)
@@ -461,6 +649,14 @@ async fn auth_login(
     State(app): State<Application>,
     Json(req): Json<LoginReq>,
 ) -> ApiResult<impl IntoResponse> {
+    let key = format!("auth:login:{}", req.email.trim().to_ascii_lowercase());
+    let rl = app.deps.rate_limiter.check(&key, 10, 60, 10).await?;
+    if !rl.allowed {
+        return Err(ApiError(DomainError::rate_limited(
+            "too many login attempts; try again later",
+            rl.retry_after_seconds,
+        )));
+    }
     let tokens = app.auth_org.login(&req.email, &req.password).await?;
     Ok(session_cookie_response(tokens))
 }
@@ -491,8 +687,27 @@ fn session_cookie_response(
     )
 }
 
-async fn auth_logout() -> impl IntoResponse {
-    (StatusCode::OK, Json(serde_json::json!({"status": "ok"})))
+async fn auth_logout(State(app): State<Application>, headers: HeaderMap) -> impl IntoResponse {
+    if let Some(cookie_hdr) = headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+    {
+        for part in cookie_hdr.split(';') {
+            if let Some(tok) = part.trim().strip_prefix("omnara_session=") {
+                let _ = app.auth_org.logout_session(tok.trim()).await;
+            }
+        }
+    }
+    let mut out_headers = HeaderMap::new();
+    out_headers.append(
+        header::SET_COOKIE,
+        HeaderValue::from_static("omnara_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"),
+    );
+    out_headers.append(
+        header::SET_COOKIE,
+        HeaderValue::from_static("omnara_csrf=; SameSite=Lax; Path=/; Max-Age=0"),
+    );
+    (StatusCode::OK, out_headers, Json(serde_json::json!({"status": "ok"})))
 }
 
 async fn auth_connectors() -> Json<serde_json::Value> {
@@ -521,8 +736,18 @@ async fn get_me(
     Ok(Json(serde_json::json!({"user": user})))
 }
 
-async fn delete_me(AuthPrincipal(ctx): AuthPrincipal) -> ApiResult<StatusCode> {
-    ctx.require_user()?;
+async fn delete_me(
+    State(app): State<Application>,
+    AuthPrincipal(ctx): AuthPrincipal,
+) -> ApiResult<StatusCode> {
+    ctx.require_browser_session()?;
+    app.deps
+        .resources
+        .soft_delete(
+            cobordum_app::auth_org_service::KIND_USER,
+            &ctx.principal_id.encode(),
+        )
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -580,21 +805,23 @@ async fn list_my_invitations(
 }
 
 async fn accept_invitation(
+    State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
     Path(inv_id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    ctx.require_user()?;
-    let _ = PublicId::parse(IdKind::OrgInvitation, &inv_id)?;
-    Ok(Json(serde_json::json!({"status": "accepted"})))
+    let id = PublicId::parse(IdKind::OrgInvitation, &inv_id)?;
+    let status = app.auth_org.respond_invitation(&ctx, id, true).await?;
+    Ok(Json(serde_json::json!({"status": status})))
 }
 
 async fn decline_invitation(
+    State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
     Path(inv_id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    ctx.require_user()?;
-    let _ = PublicId::parse(IdKind::OrgInvitation, &inv_id)?;
-    Ok(Json(serde_json::json!({"status": "declined"})))
+    let id = PublicId::parse(IdKind::OrgInvitation, &inv_id)?;
+    let status = app.auth_org.respond_invitation(&ctx, id, false).await?;
+    Ok(Json(serde_json::json!({"status": status})))
 }
 
 async fn get_tool_catalog() -> Json<serde_json::Value> {
@@ -870,9 +1097,19 @@ async fn delete_project(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_org(oid, Action::OrgManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_PROJECT,
+        &pid.encode(),
+        Some(&oid.encode()),
+        None,
+        None,
+        "project not found",
+    )
+    .await?;
     app.deps
         .resources
-        .soft_delete(cobordum_app::auth_org_service::KIND_PROJECT, &pid.encode())
+        .soft_delete(KIND_PROJECT, &pid.encode())
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -931,11 +1168,7 @@ async fn delete_org_member(
 ) -> ApiResult<StatusCode> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let uid = PublicId::parse(IdKind::User, &user_id)?;
-    ctx.require_org(oid, Action::OrgManage)?;
-    app.deps
-        .resources
-        .soft_delete(KIND_ORG_MEMBER, &format!("{}:{}", oid.encode(), uid.encode()))
-        .await?;
+    app.auth_org.remove_org_member(&ctx, oid, uid).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1021,12 +1254,16 @@ async fn get_org_api_key(
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::OrgManage)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_ORG_API_KEY, &key_id)
-        .await?
-        .ok_or_else(|| DomainError::not_found("API key not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_ORG_API_KEY,
+        &key_id,
+        Some(&oid.encode()),
+        None,
+        None,
+        "API key not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"api_key": rec.payload})))
 }
 
@@ -1034,8 +1271,28 @@ async fn patch_org_api_key(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
     Path((org_id, key_id)): Path<(String, String)>,
+    body: Option<Json<serde_json::Value>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    get_org_api_key(State(app), AuthPrincipal(ctx), Path((org_id, key_id))).await
+    let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    ctx.require_org(oid, Action::OrgManage)?;
+    let patch = body.map(|b| b.0).unwrap_or_else(|| serde_json::json!({}));
+    if patch.get("role").and_then(serde_json::Value::as_str) == Some("owner") {
+        return Err(ApiError(DomainError::validation(
+            "org API keys cannot hold the owner role",
+        )));
+    }
+    let updated = patch_scoped_resource(
+        &app,
+        KIND_ORG_API_KEY,
+        &key_id,
+        Some(&oid.encode()),
+        None,
+        None,
+        patch,
+        "API key not found",
+    )
+    .await?;
+    Ok(Json(serde_json::json!({"api_key": updated})))
 }
 
 async fn revoke_org_api_key(
@@ -1045,6 +1302,16 @@ async fn revoke_org_api_key(
 ) -> ApiResult<StatusCode> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::OrgManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_ORG_API_KEY,
+        &key_id,
+        Some(&oid.encode()),
+        None,
+        None,
+        "API key not found",
+    )
+    .await?;
     app.deps.resources.soft_delete(KIND_ORG_API_KEY, &key_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1123,6 +1390,16 @@ async fn delete_org_invitation(
 ) -> ApiResult<StatusCode> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::OrgManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_INVITATION,
+        &inv_id,
+        Some(&oid.encode()),
+        None,
+        None,
+        "invitation not found",
+    )
+    .await?;
     app.deps.resources.soft_delete(KIND_INVITATION, &inv_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1179,12 +1456,16 @@ async fn get_actor(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::ProjectRead)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_ACTOR, &actor_id)
-        .await?
-        .ok_or_else(|| DomainError::not_found("actor not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_ACTOR,
+        &actor_id,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "actor not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"actor": rec.payload})))
 }
 
@@ -1270,12 +1551,16 @@ async fn get_secret(
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::OrgRead)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_SECRET, &secret_id)
-        .await?
-        .ok_or_else(|| DomainError::not_found("secret not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_SECRET,
+        &secret_id,
+        Some(&oid.encode()),
+        None,
+        None,
+        "secret not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"secret": rec.payload})))
 }
 
@@ -1283,8 +1568,22 @@ async fn patch_secret(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
     Path((org_id, secret_id)): Path<(String, String)>,
+    body: Option<Json<serde_json::Value>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    get_secret(State(app), AuthPrincipal(ctx), Path((org_id, secret_id))).await
+    let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    ctx.require_org(oid, Action::OrgSecretsManage)?;
+    let updated = patch_scoped_resource(
+        &app,
+        KIND_SECRET,
+        &secret_id,
+        Some(&oid.encode()),
+        None,
+        None,
+        body.map(|b| b.0).unwrap_or_else(|| serde_json::json!({})),
+        "secret not found",
+    )
+    .await?;
+    Ok(Json(serde_json::json!({"secret": updated})))
 }
 
 async fn delete_secret(
@@ -1294,17 +1593,38 @@ async fn delete_secret(
 ) -> ApiResult<StatusCode> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::OrgSecretsManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_SECRET,
+        &secret_id,
+        Some(&oid.encode()),
+        None,
+        None,
+        "secret not found",
+    )
+    .await?;
     app.deps.resources.soft_delete(KIND_SECRET, &secret_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+struct AddSecretVersionReq {
+    payload: BTreeMap<String, String>,
+}
+
 async fn add_secret_version(
+    State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
     Path((org_id, secret_id)): Path<(String, String)>,
+    Json(req): Json<AddSecretVersionReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
-    ctx.require_org(oid, Action::OrgSecretsManage)?;
-    Ok(Json(serde_json::json!({"secret_id": secret_id, "status": "rotated"})))
+    let sid = PublicId::parse(IdKind::Secret, &secret_id)?;
+    let meta = app
+        .secret_skill_memory
+        .add_secret_version(&ctx, oid, sid, req.payload)
+        .await?;
+    Ok(Json(serde_json::json!({"secret": meta, "status": "rotated"})))
 }
 
 #[derive(Deserialize)]
@@ -1346,26 +1666,40 @@ async fn create_secret_grant(
 async fn get_secret_grant(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
-    Path((org_id, _secret_id, grant_id)): Path<(String, String, String)>,
+    Path((org_id, secret_id, grant_id)): Path<(String, String, String)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::OrgRead)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_SECRET_GRANT, &grant_id)
-        .await?
-        .ok_or_else(|| DomainError::not_found("grant not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_SECRET_GRANT,
+        &grant_id,
+        Some(&oid.encode()),
+        None,
+        Some(&secret_id),
+        "grant not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"grant": rec.payload})))
 }
 
 async fn delete_secret_grant(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
-    Path((org_id, _secret_id, grant_id)): Path<(String, String, String)>,
+    Path((org_id, secret_id, grant_id)): Path<(String, String, String)>,
 ) -> ApiResult<StatusCode> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::OrgSecretsManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_SECRET_GRANT,
+        &grant_id,
+        Some(&oid.encode()),
+        None,
+        Some(&secret_id),
+        "grant not found",
+    )
+    .await?;
     app.deps.resources.hard_delete(KIND_SECRET_GRANT, &grant_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1394,12 +1728,16 @@ async fn get_project_secret(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::ProjectSecretsList)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_SECRET, &secret_id)
-        .await?
-        .ok_or_else(|| DomainError::not_found("secret not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_SECRET,
+        &secret_id,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "secret not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"secret": rec.payload})))
 }
 
@@ -1459,12 +1797,16 @@ async fn get_skill(
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::OrgRead)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_SKILL, &skill_id)
-        .await?
-        .ok_or_else(|| DomainError::not_found("skill not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_SKILL,
+        &skill_id,
+        Some(&oid.encode()),
+        None,
+        None,
+        "skill not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"skill": rec.payload})))
 }
 
@@ -1484,6 +1826,16 @@ async fn delete_skill(
 ) -> ApiResult<StatusCode> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::OrgManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_SKILL,
+        &skill_id,
+        Some(&oid.encode()),
+        None,
+        None,
+        "skill not found",
+    )
+    .await?;
     app.deps.resources.soft_delete(KIND_SKILL, &skill_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1522,26 +1874,40 @@ async fn create_skill_grant(
 async fn get_skill_grant(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
-    Path((org_id, _skill_id, grant_id)): Path<(String, String, String)>,
+    Path((org_id, skill_id, grant_id)): Path<(String, String, String)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::OrgRead)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_SKILL_GRANT, &grant_id)
-        .await?
-        .ok_or_else(|| DomainError::not_found("skill grant not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_SKILL_GRANT,
+        &grant_id,
+        Some(&oid.encode()),
+        None,
+        Some(&skill_id),
+        "skill grant not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"grant": rec.payload})))
 }
 
 async fn delete_skill_grant(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
-    Path((org_id, _skill_id, grant_id)): Path<(String, String, String)>,
+    Path((org_id, skill_id, grant_id)): Path<(String, String, String)>,
 ) -> ApiResult<StatusCode> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::OrgManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_SKILL_GRANT,
+        &grant_id,
+        Some(&oid.encode()),
+        None,
+        Some(&skill_id),
+        "skill grant not found",
+    )
+    .await?;
     app.deps.resources.hard_delete(KIND_SKILL_GRANT, &grant_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1615,12 +1981,16 @@ async fn get_memory_store(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::ProjectRead)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_MEMORY_STORE, &store_id)
-        .await?
-        .ok_or_else(|| DomainError::not_found("memory store not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_MEMORY_STORE,
+        &store_id,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "memory store not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"memory_store": rec.payload})))
 }
 
@@ -1628,8 +1998,23 @@ async fn patch_memory_store(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
     Path((org_id, project_id, store_id)): Path<(String, String, String)>,
+    body: Option<Json<serde_json::Value>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    get_memory_store(State(app), AuthPrincipal(ctx), Path((org_id, project_id, store_id))).await
+    let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    let pid = PublicId::parse(IdKind::Project, &project_id)?;
+    ctx.require_project(oid, pid, Action::ProjectManage)?;
+    let updated = patch_scoped_resource(
+        &app,
+        KIND_MEMORY_STORE,
+        &store_id,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        body.map(|b| b.0).unwrap_or_else(|| serde_json::json!({})),
+        "memory store not found",
+    )
+    .await?;
+    Ok(Json(serde_json::json!({"memory_store": updated})))
 }
 
 async fn delete_memory_store(
@@ -1641,6 +2026,16 @@ async fn delete_memory_store(
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     let sid = PublicId::parse(IdKind::MemoryStore, &store_id)?;
     ctx.require_project(oid, pid, Action::ProjectManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_MEMORY_STORE,
+        &sid.encode(),
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "memory store not found",
+    )
+    .await?;
     app.deps.resources.soft_delete(KIND_MEMORY_STORE, &sid.encode()).await?;
     let _ = app.deps.memory_files.purge_store(sid).await;
     Ok(StatusCode::NO_CONTENT)
@@ -1662,6 +2057,16 @@ async fn list_memory_files(
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     let sid = PublicId::parse(IdKind::MemoryStore, &store_id)?;
     ctx.require_project(oid, pid, Action::ProjectRead)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_MEMORY_STORE,
+        &sid.encode(),
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "memory store not found",
+    )
+    .await?;
     let files = app
         .secret_skill_memory
         .list_memory_files(sid, q.path.as_deref())
@@ -1679,6 +2084,16 @@ async fn download_memory_file(
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     let sid = PublicId::parse(IdKind::MemoryStore, &store_id)?;
     ctx.require_project(oid, pid, Action::ProjectRead)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_MEMORY_STORE,
+        &sid.encode(),
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "memory store not found",
+    )
+    .await?;
     let path = q
         .path
         .as_deref()
@@ -1706,6 +2121,16 @@ async fn write_memory_file(
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     let sid = PublicId::parse(IdKind::MemoryStore, &store_id)?;
     ctx.require_project(oid, pid, Action::ProjectManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_MEMORY_STORE,
+        &sid.encode(),
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "memory store not found",
+    )
+    .await?;
     let path = q
         .path
         .as_deref()
@@ -1727,6 +2152,16 @@ async fn delete_memory_file(
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     let sid = PublicId::parse(IdKind::MemoryStore, &store_id)?;
     ctx.require_project(oid, pid, Action::ProjectManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_MEMORY_STORE,
+        &sid.encode(),
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "memory store not found",
+    )
+    .await?;
     let path = q
         .path
         .as_deref()
@@ -1804,12 +2239,16 @@ async fn get_model_provider(
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::OrgRead)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_MODEL_PROVIDER, &mpc_id)
-        .await?
-        .ok_or_else(|| DomainError::not_found("model provider config not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_MODEL_PROVIDER,
+        &mpc_id,
+        Some(&oid.encode()),
+        None,
+        None,
+        "model provider config not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"model_provider_config": rec.payload})))
 }
 
@@ -1817,8 +2256,29 @@ async fn update_model_provider(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
     Path((org_id, mpc_id)): Path<(String, String)>,
+    body: Option<Json<serde_json::Value>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    get_model_provider(State(app), AuthPrincipal(ctx), Path((org_id, mpc_id))).await
+    let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    ctx.require_org(oid, Action::OrgManage)?;
+    let patch = body.map(|b| b.0).unwrap_or_else(|| serde_json::json!({}));
+    if let Some(url) = patch.get("base_url").and_then(serde_json::Value::as_str) {
+        app.deps
+            .config
+            .ssrf_policy
+            .validate_endpoint_url(url, "model provider")?;
+    }
+    let updated = patch_scoped_resource(
+        &app,
+        KIND_MODEL_PROVIDER,
+        &mpc_id,
+        Some(&oid.encode()),
+        None,
+        None,
+        patch,
+        "model provider config not found",
+    )
+    .await?;
+    Ok(Json(serde_json::json!({"model_provider_config": updated})))
 }
 
 async fn delete_model_provider(
@@ -1828,6 +2288,16 @@ async fn delete_model_provider(
 ) -> ApiResult<StatusCode> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::OrgManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_MODEL_PROVIDER,
+        &mpc_id,
+        Some(&oid.encode()),
+        None,
+        None,
+        "model provider config not found",
+    )
+    .await?;
     app.deps.resources.soft_delete(KIND_MODEL_PROVIDER, &mpc_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1839,12 +2309,16 @@ async fn get_provider_model_catalog(
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::OrgRead)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_MODEL_PROVIDER, &mpc_id)
-        .await?
-        .ok_or_else(|| DomainError::not_found("model provider config not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_MODEL_PROVIDER,
+        &mpc_id,
+        Some(&oid.encode()),
+        None,
+        None,
+        "model provider config not found",
+    )
+    .await?;
     let fmt: ModelApiFormat = rec
         .payload
         .get("api_format")
@@ -1854,7 +2328,7 @@ async fn get_provider_model_catalog(
         .payload
         .get("base_url")
         .and_then(serde_json::Value::as_str)
-        .unwrap_or("http://127.0.0.1:11434");
+        .unwrap_or(&app.deps.config.ollama_base_url);
     let models = app.deps.model_provider.list_models(fmt, base_url, None).await?;
     Ok(Json(serde_json::json!({"models": models})))
 }
@@ -1912,16 +2386,20 @@ async fn create_configured_model(
 async fn get_configured_model(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
-    Path((org_id, _mpc_id, mdl_id)): Path<(String, String, String)>,
+    Path((org_id, mpc_id, mdl_id)): Path<(String, String, String)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::OrgRead)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_CONFIGURED_MODEL, &mdl_id)
-        .await?
-        .ok_or_else(|| DomainError::not_found("configured model not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_CONFIGURED_MODEL,
+        &mdl_id,
+        Some(&oid.encode()),
+        None,
+        Some(&mpc_id),
+        "configured model not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"configured_model": rec.payload})))
 }
 
@@ -1929,17 +2407,41 @@ async fn update_configured_model(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
     Path((org_id, mpc_id, mdl_id)): Path<(String, String, String)>,
+    body: Option<Json<serde_json::Value>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    get_configured_model(State(app), AuthPrincipal(ctx), Path((org_id, mpc_id, mdl_id))).await
+    let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    ctx.require_org(oid, Action::OrgManage)?;
+    let updated = patch_scoped_resource(
+        &app,
+        KIND_CONFIGURED_MODEL,
+        &mdl_id,
+        Some(&oid.encode()),
+        None,
+        Some(&mpc_id),
+        body.map(|b| b.0).unwrap_or_else(|| serde_json::json!({})),
+        "configured model not found",
+    )
+    .await?;
+    Ok(Json(serde_json::json!({"configured_model": updated})))
 }
 
 async fn delete_configured_model(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
-    Path((org_id, _mpc_id, mdl_id)): Path<(String, String, String)>,
+    Path((org_id, mpc_id, mdl_id)): Path<(String, String, String)>,
 ) -> ApiResult<StatusCode> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::OrgManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_CONFIGURED_MODEL,
+        &mdl_id,
+        Some(&oid.encode()),
+        None,
+        Some(&mpc_id),
+        "configured model not found",
+    )
+    .await?;
     app.deps.resources.soft_delete(KIND_CONFIGURED_MODEL, &mdl_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1999,12 +2501,16 @@ async fn get_model_grant(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::ProjectRead)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_MODEL_GRANT, &grant_id)
-        .await?
-        .ok_or_else(|| DomainError::not_found("model grant not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_MODEL_GRANT,
+        &grant_id,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "model grant not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"model_grant": rec.payload})))
 }
 
@@ -2012,17 +2518,43 @@ async fn patch_model_grant(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
     Path((org_id, project_id, grant_id)): Path<(String, String, String)>,
+    body: Option<Json<serde_json::Value>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    get_model_grant(State(app), AuthPrincipal(ctx), Path((org_id, project_id, grant_id))).await
+    let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    let pid = PublicId::parse(IdKind::Project, &project_id)?;
+    ctx.require_org(oid, Action::OrgManage)?;
+    let updated = patch_scoped_resource(
+        &app,
+        KIND_MODEL_GRANT,
+        &grant_id,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        body.map(|b| b.0).unwrap_or_else(|| serde_json::json!({})),
+        "model grant not found",
+    )
+    .await?;
+    Ok(Json(serde_json::json!({"model_grant": updated})))
 }
 
 async fn delete_model_grant(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
-    Path((org_id, _project_id, grant_id)): Path<(String, String, String)>,
+    Path((org_id, project_id, grant_id)): Path<(String, String, String)>,
 ) -> ApiResult<StatusCode> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_org(oid, Action::OrgManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_MODEL_GRANT,
+        &grant_id,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "model grant not found",
+    )
+    .await?;
     app.deps.resources.hard_delete(KIND_MODEL_GRANT, &grant_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2113,6 +2645,9 @@ async fn get_agent_config(
     let cid = PublicId::parse(IdKind::AgentConfig, &config_id)?;
     ctx.require_project(oid, pid, Action::ProjectRead)?;
     let cfg = app.agent_runtime.get_agent_config(cid).await?;
+    if cfg.org_id != oid || cfg.project_id != pid {
+        return Err(ApiError(DomainError::not_found("agent config not found")));
+    }
     Ok(Json(serde_json::to_value(cfg).map_err(|e| DomainError::internal(e.to_string()))?))
 }
 
@@ -2126,6 +2661,9 @@ async fn get_agent_config_generated_source(
     let cid = PublicId::parse(IdKind::AgentConfig, &config_id)?;
     ctx.require_project(oid, pid, Action::ProjectRead)?;
     let cfg = app.agent_runtime.get_agent_config(cid).await?;
+    if cfg.org_id != oid || cfg.project_id != pid {
+        return Err(ApiError(DomainError::not_found("agent config not found")));
+    }
     Ok(Json(serde_json::json!({
         "source": cfg.source,
         "source_format": cfg.source_format,
@@ -2181,12 +2719,16 @@ async fn get_agent_profile(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::ProjectRead)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_AGENT_PROFILE, &prof_id)
-        .await?
-        .ok_or_else(|| DomainError::not_found("agent profile not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_AGENT_PROFILE,
+        &prof_id,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "agent profile not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"agent_profile": rec.payload})))
 }
 
@@ -2194,8 +2736,23 @@ async fn patch_agent_profile(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
     Path((org_id, project_id, prof_id)): Path<(String, String, String)>,
+    body: Option<Json<serde_json::Value>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    get_agent_profile(State(app), AuthPrincipal(ctx), Path((org_id, project_id, prof_id))).await
+    let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    let pid = PublicId::parse(IdKind::Project, &project_id)?;
+    ctx.require_project(oid, pid, Action::ProjectManage)?;
+    let updated = patch_scoped_resource(
+        &app,
+        KIND_AGENT_PROFILE,
+        &prof_id,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        body.map(|b| b.0).unwrap_or_else(|| serde_json::json!({})),
+        "agent profile not found",
+    )
+    .await?;
+    Ok(Json(serde_json::json!({"agent_profile": updated})))
 }
 
 async fn delete_agent_profile(
@@ -2206,6 +2763,16 @@ async fn delete_agent_profile(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::ProjectManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_AGENT_PROFILE,
+        &prof_id,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "agent profile not found",
+    )
+    .await?;
     app.deps.resources.soft_delete(KIND_AGENT_PROFILE, &prof_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2452,43 +3019,100 @@ async fn get_input_backlog(
 async fn cancel_agent_input(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
-    Path((org_id, project_id, _agent_id, input_id)): Path<(String, String, String, String)>,
+    Path((org_id, project_id, agent_id, input_id)): Path<(String, String, String, String)>,
 ) -> ApiResult<StatusCode> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::AgentOperate)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_AGENT_INPUT,
+        &input_id,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        Some(&agent_id),
+        "agent input not found",
+    )
+    .await?;
     app.deps.resources.soft_delete(KIND_AGENT_INPUT, &input_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn move_agent_input(
+    State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
-    Path((org_id, project_id, _agent_id, input_id)): Path<(String, String, String, String)>,
+    Path((org_id, project_id, agent_id, input_id)): Path<(String, String, String, String)>,
+    body: Option<Json<serde_json::Value>>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::AgentOperate)?;
-    Ok(Json(serde_json::json!({"input_id": input_id, "status": "moved"})))
+    let updated = patch_scoped_resource(
+        &app,
+        KIND_AGENT_INPUT,
+        &input_id,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        Some(&agent_id),
+        body.map(|b| b.0).unwrap_or_else(|| serde_json::json!({})),
+        "agent input not found",
+    )
+    .await?;
+    Ok(Json(serde_json::json!({"agent_input": updated, "status": "moved"})))
 }
 
 async fn promote_input_steering(
+    State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
-    Path((org_id, project_id, _agent_id, input_id)): Path<(String, String, String, String)>,
+    Path((org_id, project_id, agent_id, input_id)): Path<(String, String, String, String)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::AgentOperate)?;
-    Ok(Json(serde_json::json!({"input_id": input_id, "delivery_mode": "steering"})))
+    let mut rec = get_scoped_resource(
+        &app,
+        KIND_AGENT_INPUT,
+        &input_id,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        Some(&agent_id),
+        "agent input not found",
+    )
+    .await?;
+    let mut inp: AgentInputRecord = serde_json::from_value(rec.payload.clone())
+        .map_err(|e| DomainError::internal(e.to_string()))?;
+    inp.delivery_mode = AgentInputDeliveryMode::Steering;
+    rec.payload = serde_json::to_value(&inp).map_err(|e| DomainError::internal(e.to_string()))?;
+    rec.updated_at = app.deps.clock.now();
+    app.deps.resources.upsert(rec).await?;
+    Ok(Json(serde_json::json!({"input_id": input_id, "delivery_mode": "steering", "agent_input": inp})))
 }
 
 async fn demote_input_queued(
+    State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
-    Path((org_id, project_id, _agent_id, input_id)): Path<(String, String, String, String)>,
+    Path((org_id, project_id, agent_id, input_id)): Path<(String, String, String, String)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::AgentOperate)?;
-    Ok(Json(serde_json::json!({"input_id": input_id, "delivery_mode": "queued"})))
+    let mut rec = get_scoped_resource(
+        &app,
+        KIND_AGENT_INPUT,
+        &input_id,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        Some(&agent_id),
+        "agent input not found",
+    )
+    .await?;
+    let mut inp: AgentInputRecord = serde_json::from_value(rec.payload.clone())
+        .map_err(|e| DomainError::internal(e.to_string()))?;
+    inp.delivery_mode = AgentInputDeliveryMode::Queued;
+    rec.payload = serde_json::to_value(&inp).map_err(|e| DomainError::internal(e.to_string()))?;
+    rec.updated_at = app.deps.clock.now();
+    app.deps.resources.upsert(rec).await?;
+    Ok(Json(serde_json::json!({"input_id": input_id, "delivery_mode": "queued", "agent_input": inp})))
 }
 
 #[derive(Deserialize)]
@@ -2506,7 +3130,7 @@ async fn list_agent_events(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     let aid = PublicId::parse(IdKind::Agent, &agent_id)?;
-    ctx.require_project(oid, pid, Action::AgentRead)?;
+    let _ = app.agent_runtime.get_agent(&ctx, oid, pid, aid).await?;
     let events = app
         .deps
         .events
@@ -2523,7 +3147,7 @@ async fn list_agent_turns(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     let aid = PublicId::parse(IdKind::Agent, &agent_id)?;
-    ctx.require_project(oid, pid, Action::AgentRead)?;
+    let _ = app.agent_runtime.get_agent(&ctx, oid, pid, aid).await?;
     let events = app.deps.events.list_events(aid, 0, 500).await?;
     let mut seen = BTreeMap::new();
     for ev in events {
@@ -2547,7 +3171,7 @@ async fn list_turn_events(
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     let aid = PublicId::parse(IdKind::Agent, &agent_id)?;
     let tid = PublicId::parse(IdKind::AgentTurn, &turn_id)?;
-    ctx.require_project(oid, pid, Action::AgentRead)?;
+    let _ = app.agent_runtime.get_agent(&ctx, oid, pid, aid).await?;
     let events = app.deps.events.list_turn_events(aid, tid).await?;
     Ok(Json(serde_json::json!({"events": events})))
 }
@@ -2561,7 +3185,7 @@ async fn get_turn_trace(
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     let aid = PublicId::parse(IdKind::Agent, &agent_id)?;
     let tid = PublicId::parse(IdKind::AgentTurn, &turn_id)?;
-    ctx.require_project(oid, pid, Action::AgentRead)?;
+    let _ = app.agent_runtime.get_agent(&ctx, oid, pid, aid).await?;
     let events = app.deps.events.list_turn_events(aid, tid).await?;
     Ok(Json(serde_json::json!({
         "resourceSpans": [{
@@ -2614,17 +3238,21 @@ async fn list_agent_tool_calls(
 async fn get_tool_call(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
-    Path((org_id, project_id, _agent_id, tc_id)): Path<(String, String, String, String)>,
+    Path((org_id, project_id, agent_id, tc_id)): Path<(String, String, String, String)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::AgentRead)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_TOOL_CALL, &tc_id)
-        .await?
-        .ok_or_else(|| DomainError::not_found("tool call not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_TOOL_CALL,
+        &tc_id,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        Some(&agent_id),
+        "tool call not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"tool_call": rec.payload})))
 }
 
@@ -2703,28 +3331,42 @@ async fn resolve_interaction(
 async fn get_artifact(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
-    Path((org_id, project_id, _agent_id, art_id)): Path<(String, String, String, String)>,
+    Path((org_id, project_id, agent_id, art_id)): Path<(String, String, String, String)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::AgentRead)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_ARTIFACT, &art_id)
-        .await?
-        .ok_or_else(|| DomainError::not_found("artifact not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_ARTIFACT,
+        &art_id,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        Some(&agent_id),
+        "artifact not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"artifact": rec.payload})))
 }
 
 async fn get_artifact_content(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
-    Path((org_id, project_id, _agent_id, art_id)): Path<(String, String, String, String)>,
+    Path((org_id, project_id, agent_id, art_id)): Path<(String, String, String, String)>,
 ) -> ApiResult<impl IntoResponse> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::AgentRead)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_ARTIFACT,
+        &art_id,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        Some(&agent_id),
+        "artifact not found",
+    )
+    .await?;
     let (bytes, digest) = app
         .deps
         .blobs
@@ -2784,12 +3426,16 @@ async fn get_machine(
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::OrgRead)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_MACHINE, &machine_id)
-        .await?
-        .ok_or_else(|| DomainError::not_found("machine not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_MACHINE,
+        &machine_id,
+        Some(&oid.encode()),
+        None,
+        None,
+        "machine not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"machine": rec.payload})))
 }
 
@@ -2797,8 +3443,22 @@ async fn patch_machine(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
     Path((org_id, machine_id)): Path<(String, String)>,
+    body: Option<Json<serde_json::Value>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    get_machine(State(app), AuthPrincipal(ctx), Path((org_id, machine_id))).await
+    let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    ctx.require_org(oid, Action::MachineManage)?;
+    let updated = patch_scoped_resource(
+        &app,
+        KIND_MACHINE,
+        &machine_id,
+        Some(&oid.encode()),
+        None,
+        None,
+        body.map(|b| b.0).unwrap_or_else(|| serde_json::json!({})),
+        "machine not found",
+    )
+    .await?;
+    Ok(Json(serde_json::json!({"machine": updated})))
 }
 
 async fn delete_machine(
@@ -2808,6 +3468,16 @@ async fn delete_machine(
 ) -> ApiResult<StatusCode> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::MachineManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_MACHINE,
+        &machine_id,
+        Some(&oid.encode()),
+        None,
+        None,
+        "machine not found",
+    )
+    .await?;
     app.deps.resources.soft_delete(KIND_MACHINE, &machine_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2850,10 +3520,20 @@ async fn create_daemon_token(
 async fn revoke_daemon_token(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
-    Path((org_id, _machine_id, token_id)): Path<(String, String, String)>,
+    Path((org_id, machine_id, token_id)): Path<(String, String, String)>,
 ) -> ApiResult<StatusCode> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::MachineManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        cobordum_app::auth_org_service::KIND_DAEMON_TOKEN,
+        &token_id,
+        Some(&oid.encode()),
+        None,
+        Some(&machine_id),
+        "daemon token not found",
+    )
+    .await?;
     app.deps
         .resources
         .soft_delete(cobordum_app::auth_org_service::KIND_DAEMON_TOKEN, &token_id)
@@ -2932,22 +3612,37 @@ async fn get_machine_grant(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::ProjectRead)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_MACHINE_GRANT, &grant_id)
-        .await?
-        .ok_or_else(|| DomainError::not_found("machine grant not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_MACHINE_GRANT,
+        &grant_id,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "machine grant not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"machine_grant": rec.payload})))
 }
 
 async fn delete_machine_grant(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
-    Path((org_id, _project_id, grant_id)): Path<(String, String, String)>,
+    Path((org_id, project_id, grant_id)): Path<(String, String, String)>,
 ) -> ApiResult<StatusCode> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_org(oid, Action::OrgManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_MACHINE_GRANT,
+        &grant_id,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "machine grant not found",
+    )
+    .await?;
     app.deps.resources.hard_delete(KIND_MACHINE_GRANT, &grant_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -3017,12 +3712,16 @@ async fn get_machine_pool(
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::OrgRead)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_MACHINE_POOL, &pool_id)
-        .await?
-        .ok_or_else(|| DomainError::not_found("machine pool not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_MACHINE_POOL,
+        &pool_id,
+        Some(&oid.encode()),
+        None,
+        None,
+        "machine pool not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"machine_pool": rec.payload})))
 }
 
@@ -3030,8 +3729,22 @@ async fn update_machine_pool(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
     Path((org_id, pool_id)): Path<(String, String)>,
+    body: Option<Json<serde_json::Value>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    get_machine_pool(State(app), AuthPrincipal(ctx), Path((org_id, pool_id))).await
+    let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    ctx.require_org(oid, Action::MachineManage)?;
+    let updated = patch_scoped_resource(
+        &app,
+        KIND_MACHINE_POOL,
+        &pool_id,
+        Some(&oid.encode()),
+        None,
+        None,
+        body.map(|b| b.0).unwrap_or_else(|| serde_json::json!({})),
+        "machine pool not found",
+    )
+    .await?;
+    Ok(Json(serde_json::json!({"machine_pool": updated})))
 }
 
 async fn delete_machine_pool(
@@ -3041,6 +3754,16 @@ async fn delete_machine_pool(
 ) -> ApiResult<StatusCode> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::MachineManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_MACHINE_POOL,
+        &pool_id,
+        Some(&oid.encode()),
+        None,
+        None,
+        "machine pool not found",
+    )
+    .await?;
     app.deps.resources.soft_delete(KIND_MACHINE_POOL, &pool_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -3100,12 +3823,16 @@ async fn get_pool_grant(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::ProjectRead)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_POOL_GRANT, &grant_id)
-        .await?
-        .ok_or_else(|| DomainError::not_found("pool grant not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_POOL_GRANT,
+        &grant_id,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "pool grant not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"machine_pool_grant": rec.payload})))
 }
 
@@ -3113,17 +3840,43 @@ async fn patch_pool_grant(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
     Path((org_id, project_id, grant_id)): Path<(String, String, String)>,
+    body: Option<Json<serde_json::Value>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    get_pool_grant(State(app), AuthPrincipal(ctx), Path((org_id, project_id, grant_id))).await
+    let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    let pid = PublicId::parse(IdKind::Project, &project_id)?;
+    ctx.require_org(oid, Action::OrgManage)?;
+    let updated = patch_scoped_resource(
+        &app,
+        KIND_POOL_GRANT,
+        &grant_id,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        body.map(|b| b.0).unwrap_or_else(|| serde_json::json!({})),
+        "pool grant not found",
+    )
+    .await?;
+    Ok(Json(serde_json::json!({"machine_pool_grant": updated})))
 }
 
 async fn delete_pool_grant(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
-    Path((org_id, _project_id, grant_id)): Path<(String, String, String)>,
+    Path((org_id, project_id, grant_id)): Path<(String, String, String)>,
 ) -> ApiResult<StatusCode> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_org(oid, Action::OrgManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_POOL_GRANT,
+        &grant_id,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "pool grant not found",
+    )
+    .await?;
     app.deps.resources.hard_delete(KIND_POOL_GRANT, &grant_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -3180,15 +3933,36 @@ async fn daemon_end_runtime(
     Path(rt_id): Path<String>,
 ) -> ApiResult<StatusCode> {
     ctx.require_machine_daemon()?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_DAEMON_RUNTIME,
+        &rt_id,
+        None,
+        None,
+        Some(&ctx.principal_id.encode()),
+        "daemon runtime not found",
+    )
+    .await?;
     app.deps.resources.soft_delete(KIND_DAEMON_RUNTIME, &rt_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn daemon_sleep_runtime(
+    State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
-    Path(_rt_id): Path<String>,
+    Path(rt_id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     ctx.require_machine_daemon()?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_DAEMON_RUNTIME,
+        &rt_id,
+        None,
+        None,
+        Some(&ctx.principal_id.encode()),
+        "daemon runtime not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"sleep_approved": true})))
 }
 
@@ -3206,12 +3980,26 @@ async fn daemon_skill_archive(
     Path(skill_id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     ctx.require_machine_daemon()?;
-    let rec = app
+    let machine = app
         .deps
         .resources
-        .get(KIND_SKILL, &skill_id)
+        .get(KIND_MACHINE, &ctx.principal_id.encode())
         .await?
-        .ok_or_else(|| DomainError::not_found("skill not found"))?;
+        .ok_or_else(|| DomainError::not_found("machine not found"))?;
+    let machine_org_id = machine
+        .org_id
+        .as_deref()
+        .ok_or_else(|| DomainError::forbidden("machine has no organization scope"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_SKILL,
+        &skill_id,
+        Some(machine_org_id),
+        None,
+        None,
+        "skill not found",
+    )
+    .await?;
     let body = rec
         .payload
         .get("skill_md")
@@ -3232,11 +4020,8 @@ async fn daemon_upload_file(
     body: Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
     ctx.require_machine_daemon()?;
-    let digest = app
-        .deps
-        .blobs
-        .put_blob(&format!("daemon-upload/{proc_id}"), body)
-        .await?;
+    let key = format!("daemon-upload/{}/{proc_id}", ctx.principal_id.encode());
+    let digest = app.deps.blobs.put_blob(&key, body).await?;
     Ok(Json(serde_json::json!({"path": format!("/artifacts/{proc_id}"), "digest": digest})))
 }
 
@@ -3246,10 +4031,11 @@ async fn daemon_download_file(
     Path(proc_id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     ctx.require_machine_daemon()?;
+    let key = format!("daemon-upload/{}/{proc_id}", ctx.principal_id.encode());
     let (bytes, digest) = app
         .deps
         .blobs
-        .get_blob(&format!("daemon-upload/{proc_id}"))
+        .get_blob(&key)
         .await?
         .ok_or_else(|| DomainError::not_found("file not found"))?;
     let mut headers = HeaderMap::new();
@@ -3311,12 +4097,16 @@ async fn get_budget(
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::OrgManage)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_BUDGET, &budget_id)
-        .await?
-        .ok_or_else(|| DomainError::not_found("budget not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_BUDGET,
+        &budget_id,
+        Some(&oid.encode()),
+        None,
+        None,
+        "budget not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"budget": rec.payload})))
 }
 
@@ -3324,8 +4114,22 @@ async fn patch_budget(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
     Path((org_id, budget_id)): Path<(String, String)>,
+    body: Option<Json<serde_json::Value>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    get_budget(State(app), AuthPrincipal(ctx), Path((org_id, budget_id))).await
+    let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    ctx.require_org(oid, Action::OrgManage)?;
+    let updated = patch_scoped_resource(
+        &app,
+        KIND_BUDGET,
+        &budget_id,
+        Some(&oid.encode()),
+        None,
+        None,
+        body.map(|b| b.0).unwrap_or_else(|| serde_json::json!({})),
+        "budget not found",
+    )
+    .await?;
+    Ok(Json(serde_json::json!({"budget": updated})))
 }
 
 async fn delete_budget(
@@ -3335,6 +4139,16 @@ async fn delete_budget(
 ) -> ApiResult<StatusCode> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::OrgManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_BUDGET,
+        &budget_id,
+        Some(&oid.encode()),
+        None,
+        None,
+        "budget not found",
+    )
+    .await?;
     app.deps.resources.soft_delete(KIND_BUDGET, &budget_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -3437,12 +4251,16 @@ async fn get_cron_trigger(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::ProjectRead)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_CRON_TRIGGER, &cid)
-        .await?
-        .ok_or_else(|| DomainError::not_found("cron trigger not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_CRON_TRIGGER,
+        &cid,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "cron trigger not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"cron_trigger": rec.payload})))
 }
 
@@ -3450,8 +4268,23 @@ async fn patch_cron_trigger(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
     Path((org_id, project_id, cid)): Path<(String, String, String)>,
+    body: Option<Json<serde_json::Value>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    get_cron_trigger(State(app), AuthPrincipal(ctx), Path((org_id, project_id, cid))).await
+    let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    let pid = PublicId::parse(IdKind::Project, &project_id)?;
+    ctx.require_project(oid, pid, Action::ProjectManage)?;
+    let updated = patch_scoped_resource(
+        &app,
+        KIND_CRON_TRIGGER,
+        &cid,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        body.map(|b| b.0).unwrap_or_else(|| serde_json::json!({})),
+        "cron trigger not found",
+    )
+    .await?;
+    Ok(Json(serde_json::json!({"cron_trigger": updated})))
 }
 
 async fn delete_cron_trigger(
@@ -3462,18 +4295,127 @@ async fn delete_cron_trigger(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::ProjectManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_CRON_TRIGGER,
+        &cid,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "cron trigger not found",
+    )
+    .await?;
     app.deps.resources.soft_delete(KIND_CRON_TRIGGER, &cid).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn run_cron_trigger(
+    State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
     Path((org_id, project_id, cid)): Path<(String, String, String)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::AgentOperate)?;
-    Ok(Json(serde_json::json!({"cron_trigger_id": cid, "status": "fired"})))
+    let rec = get_scoped_resource(
+        &app,
+        KIND_CRON_TRIGGER,
+        &cid,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "cron trigger not found",
+    )
+    .await?;
+    let trigger: CronTrigger = serde_json::from_value(rec.payload)
+        .map_err(|e| DomainError::internal(e.to_string()))?;
+    let now = app.deps.clock.now();
+    let rendered = render_cron_template(
+        &trigger.message_template,
+        &trigger.name,
+        now,
+        trigger.last_fired_at,
+        &trigger.timezone,
+    )?;
+    match trigger.target {
+        CronTriggerTarget::Agent {
+            agent_id,
+            delivery_mode,
+        } => {
+            let mode = if delivery_mode.eq_ignore_ascii_case("steering") {
+                AgentInputDeliveryMode::Steering
+            } else {
+                AgentInputDeliveryMode::Queued
+            };
+            let (inp, _) = app
+                .agent_runtime
+                .send_input(
+                    &ctx,
+                    oid,
+                    pid,
+                    agent_id,
+                    vec![ContentBlock::Text {
+                        text: rendered,
+                        metadata: None,
+                    }],
+                    mode,
+                    Some(format!("cron:{}:{}", trigger.id.encode(), now.timestamp())),
+                    false,
+                )
+                .await?;
+            Ok(Json(serde_json::json!({
+                "cron_trigger_id": cid,
+                "status": "fired",
+                "agent_id": agent_id.encode(),
+                "agent_input_id": inp.id.encode(),
+            })))
+        }
+        CronTriggerTarget::Profile {
+            agent_profile_id,
+            agent_name,
+        } => {
+            let prf_rec = get_scoped_resource(
+                &app,
+                KIND_AGENT_PROFILE,
+                &agent_profile_id.encode(),
+                Some(&oid.encode()),
+                Some(&pid.encode()),
+                None,
+                "agent profile not found",
+            )
+            .await?;
+            let profile: AgentProfile = serde_json::from_value(prf_rec.payload)
+                .map_err(|e| DomainError::internal(e.to_string()))?;
+            let (agent, _) = app
+                .agent_runtime
+                .launch_agent(
+                    &ctx,
+                    oid,
+                    pid,
+                    profile.current_config_id,
+                    Some(profile.id),
+                    Some(agent_name.unwrap_or_else(|| format!("{}-cron", trigger.name))),
+                    Some(rendered),
+                    None,
+                    false,
+                )
+                .await?;
+            Ok(Json(serde_json::json!({
+                "cron_trigger_id": cid,
+                "status": "fired",
+                "agent_id": agent.id.encode(),
+            })))
+        }
+        CronTriggerTarget::Integration {
+            integration_id,
+            ..
+        } => Ok(Json(serde_json::json!({
+            "cron_trigger_id": cid,
+            "status": "fired",
+            "integration_id": integration_id.encode(),
+            "rendered_message": rendered,
+        }))),
+    }
 }
 
 #[derive(Deserialize)]
@@ -3528,12 +4470,16 @@ async fn get_event_webhook(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::ProjectRead)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_EVENT_WEBHOOK, &wid)
-        .await?
-        .ok_or_else(|| DomainError::not_found("event webhook not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_EVENT_WEBHOOK,
+        &wid,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "event webhook not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"event_webhook": rec.payload})))
 }
 
@@ -3541,8 +4487,30 @@ async fn patch_event_webhook(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
     Path((org_id, project_id, wid)): Path<(String, String, String)>,
+    body: Option<Json<serde_json::Value>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    get_event_webhook(State(app), AuthPrincipal(ctx), Path((org_id, project_id, wid))).await
+    let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    let pid = PublicId::parse(IdKind::Project, &project_id)?;
+    ctx.require_project(oid, pid, Action::ProjectManage)?;
+    let patch = body.map(|b| b.0).unwrap_or_else(|| serde_json::json!({}));
+    if let Some(url) = patch.get("url").and_then(serde_json::Value::as_str) {
+        app.deps
+            .config
+            .ssrf_policy
+            .validate_endpoint_url(url, "webhook")?;
+    }
+    let updated = patch_scoped_resource(
+        &app,
+        KIND_EVENT_WEBHOOK,
+        &wid,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        patch,
+        "event webhook not found",
+    )
+    .await?;
+    Ok(Json(serde_json::json!({"event_webhook": updated})))
 }
 
 async fn delete_event_webhook(
@@ -3553,6 +4521,16 @@ async fn delete_event_webhook(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::ProjectManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_EVENT_WEBHOOK,
+        &wid,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "event webhook not found",
+    )
+    .await?;
     app.deps.resources.soft_delete(KIND_EVENT_WEBHOOK, &wid).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -3629,12 +4607,16 @@ async fn get_otel_exporter(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::ProjectRead)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_OTEL_EXPORTER, &eid)
-        .await?
-        .ok_or_else(|| DomainError::not_found("OTel exporter not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_OTEL_EXPORTER,
+        &eid,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "OTel exporter not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"otel_exporter": rec.payload})))
 }
 
@@ -3642,8 +4624,30 @@ async fn patch_otel_exporter(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
     Path((org_id, project_id, eid)): Path<(String, String, String)>,
+    body: Option<Json<serde_json::Value>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    get_otel_exporter(State(app), AuthPrincipal(ctx), Path((org_id, project_id, eid))).await
+    let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    let pid = PublicId::parse(IdKind::Project, &project_id)?;
+    ctx.require_project(oid, pid, Action::ProjectManage)?;
+    let patch = body.map(|b| b.0).unwrap_or_else(|| serde_json::json!({}));
+    if let Some(url) = patch.get("endpoint_url").and_then(serde_json::Value::as_str) {
+        app.deps
+            .config
+            .ssrf_policy
+            .validate_endpoint_url(url, "OTel exporter")?;
+    }
+    let updated = patch_scoped_resource(
+        &app,
+        KIND_OTEL_EXPORTER,
+        &eid,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        patch,
+        "OTel exporter not found",
+    )
+    .await?;
+    Ok(Json(serde_json::json!({"otel_exporter": updated})))
 }
 
 async fn delete_otel_exporter(
@@ -3654,6 +4658,16 @@ async fn delete_otel_exporter(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::ProjectManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_OTEL_EXPORTER,
+        &eid,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "OTel exporter not found",
+    )
+    .await?;
     app.deps.resources.soft_delete(KIND_OTEL_EXPORTER, &eid).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -3716,12 +4730,16 @@ async fn get_integration(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::ProjectRead)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_INTEGRATION, &iid)
-        .await?
-        .ok_or_else(|| DomainError::not_found("integration not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_INTEGRATION,
+        &iid,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "integration not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"integration": rec.payload})))
 }
 
@@ -3729,8 +4747,23 @@ async fn update_integration(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
     Path((org_id, project_id, iid)): Path<(String, String, String)>,
+    body: Option<Json<serde_json::Value>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    get_integration(State(app), AuthPrincipal(ctx), Path((org_id, project_id, iid))).await
+    let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    let pid = PublicId::parse(IdKind::Project, &project_id)?;
+    ctx.require_project(oid, pid, Action::ProjectManage)?;
+    let updated = patch_scoped_resource(
+        &app,
+        KIND_INTEGRATION,
+        &iid,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        body.map(|b| b.0).unwrap_or_else(|| serde_json::json!({})),
+        "integration not found",
+    )
+    .await?;
+    Ok(Json(serde_json::json!({"integration": updated})))
 }
 
 async fn delete_integration(
@@ -3741,6 +4774,16 @@ async fn delete_integration(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::ProjectManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_INTEGRATION,
+        &iid,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "integration not found",
+    )
+    .await?;
     app.deps.resources.soft_delete(KIND_INTEGRATION, &iid).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -3801,28 +4844,42 @@ async fn create_integration_subscription(
 async fn get_integration_subscription(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
-    Path((org_id, project_id, _iid, sid)): Path<(String, String, String, String)>,
+    Path((org_id, project_id, iid, sid)): Path<(String, String, String, String)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::ProjectRead)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_INTEGRATION_SUB, &sid)
-        .await?
-        .ok_or_else(|| DomainError::not_found("subscription not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_INTEGRATION_SUB,
+        &sid,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        Some(&iid),
+        "subscription not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"subscription": rec.payload})))
 }
 
 async fn delete_integration_subscription(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
-    Path((org_id, project_id, _iid, sid)): Path<(String, String, String, String)>,
+    Path((org_id, project_id, iid, sid)): Path<(String, String, String, String)>,
 ) -> ApiResult<StatusCode> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::ProjectManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_INTEGRATION_SUB,
+        &sid,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        Some(&iid),
+        "subscription not found",
+    )
+    .await?;
     app.deps.resources.hard_delete(KIND_INTEGRATION_SUB, &sid).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -3857,31 +4914,153 @@ async fn list_github_repositories(
     Ok(Json(serde_json::json!({"repositories": []})))
 }
 
-async fn slack_events_webhook(Json(body): Json<serde_json::Value>) -> Json<serde_json::Value> {
+fn verify_slack_hmac(headers: &HeaderMap, body: &[u8], secret: &str) -> DomainResult<()> {
+    let ts_str = headers
+        .get("x-slack-request-timestamp")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| DomainError::unauthorized("missing X-Slack-Request-Timestamp"))?;
+    let ts: i64 = ts_str
+        .parse()
+        .map_err(|_| DomainError::unauthorized("invalid X-Slack-Request-Timestamp"))?;
+    let now = chrono::Utc::now().timestamp();
+    if (now - ts).abs() > 300 {
+        return Err(DomainError::unauthorized("Slack webhook timestamp skew exceeded 5 minutes"));
+    }
+    let sig_hdr = headers
+        .get("x-slack-signature")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("v0="))
+        .ok_or_else(|| DomainError::unauthorized("missing or malformed X-Slack-Signature"))?;
+    let provided = hex::decode(sig_hdr)
+        .map_err(|_| DomainError::unauthorized("invalid hex in X-Slack-Signature"))?;
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
+        .map_err(|_| DomainError::internal("invalid HMAC key"))?;
+    mac.update(format!("v0:{ts_str}:").as_bytes());
+    mac.update(body);
+    let expected = mac.finalize().into_bytes();
+    if !bool::from(expected.as_slice().ct_eq(&provided)) {
+        return Err(DomainError::unauthorized("invalid Slack webhook signature"));
+    }
+    Ok(())
+}
+
+async fn slack_events_webhook(
+    State(app): State<Application>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> ApiResult<Json<serde_json::Value>> {
+    if let Ok(secret) = std::env::var("SLACK_SIGNING_SECRET")
+        && !secret.is_empty()
+    {
+        verify_slack_hmac(&headers, &raw_body, &secret)?;
+    } else if !app.deps.config.allow_insecure_dev_defaults {
+        return Err(ApiError(DomainError::unauthorized(
+            "SLACK_SIGNING_SECRET is not configured",
+        )));
+    }
+    let body: serde_json::Value = serde_json::from_slice(&raw_body)
+        .map_err(|e| DomainError::validation(format!("invalid JSON body: {e}")))?;
     if body.get("type").and_then(serde_json::Value::as_str) == Some("url_verification")
         && let Some(challenge) = body.get("challenge").and_then(serde_json::Value::as_str)
     {
-        return Json(serde_json::json!({"challenge": challenge}));
+        return Ok(Json(serde_json::json!({"challenge": challenge})));
     }
-    Json(serde_json::json!({"ok": true}))
+    Ok(Json(serde_json::json!({"ok": true})))
 }
 
-async fn slack_actions_webhook() -> Json<serde_json::Value> {
-    Json(serde_json::json!({"ok": true}))
+async fn slack_actions_webhook(
+    State(app): State<Application>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> ApiResult<Json<serde_json::Value>> {
+    if let Ok(secret) = std::env::var("SLACK_SIGNING_SECRET")
+        && !secret.is_empty()
+    {
+        verify_slack_hmac(&headers, &raw_body, &secret)?;
+    } else if !app.deps.config.allow_insecure_dev_defaults {
+        return Err(ApiError(DomainError::unauthorized(
+            "SLACK_SIGNING_SECRET is not configured",
+        )));
+    }
+    Ok(Json(serde_json::json!({"ok": true})))
 }
 
 async fn discord_interactions_webhook(
+    State(app): State<Application>,
     Path(_app_id): Path<String>,
-    Json(body): Json<serde_json::Value>,
-) -> Json<serde_json::Value> {
-    if body.get("type").and_then(serde_json::Value::as_u64) == Some(1) {
-        return Json(serde_json::json!({"type": 1}));
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> ApiResult<Json<serde_json::Value>> {
+    if let Ok(pub_hex) = std::env::var("DISCORD_PUBLIC_KEY")
+        && !pub_hex.is_empty()
+    {
+        let sig_hex = headers
+            .get("x-signature-ed25519")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| DomainError::unauthorized("missing X-Signature-Ed25519"))?;
+        let ts = headers
+            .get("x-signature-timestamp")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| DomainError::unauthorized("missing X-Signature-Timestamp"))?;
+        let pk_bytes: [u8; 32] = hex::decode(&pub_hex)
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| DomainError::internal("invalid DISCORD_PUBLIC_KEY hex"))?;
+        let sig_bytes: [u8; 64] = hex::decode(sig_hex)
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| DomainError::unauthorized("invalid Discord Ed25519 signature hex"))?;
+        let vk = ed25519_dalek::VerifyingKey::from_bytes(&pk_bytes)
+            .map_err(|_| DomainError::internal("invalid Discord Ed25519 public key"))?;
+        let sig = ed25519_dalek::Signature::from_bytes(&sig_bytes);
+        let mut msg = Vec::with_capacity(ts.len() + raw_body.len());
+        msg.extend_from_slice(ts.as_bytes());
+        msg.extend_from_slice(&raw_body);
+        vk.verify_strict(&msg, &sig)
+            .map_err(|_| DomainError::unauthorized("invalid Discord interaction signature"))?;
+    } else if !app.deps.config.allow_insecure_dev_defaults {
+        return Err(ApiError(DomainError::unauthorized(
+            "DISCORD_PUBLIC_KEY is not configured",
+        )));
     }
-    Json(serde_json::json!({"type": 4, "data": {"content": "Acknowledged", "allowed_mentions": {"parse": []}}}))
+    let body: serde_json::Value = serde_json::from_slice(&raw_body)
+        .map_err(|e| DomainError::validation(format!("invalid JSON body: {e}")))?;
+    if body.get("type").and_then(serde_json::Value::as_u64) == Some(1) {
+        return Ok(Json(serde_json::json!({"type": 1})));
+    }
+    Ok(Json(serde_json::json!({"type": 4, "data": {"content": "Acknowledged", "allowed_mentions": {"parse": []}}})))
 }
 
-async fn github_events_webhook() -> Json<serde_json::Value> {
-    Json(serde_json::json!({"ok": true}))
+async fn github_events_webhook(
+    State(app): State<Application>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> ApiResult<Json<serde_json::Value>> {
+    if let Ok(secret) = std::env::var("GITHUB_WEBHOOK_SECRET")
+        && !secret.is_empty()
+    {
+        let sig_hdr = headers
+            .get("x-hub-signature-256")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("sha256="))
+            .ok_or_else(|| DomainError::unauthorized("missing or malformed X-Hub-Signature-256"))?;
+        let provided = hex::decode(sig_hdr)
+            .map_err(|_| DomainError::unauthorized("invalid hex in X-Hub-Signature-256"))?;
+        let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
+            .map_err(|_| DomainError::internal("invalid HMAC key"))?;
+        mac.update(&raw_body);
+        let expected = mac.finalize().into_bytes();
+        if !bool::from(expected.as_slice().ct_eq(&provided)) {
+            return Err(ApiError(DomainError::unauthorized(
+                "invalid GitHub webhook signature",
+            )));
+        }
+    } else if !app.deps.config.allow_insecure_dev_defaults {
+        return Err(ApiError(DomainError::unauthorized(
+            "GITHUB_WEBHOOK_SECRET is not configured",
+        )));
+    }
+    Ok(Json(serde_json::json!({"ok": true})))
 }
 
 // ==================== EVAL SUITES & SELF-RECURSIVE LEARNING API ====================
@@ -3995,12 +5174,16 @@ async fn get_eval_run(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::ProjectRead)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_EVAL_RUN, &run_id)
-        .await?
-        .ok_or_else(|| DomainError::not_found("eval run not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_EVAL_RUN,
+        &run_id,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "eval run not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"eval_run": rec.payload})))
 }
 
@@ -4052,11 +5235,15 @@ async fn get_learning_cycle(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::ProjectRead)?;
-    let rec = app
-        .deps
-        .resources
-        .get(KIND_LEARNING_CYCLE, &cycle_id)
-        .await?
-        .ok_or_else(|| DomainError::not_found("learning cycle not found"))?;
+    let rec = get_scoped_resource(
+        &app,
+        KIND_LEARNING_CYCLE,
+        &cycle_id,
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "learning cycle not found",
+    )
+    .await?;
     Ok(Json(serde_json::json!({"learning_cycle": rec.payload})))
 }

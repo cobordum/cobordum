@@ -10,7 +10,9 @@
 //! - `cobordum migrate`      — One-shot idempotent schema migration job
 //! - `cobordum audit verify` — Verifies the SHA3-256 tamper-evident audit chain & PQC checkpoint
 
+use base64::Engine as _;
 use clap::{Parser, Subcommand, ValueEnum};
+use futures::StreamExt as _;
 use cobordum_adapters::clock::{SystemClock, SystemIdGenerator};
 use cobordum_adapters::crypto_pqc::{
     Aes256GcmEnvelopeCrypto, Argon2idPasswordHasher, HybridPqcKem, HybridPqcSigner,
@@ -74,7 +76,13 @@ struct Cli {
     public_url: String,
 
     /// Sandbox isolation mode: `direct` (standard Omnara) or `dual` (optional Dual-Sandbox Contract Broker).
-    #[arg(long, env = "COBORDUM_SANDBOX_MODE", value_enum, default_value = "direct")]
+    #[arg(
+        long,
+        global = true,
+        env = "COBORDUM_SANDBOX_MODE",
+        value_enum,
+        default_value = "direct"
+    )]
     sandbox_mode: CliSandboxMode,
 
     /// Log format (`pretty` locally, `json` in K8s).
@@ -124,24 +132,100 @@ async fn compose_application(cli: &Cli) -> DomainResult<Application> {
     };
 
     let ssrf_allowlist = std::env::var("OMNARA_PRIVATE_ENDPOINT_CIDRS").unwrap_or_default();
-    let allow_loopback = std::env::var("OMNARA_ALLOW_INSECURE_DEV_DEFAULTS")
+    let allow_insecure_dev = std::env::var("OMNARA_ALLOW_INSECURE_DEV_DEFAULTS")
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true);
-    let ssrf_policy = SsrfPolicy::parse_allowlist(&ssrf_allowlist, allow_loopback)?;
+    let ssrf_policy = SsrfPolicy::parse_allowlist(&ssrf_allowlist, allow_insecure_dev)?;
 
-    let pqc_signer = Arc::new(HybridPqcSigner::generate("cobordum-pqc-sig-v1")?);
+    let pqc_key_id =
+        std::env::var("COBORDUM_PQC_KEY_ID").unwrap_or_else(|_| "cobordum-pqc-sig-v1".to_owned());
+    let pqc_signer = match std::env::var("COBORDUM_PQC_SIGNING_SEED_B64")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(seed_b64) => {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(seed_b64.trim())
+                .map_err(|e| {
+                    DomainError::validation(format!("invalid COBORDUM_PQC_SIGNING_SEED_B64: {e}"))
+                })?;
+            let seed: [u8; 32] = bytes.try_into().map_err(|_| {
+                DomainError::validation(
+                    "COBORDUM_PQC_SIGNING_SEED_B64 must decode to exactly 32 bytes",
+                )
+            })?;
+            Arc::new(HybridPqcSigner::from_seed(&pqc_key_id, &seed)?)
+        }
+        None if !allow_insecure_dev => {
+            return Err(DomainError::validation(
+                "COBORDUM_PQC_SIGNING_SEED_B64 is required when OMNARA_ALLOW_INSECURE_DEV_DEFAULTS=0",
+            ));
+        }
+        None => Arc::new(HybridPqcSigner::generate(&pqc_key_id)?),
+    };
+
     let pqc_kem = Arc::new(HybridPqcKem::generate()?);
-    let secret_crypto = Arc::new(Aes256GcmEnvelopeCrypto::dev_default()?);
+
+    let secret_crypto = match std::env::var("OMNARA_SECRET_ENCRYPTION_KEYS")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(keys_json) => {
+            let active_id = std::env::var("OMNARA_SECRET_ENCRYPTION_ACTIVE_KEY_ID")
+                .map_err(|_| {
+                    DomainError::validation(
+                        "OMNARA_SECRET_ENCRYPTION_ACTIVE_KEY_ID is required alongside OMNARA_SECRET_ENCRYPTION_KEYS",
+                    )
+                })?;
+            Arc::new(Aes256GcmEnvelopeCrypto::from_env_json(
+                &keys_json,
+                &active_id,
+            )?)
+        }
+        None if !allow_insecure_dev => {
+            return Err(DomainError::validation(
+                "OMNARA_SECRET_ENCRYPTION_KEYS is required when OMNARA_ALLOW_INSECURE_DEV_DEFAULTS=0",
+            ));
+        }
+        None => Arc::new(Aes256GcmEnvelopeCrypto::dev_default()?),
+    };
+
+    let skill_signing_key = match std::env::var("OMNARA_SKILL_DOWNLOAD_SIGNING_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(k) => base64::engine::general_purpose::STANDARD
+            .decode(k.trim())
+            .unwrap_or_else(|_| k.into_bytes()),
+        None if !allow_insecure_dev => {
+            return Err(DomainError::validation(
+                "OMNARA_SKILL_DOWNLOAD_SIGNING_KEY is required when OMNARA_ALLOW_INSECURE_DEV_DEFAULTS=0",
+            ));
+        }
+        None => AppConfig::default().skill_download_signing_key,
+    };
+
+    let ollama_base_url = std::env::var("OLLAMA_BASE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:11434".to_owned());
+    let allow_local_host_exec = std::env::var("COBORDUM_ALLOW_LOCAL_HOST_EXEC")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
     let metrics = Arc::new(PrometheusMetrics::new()?);
     let outbound = Arc::new(HttpOutboundDeliveryAdapter::new(ssrf_policy.clone())?);
 
     let config = AppConfig {
         public_url: cli.public_url.trim_end_matches('/').to_owned(),
         public_api_url: format!("{}/api/v1", cli.public_url.trim_end_matches('/')),
-        allow_insecure_dev_defaults: allow_loopback,
+        allow_insecure_dev_defaults: allow_insecure_dev,
         docker_pools_enabled: std::env::var("OMNARA_DOCKER_POOLS_ENABLED").as_deref() == Ok("1"),
         sandbox_mode: cli.sandbox_mode.into(),
         ssrf_policy: ssrf_policy.clone(),
+        skill_download_signing_key: skill_signing_key,
+        ollama_base_url,
+        allow_local_host_exec,
         ..AppConfig::default()
     };
 
@@ -195,8 +279,26 @@ async fn run_http_server(app: Application, addr: SocketAddr) -> DomainResult<()>
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
-    tracing::info!("received shutdown signal, draining gracefully");
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("received SIGINT, draining gracefully"),
+        _ = terminate => tracing::info!("received SIGTERM, draining gracefully"),
+    }
 }
 
 #[tokio::main]
@@ -235,9 +337,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!(
                 zone,
                 sandbox_mode = ?app.deps.config.sandbox_mode,
-                "worker loop online"
+                "worker loop online and subscribed to control event bus"
             );
-            shutdown_signal().await;
+            let mut control_rx = app.deps.event_bus.subscribe_control().await?;
+            let shutdown = shutdown_signal();
+            tokio::pin!(shutdown);
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown => break,
+                    msg = control_rx.next() => {
+                        match msg {
+                            Some(signal) => {
+                                tracing::debug!(zone, ?signal, "received worker control signal");
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
         }
         Commands::Maintenance { interval_secs } => {
             let app = compose_application(&cli).await?;

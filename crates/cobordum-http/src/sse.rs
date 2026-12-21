@@ -20,8 +20,18 @@ pub struct StreamEventsQuery {
     pub stream_deltas: Option<bool>,
 }
 
-/// Exact Omnara SSE stream: replays durable events from `after_sequence` / `Last-Event-ID`,
-/// then streams live durable + `tool_call_update` + optional `model_output_delta` with 10s heartbeat.
+struct SseGaugeGuard(Application);
+impl Drop for SseGaugeGuard {
+    fn drop(&mut self) {
+        self.0.deps.metrics.dec_active_sse_streams();
+    }
+}
+
+/// Race-free Omnara SSE stream:
+/// 1. Subscribes to live EventBus BEFORE reading replay events (zero missed events!).
+/// 2. Replays durable events from `after_sequence` / `Last-Event-ID`.
+/// 3. Deduplicates live durable events with sequence <= `last_replayed_seq`.
+/// 4. Tracks active SSE streams accurately via RAII Prometheus gauge guard.
 pub async fn stream_agent_events(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
@@ -46,18 +56,32 @@ pub async fn stream_agent_events(
         .unwrap_or(0);
     let include_deltas = query.stream_deltas.unwrap_or(false);
 
+    // Subscribe FIRST so events committed during replay are buffered instead of dropped!
+    let live_rx = app.deps.event_bus.subscribe_agent_stream(aid).await?;
     let replay_events = app.deps.events.list_events(aid, after_seq, 500).await?;
+    let last_replayed_seq = replay_events.last().map_or(after_seq, |e| e.sequence);
+
+    app.deps.metrics.inc_active_sse_streams();
+    let guard = SseGaugeGuard(app);
+
     let replay_stream = stream::iter(replay_events.into_iter().map(|ev| {
         let sse_ev = SseStreamEvent::AgentEvent(ev);
         Ok(to_axum_sse_event(&sse_ev))
     }));
 
-    let live_rx = app.deps.event_bus.subscribe_agent_stream(aid).await?;
-    let live_stream = live_rx.filter_map(move |ev| async move {
-        if !include_deltas && matches!(ev, SseStreamEvent::ModelOutputDelta(_)) {
-            return None;
+    let live_stream = live_rx.filter_map(move |ev| {
+        let _keep_guard = &guard;
+        async move {
+            if !include_deltas && matches!(ev, SseStreamEvent::ModelOutputDelta(_)) {
+                return None;
+            }
+            if let SseStreamEvent::AgentEvent(ref ae) = ev
+                && ae.sequence <= last_replayed_seq
+            {
+                return None;
+            }
+            Some(Ok(to_axum_sse_event(&ev)))
         }
-        Some(Ok(to_axum_sse_event(&ev)))
     });
 
     let combined = replay_stream.chain(live_stream);

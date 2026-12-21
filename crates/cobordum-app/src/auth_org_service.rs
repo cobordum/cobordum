@@ -123,6 +123,13 @@ impl AuthOrgService {
             .get(KIND_VERIFY_TOKEN, &token_hash)
             .await?
             .ok_or_else(|| DomainError::unauthorized("invalid or expired verification token"))?;
+        if let Some(exp_s) = rec.payload.get("expires_at").and_then(serde_json::Value::as_str)
+            && let Ok(exp) = chrono::DateTime::parse_from_rfc3339(exp_s)
+            && exp.with_timezone(&chrono::Utc) < self.deps.clock.now()
+        {
+            let _ = self.deps.resources.hard_delete(KIND_VERIFY_TOKEN, &token_hash).await;
+            return Err(DomainError::unauthorized("verification token has expired"));
+        }
         let email = rec
             .payload
             .get("email")
@@ -409,11 +416,38 @@ impl AuthOrgService {
         Ok(())
     }
 
-    /// Authenticate a Bearer token (`omnara_<kind>_v1_...`) or browser session token into an `AuthContext`.
-    pub async fn authenticate_bearer(&self, raw_token: &str) -> DomainResult<AuthContext> {
+    /// Authenticate a Bearer token (`omnara_<kind>_v1_...`) enforcing strict OAuth `/mcp` scoping
+    /// and zero org-role privilege for `MachineDaemon` tokens.
+    pub async fn authenticate_bearer(
+        &self,
+        raw_token: &str,
+        request_path: &str,
+    ) -> DomainResult<AuthContext> {
         let parsed = parse_bearer_token(raw_token)?;
         match parsed.kind {
-            BearerTokenKind::Pat | BearerTokenKind::Oauth => {
+            BearerTokenKind::Oauth => {
+                if !request_path.starts_with("/mcp") && request_path != "/api/auth/userinfo" {
+                    return Err(DomainError::forbidden(
+                        "OAuth bearer tokens are scoped strictly to /mcp and /api/auth/userinfo",
+                    ));
+                }
+                let Some(pat_rec) = self
+                    .deps
+                    .resources
+                    .find_by_name(KIND_PAT, None, None, &parsed.sha256_hash_hex)
+                    .await?
+                else {
+                    return Err(DomainError::unauthorized("invalid or revoked oauth token"));
+                };
+                let user_id_str = pat_rec
+                    .parent_id
+                    .as_deref()
+                    .ok_or_else(|| DomainError::unauthorized("corrupt oauth token"))?;
+                let user_id = PublicId::parse(IdKind::User, user_id_str)?;
+                self.build_auth_context(PrincipalKind::User, user_id, false)
+                    .await
+            }
+            BearerTokenKind::Pat => {
                 let Some(pat_rec) = self
                     .deps
                     .resources
@@ -457,21 +491,22 @@ impl AuthOrgService {
                     .as_deref()
                     .ok_or_else(|| DomainError::unauthorized("corrupt daemon token"))?;
                 let machine_id = PublicId::parse(IdKind::Machine, machine_id_str)?;
-                let mut org_roles = HashMap::new();
-                if let Some(org_s) = dt_rec.org_id.as_deref()
-                    && let Ok(oid) = PublicId::parse(IdKind::Organization, org_s)
-                {
-                    org_roles.insert(oid, OrgRole::Member);
-                }
+                // MachineDaemons strictly hold ZERO org or project roles!
                 Ok(AuthContext {
                     principal_kind: PrincipalKind::MachineDaemon,
                     principal_id: machine_id,
                     has_browser_session: false,
-                    org_roles,
+                    org_roles: HashMap::new(),
                     project_roles: HashMap::new(),
                 })
             }
         }
+    }
+
+    pub async fn logout_session(&self, session_token: &str) -> DomainResult<()> {
+        let hash = hash_token_sha256(session_token);
+        let _ = self.deps.resources.hard_delete(KIND_SESSION, &hash).await?;
+        Ok(())
     }
 
     pub async fn authenticate_session(
@@ -487,6 +522,13 @@ impl AuthOrgService {
             .get(KIND_SESSION, &hash)
             .await?
             .ok_or_else(|| DomainError::unauthorized("invalid or expired browser session"))?;
+        if let Some(exp_s) = rec.payload.get("expires_at").and_then(serde_json::Value::as_str)
+            && let Ok(exp) = chrono::DateTime::parse_from_rfc3339(exp_s)
+            && exp.with_timezone(&chrono::Utc) < self.deps.clock.now()
+        {
+            let _ = self.deps.resources.hard_delete(KIND_SESSION, &hash).await;
+            return Err(DomainError::unauthorized("browser session has expired"));
+        }
         if is_mutating {
             let expected_csrf = rec
                 .payload
@@ -971,6 +1013,128 @@ impl AuthOrgService {
             })
             .await?;
         Ok(())
+    }
+
+    pub async fn remove_org_member(
+        &self,
+        ctx: &AuthContext,
+        org_id: PublicId,
+        target_user_id: PublicId,
+    ) -> DomainResult<()> {
+        let actor_role = ctx
+            .effective_org_role(org_id)
+            .ok_or_else(|| DomainError::forbidden("not a member of this organization"))?;
+        let members = self.list_org_members(ctx, org_id).await?;
+        let owner_count = members.iter().filter(|m| m.role == OrgRole::Owner).count();
+        let target = members
+            .into_iter()
+            .find(|m| m.user_id == target_user_id)
+            .ok_or_else(|| DomainError::not_found("member not found"))?;
+        validate_membership_change(actor_role, Some(target.role), None, owner_count)?;
+        self.deps
+            .resources
+            .soft_delete(
+                KIND_ORG_MEMBER,
+                &format!("{}:{}", org_id.encode(), target_user_id.encode()),
+            )
+            .await?;
+        let _ = self
+            .audit
+            .record(
+                Some(org_id),
+                None,
+                Some(ctx.principal_id),
+                AuditCategory::Rbac,
+                "rbac.member_removed",
+                Some(target_user_id.encode()),
+                AuditOutcome::Succeeded,
+                Some("api"),
+                serde_json::json!({}),
+            )
+            .await;
+        Ok(())
+    }
+
+    pub async fn respond_invitation(
+        &self,
+        ctx: &AuthContext,
+        invitation_id: PublicId,
+        accept: bool,
+    ) -> DomainResult<OrgInvitation> {
+        ctx.require_user()?;
+        let me = self.get_me(ctx).await?;
+        let rec = self
+            .deps
+            .resources
+            .get(KIND_INVITATION, &invitation_id.encode())
+            .await?
+            .ok_or_else(|| DomainError::not_found("invitation not found"))?;
+        let mut inv: OrgInvitation = serde_json::from_value(rec.payload)
+            .map_err(|e| DomainError::internal(e.to_string()))?;
+        if !inv.email.eq_ignore_ascii_case(&me.email) {
+            return Err(DomainError::forbidden("invitation is addressed to another user"));
+        }
+        if inv.status != "pending" {
+            return Err(DomainError::conflict("invitation is no longer pending"));
+        }
+        let now = self.deps.clock.now();
+        if inv.expires_at < now {
+            return Err(DomainError::new(
+                cobordum_domain::error::ErrorCode::Gone,
+                "invitation has expired",
+            ));
+        }
+        inv.status = if accept {
+            "accepted".to_owned()
+        } else {
+            "declined".to_owned()
+        };
+        self.deps
+            .resources
+            .upsert(StoredResource {
+                id: inv.id.encode(),
+                org_id: Some(inv.org_id.encode()),
+                project_id: None,
+                parent_id: Some(inv.org_id.encode()),
+                kind: KIND_INVITATION.to_owned(),
+                name: Some(inv.email.clone()),
+                state: Some(inv.status.clone()),
+                payload: serde_json::to_value(&inv)
+                    .map_err(|e| DomainError::internal(e.to_string()))?,
+                created_at: inv.created_at,
+                updated_at: now,
+                deleted_at: None,
+            })
+            .await?;
+
+        if accept {
+            let membership = OrgMembership {
+                org_id: inv.org_id,
+                user_id: me.id,
+                role: inv.role,
+                email: me.email,
+                display_name: me.display_name,
+                created_at: now,
+            };
+            self.deps
+                .resources
+                .upsert(StoredResource {
+                    id: format!("{}:{}", inv.org_id.encode(), me.id.encode()),
+                    org_id: Some(inv.org_id.encode()),
+                    project_id: None,
+                    parent_id: Some(me.id.encode()),
+                    kind: KIND_ORG_MEMBER.to_owned(),
+                    name: None,
+                    state: Some("active".to_owned()),
+                    payload: serde_json::to_value(&membership)
+                        .map_err(|e| DomainError::internal(e.to_string()))?,
+                    created_at: now,
+                    updated_at: now,
+                    deleted_at: None,
+                })
+                .await?;
+        }
+        Ok(inv)
     }
 
     pub async fn create_invitation(

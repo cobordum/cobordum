@@ -74,13 +74,27 @@ impl AuditService {
             .await
     }
 
-    /// Verifies the full SHA3-256 hash chain and signs a NIST FIPS 204 ML-DSA-65 checkpoint if requested.
+    /// Verifies the full SHA3-256 hash chain (paginating across all entries) and verifies or signs
+    /// a NIST FIPS 204 ML-DSA-65 checkpoint.
     pub async fn verify_and_checkpoint(
         &self,
         create_checkpoint: bool,
     ) -> DomainResult<(AuditChainVerification, Option<AuditCheckpoint>)> {
-        let entries = self.deps.audit_log.list(None, 0, 5000).await?;
-        let verification = verify_audit_chain(&entries);
+        let mut all_entries = Vec::new();
+        let mut cursor = 0u64;
+        loop {
+            let page = self.deps.audit_log.list(None, cursor, 1000).await?;
+            if page.is_empty() {
+                break;
+            }
+            cursor = page.last().map_or(cursor, |e| e.sequence);
+            let len = page.len();
+            all_entries.extend(page);
+            if len < 1000 {
+                break;
+            }
+        }
+        let mut verification = verify_audit_chain(&all_entries);
         if verification.valid && create_checkpoint && verification.tip_sequence > 0 {
             let msg = format!(
                 "cobordum-audit-checkpoint-v1:{}:{}",
@@ -98,6 +112,14 @@ impl AuditService {
             return Ok((verification, Some(cp)));
         }
         let latest = self.deps.audit_log.latest_checkpoint().await?;
+        if verification.valid
+            && let Some(ref cp) = latest
+            && let Err(e) = self.verify_checkpoint_signature(cp).await
+        {
+            verification.valid = false;
+            verification.failure_reason =
+                Some(format!("PQC checkpoint signature verification failed: {e}"));
+        }
         Ok((verification, latest))
     }
 

@@ -11,3 +11,24 @@ patches:
       - op: replace
         path: /data/COBORDUM_SANDBOX_MODE
         value: "dual"
+  # Remove unified direct worker Deployment & HPA when hardened Dual-Sandbox workers are active
+  - target:
+      kind: Deployment
+      name: cobordum-worker
+    patch: |-
+      $patch: delete
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: cobordum-worker
+        namespace: cobordum
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: cobordum-worker
+    patch: |-
+      $patch: delete
+      apiVersion: autoscaling/v2
+      kind: HorizontalPodAutoscaler
+      metadata:
+        name: cobordum-worker
+        namespace: cobordum

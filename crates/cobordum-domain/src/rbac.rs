@@ -98,8 +98,13 @@ impl AuthContext {
         }
     }
 
-    /// Evaluate effective org role enforcing that OrgApiKeys can never hold Owner.
+    /// Evaluate effective org role enforcing that:
+    /// 1. MachineDaemons NEVER hold org/project API roles (strict isolation).
+    /// 2. OrgApiKeys can never hold Owner.
     pub fn effective_org_role(&self, org_id: PublicId) -> Option<OrgRole> {
+        if self.principal_kind == PrincipalKind::MachineDaemon {
+            return None;
+        }
         let role = self.org_roles.get(&org_id).copied()?;
         if self.principal_kind == PrincipalKind::OrgApiKey && role == OrgRole::Owner {
             return None;
@@ -324,6 +329,19 @@ mod tests {
         };
         assert!(!api_ctx.can_org(org_a, Action::OrgOwn));
         assert!(api_ctx.require_browser_session().is_err());
+
+        // MachineDaemon NEVER holds org/project permissions even if org_roles map contains an entry
+        let mut daemon_roles = HashMap::new();
+        daemon_roles.insert(org_a, OrgRole::Member);
+        let daemon_ctx = AuthContext {
+            principal_kind: PrincipalKind::MachineDaemon,
+            principal_id: PublicId::new(IdKind::Machine),
+            has_browser_session: false,
+            org_roles: daemon_roles,
+            project_roles: HashMap::new(),
+        };
+        assert!(!daemon_ctx.can_org(org_a, Action::OrgRead));
+        assert!(!daemon_ctx.can_project(org_a, proj_a, Action::ProjectRead));
     }
 
     #[test]

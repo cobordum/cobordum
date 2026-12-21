@@ -103,26 +103,48 @@ pub struct RecursiveLearningCycle {
     pub completed_at: DateTime<Utc>,
 }
 
-/// Safety invariant: recursive self-modification may NEVER weaken tool permissions
-/// (e.g. turning `AlwaysDeny` into `AlwaysAsk`/`AlwaysAllow`, or `AlwaysAsk` into `AlwaysAllow`).
+/// Strict safety invariant: recursive self-modification may NEVER:
+/// 1. Weaken any tool's permission mode (`AlwaysDeny` -> `AlwaysAsk`/`AlwaysAllow`, `AlwaysAsk` -> `AlwaysAllow`)
+/// 2. Re-enable a disabled tool (`enabled: false` -> `true`)
+/// 3. Introduce any new tool not present in the base config
+/// 4. Introduce any new writable memory store or new MCP server
 pub fn verify_no_permission_weakening(
     base: &CompiledAgentConfig,
     candidate: &CompiledAgentConfig,
 ) -> DomainResult<()> {
+    // Reject newly introduced tools
+    for tool_name in candidate.effective_tools.keys() {
+        if !base.effective_tools.contains_key(tool_name) {
+            return Err(DomainError::contract_violation(format!(
+                "recursive learning rejected: candidate introduced unauthorized tool '{tool_name}'"
+            )));
+        }
+    }
+
+    // Reject permission weakening or re-enabling disabled tools
     for (tool_name, base_entry) in &base.effective_tools {
+        let base_enabled = base_entry.enabled.unwrap_or(true);
         let base_mode = base_entry
             .permission
             .as_ref()
             .map_or(ToolPermissionMode::AlwaysAllow, |p| p.mode);
         if let Some(cand_entry) = candidate.effective_tools.get(tool_name) {
+            let cand_enabled = cand_entry.enabled.unwrap_or(true);
+            if !base_enabled && cand_enabled {
+                return Err(DomainError::contract_violation(format!(
+                    "recursive learning rejected: candidate re-enabled disabled tool '{tool_name}'"
+                )));
+            }
             let cand_mode = cand_entry
                 .permission
                 .as_ref()
                 .map_or(ToolPermissionMode::AlwaysAllow, |p| p.mode);
             let weakened = matches!(
                 (base_mode, cand_mode),
-                (ToolPermissionMode::AlwaysDeny, ToolPermissionMode::AlwaysAsk | ToolPermissionMode::AlwaysAllow)
-                    | (ToolPermissionMode::AlwaysAsk, ToolPermissionMode::AlwaysAllow)
+                (
+                    ToolPermissionMode::AlwaysDeny,
+                    ToolPermissionMode::AlwaysAsk | ToolPermissionMode::AlwaysAllow
+                ) | (ToolPermissionMode::AlwaysAsk, ToolPermissionMode::AlwaysAllow)
             );
             if weakened {
                 return Err(DomainError::contract_violation(format!(
@@ -131,6 +153,47 @@ pub fn verify_no_permission_weakening(
             }
         }
     }
+
+    // Reject newly added writable memory stores
+    let base_rw_stores: std::collections::BTreeSet<&str> = base
+        .definition
+        .memory_stores
+        .iter()
+        .flatten()
+        .filter(|m| m.access == crate::agent_config::MemoryStoreAccess::ReadWrite)
+        .map(|m| m.name.as_str())
+        .collect();
+    for m in candidate.definition.memory_stores.iter().flatten() {
+        if m.access == crate::agent_config::MemoryStoreAccess::ReadWrite
+            && !base_rw_stores.contains(m.name.as_str())
+        {
+            return Err(DomainError::contract_violation(format!(
+                "recursive learning rejected: candidate added unauthorized read_write memory store '{}'",
+                m.name
+            )));
+        }
+    }
+
+    // Reject newly added MCP servers
+    let base_mcp: std::collections::BTreeSet<&str> = base
+        .definition
+        .mcp
+        .iter()
+        .flat_map(|m| m.keys().map(String::as_str))
+        .collect();
+    for k in candidate
+        .definition
+        .mcp
+        .iter()
+        .flat_map(|m| m.keys().map(String::as_str))
+    {
+        if !base_mcp.contains(k) {
+            return Err(DomainError::contract_violation(format!(
+                "recursive learning rejected: candidate added unauthorized MCP server '{k}'"
+            )));
+        }
+    }
+
     Ok(())
 }
 

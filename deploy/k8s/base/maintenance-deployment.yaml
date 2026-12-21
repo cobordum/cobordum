@@ -18,6 +18,8 @@ spec:
         app.kubernetes.io/name: cobordum-maintenance
         cobordum.io/zone: maintenance
     spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532

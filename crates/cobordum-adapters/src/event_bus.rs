@@ -163,12 +163,17 @@ impl EventBusPort for PostgresNotifyEventBus {
         })
         .map_err(|e| DomainError::internal(e.to_string()))?;
         if payload.len() < 7500 {
-            let _ = sqlx::query("SELECT pg_notify('cobordum_agent_events', $1)")
+            // PgListener receives our own NOTIFY and fans out to `self.local` (avoids duplicate local delivery).
+            sqlx::query("SELECT pg_notify('cobordum_agent_events', $1)")
                 .bind(&payload)
                 .execute(&self.pool)
-                .await;
+                .await
+                .map_err(|e| DomainError::internal(e.to_string()))?;
+            Ok(())
+        } else {
+            // Oversized payloads (>7.5 KiB) fall back to local broadcast (remote subscribers replay from DB).
+            self.local.publish_agent_stream(root_or_agent_id, event).await
         }
-        self.local.publish_agent_stream(root_or_agent_id, event).await
     }
 
     async fn subscribe_agent_stream(

@@ -7,7 +7,8 @@ use cobordum_domain::error::{DomainError, ErrorCode};
 use cobordum_domain::rbac::AuthContext;
 
 /// Extracts and authenticates `AuthContext` from either `Authorization: Bearer ...`
-/// (including `Bearer provider-injected` + `X-Omnara-Machine-Token`) or browser session cookie + CSRF.
+/// (scoping `provider-injected` strictly to `/api/v1/daemon/*` and `oauth` strictly to `/mcp` + `/api/auth/userinfo`)
+/// or browser session cookie + CSRF validation on mutating requests.
 #[derive(Debug, Clone)]
 pub struct AuthPrincipal(pub AuthContext);
 
@@ -19,6 +20,7 @@ impl FromRequestParts<Application> for AuthPrincipal {
         state: &Application,
     ) -> Result<Self, Self::Rejection> {
         let is_mutating = !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS);
+        let req_path = parts.uri.path();
 
         // 1. Bearer token authentication
         if let Some(auth_hdr) = parts
@@ -28,6 +30,11 @@ impl FromRequestParts<Application> for AuthPrincipal {
             && let Some(raw_token) = auth_hdr.strip_prefix("Bearer ").map(str::trim)
         {
             let token = if raw_token == "provider-injected" {
+                if !req_path.starts_with("/api/v1/daemon/") {
+                    return Err(ApiError(DomainError::forbidden(
+                        "provider-injected tokens are restricted to daemon endpoints",
+                    )));
+                }
                 parts
                     .headers
                     .get("x-omnara-machine-token")
@@ -41,7 +48,7 @@ impl FromRequestParts<Application> for AuthPrincipal {
             } else {
                 raw_token
             };
-            let ctx = state.auth_org.authenticate_bearer(token).await?;
+            let ctx = state.auth_org.authenticate_bearer(token, req_path).await?;
             check_api_rate_limit(state, &ctx, is_mutating).await?;
             return Ok(AuthPrincipal(ctx));
         }

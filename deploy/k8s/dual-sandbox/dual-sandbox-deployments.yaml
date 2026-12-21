@@ -1,6 +1,6 @@
 # Optional Dual-Sandbox Deployments (enable via overlay with COBORDUM_SANDBOX_MODE=dual):
-# - Zone A (`cobordum-llm-worker`): Reasoning sandbox ONLY — egress to model providers + control-plane, zero exec privileges.
-# - Zone B (`cobordum-exec-worker`): Execution sandbox ONLY — zero LLM keys, verifies PQC ML-DSA-65 ExecutionGrants.
+# - Zone A (`cobordum-llm-worker`): Reasoning sandbox ONLY — egress to model providers + control-plane, zero exec privileges, mounts ONLY `cobordum-llm-secrets`.
+# - Zone B (`cobordum-exec-worker`): Execution sandbox ONLY — zero LLM keys, verifies PQC ML-DSA-65 ExecutionGrants, mounts ONLY `cobordum-exec-secrets`.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -21,6 +21,7 @@ spec:
         cobordum.io/zone: llm-sandbox
     spec:
       automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 35
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -34,12 +35,30 @@ spec:
             - configMapRef:
                 name: cobordum-config
             - secretRef:
-                name: cobordum-secrets
+                name: cobordum-llm-secrets
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 1000m
+              memory: 512Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: cobordum-llm-worker
+  namespace: cobordum
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cobordum-llm-worker
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -61,6 +80,7 @@ spec:
         cobordum.io/zone: exec-sandbox
     spec:
       automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 35
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -74,9 +94,27 @@ spec:
             - configMapRef:
                 name: cobordum-config
             - secretRef:
-                name: cobordum-secrets
+                name: cobordum-exec-secrets
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: 2000m
+              memory: 1Gi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: cobordum-exec-worker
+  namespace: cobordum
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cobordum-exec-worker

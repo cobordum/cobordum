@@ -289,7 +289,10 @@ impl AgentRuntimeService {
         config_id: PublicId,
     ) -> DomainResult<AgentProfile> {
         ctx.require_project(org_id, project_id, Action::ProjectManage)?;
-        let _ = self.get_agent_config(config_id).await?;
+        let cfg = self.get_agent_config(config_id).await?;
+        if cfg.org_id != org_id || cfg.project_id != project_id {
+            return Err(DomainError::not_found("agent config not found in project"));
+        }
         let now = self.deps.clock.now();
         let profile = AgentProfile {
             id: PublicId::new(IdKind::AgentProfile),
@@ -340,13 +343,19 @@ impl AgentRuntimeService {
             .ok_or_else(|| DomainError::not_found("agent profile not found"))?;
         let mut profile: AgentProfile = serde_json::from_value(rec.payload)
             .map_err(|e| DomainError::internal(e.to_string()))?;
+        if profile.org_id != org_id || profile.project_id != project_id {
+            return Err(DomainError::not_found("agent profile not found in project"));
+        }
         if profile.current_config_id != expected_current_config_id {
             return Err(DomainError::new(
                 ErrorCode::Conflict,
                 "expected_current_config_id mismatch",
             ));
         }
-        let _ = self.get_agent_config(new_config_id).await?;
+        let cfg = self.get_agent_config(new_config_id).await?;
+        if cfg.org_id != org_id || cfg.project_id != project_id {
+            return Err(DomainError::not_found("agent config not found in project"));
+        }
         profile.current_config_id = new_config_id;
         profile.current_generation += 1;
         profile.updated_at = self.deps.clock.now();
@@ -386,7 +395,10 @@ impl AgentRuntimeService {
         execute_synchronously: bool,
     ) -> DomainResult<(AgentRecord, Option<TurnRunSummary>)> {
         ctx.require_project(org_id, project_id, Action::AgentOperate)?;
-        let _ = self.get_agent_config(config_id).await?;
+        let cfg = self.get_agent_config(config_id).await?;
+        if cfg.org_id != org_id || cfg.project_id != project_id {
+            return Err(DomainError::not_found("agent config not found in project"));
+        }
         let now = self.deps.clock.now();
         let agent_id = PublicId::new(IdKind::Agent);
         let agent = AgentRecord {
@@ -572,6 +584,22 @@ impl AgentRuntimeService {
                 false,
             )
             .await?;
+        // Enforce Idempotency-Key deduplication for identical requests (conflict on divergent payload)
+        if let Some(ref key) = idempotency_key {
+            for r in &pending {
+                if let Ok(existing) = serde_json::from_value::<AgentInputRecord>(r.payload.clone())
+                    && existing.idempotency_key.as_deref() == Some(key.as_str())
+                {
+                    if existing.content_blocks == blocks && existing.delivery_mode == delivery_mode {
+                        return Ok(existing);
+                    }
+                    return Err(DomainError::new(
+                        ErrorCode::IdempotencyKeyConflict,
+                        "idempotency key already used with different input payload",
+                    ));
+                }
+            }
+        }
         let active_pending = pending
             .iter()
             .filter(|r| r.state.as_deref() == Some("received"))
@@ -1512,7 +1540,28 @@ impl AgentRuntimeService {
                                 .await
                             {
                                 Ok((text, structured)) => {
-                                    Ok((ToolCallOutcome::Succeeded, text, structured))
+                                    let out_gr = evaluate_text_guardrails(
+                                        &self.deps.config.default_guardrails,
+                                        &text,
+                                        current_taint,
+                                    );
+                                    for v in &out_gr.violations {
+                                        triggered_guardrails.push(v.rule_id.clone());
+                                    }
+                                    if !out_gr.allowed {
+                                        Ok((
+                                            ToolCallOutcome::Denied,
+                                            "tool output blocked by outbound guardrail policy"
+                                                .to_owned(),
+                                            None,
+                                        ))
+                                    } else {
+                                        Ok((
+                                            ToolCallOutcome::Succeeded,
+                                            out_gr.sanitized_text.unwrap_or(text),
+                                            structured,
+                                        ))
+                                    }
                                 }
                                 Err(err) => Ok((ToolCallOutcome::Failed, err.message, None)),
                             }
@@ -1735,9 +1784,22 @@ impl AgentRuntimeService {
                     .get("pattern")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("/memory");
+                let mounted: BTreeSet<&str> = compiled
+                    .definition
+                    .memory_stores
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|ms| ms.name.as_str())
+                    .collect();
                 let mut entries = Vec::new();
                 if let Some(rest) = pattern.strip_prefix("/memory/") {
                     let store_name = rest.split('/').next().unwrap_or("");
+                    if !mounted.contains(store_name) {
+                        return Err(DomainError::forbidden(format!(
+                            "memory store '{store_name}' is not mounted on this agent"
+                        )));
+                    }
                     if let Some(store) = self
                         .secret_skill_memory
                         .get_memory_store_by_name(agent.org_id, agent.project_id, store_name)
@@ -1781,6 +1843,18 @@ impl AgentRuntimeService {
                     let Some((store_name, rel_path)) = rest.split_once('/') else {
                         return Err(DomainError::validation("invalid /memory/<store>/<file> path"));
                     };
+                    let mounted = compiled
+                        .definition
+                        .memory_stores
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|ms| ms.name == store_name);
+                    if !mounted {
+                        return Err(DomainError::forbidden(format!(
+                            "memory store '{store_name}' is not mounted on this agent"
+                        )));
+                    }
                     let store = self
                         .secret_skill_memory
                         .get_memory_store_by_name(agent.org_id, agent.project_id, store_name)
@@ -1795,6 +1869,17 @@ impl AgentRuntimeService {
                     Ok((text, Some(val)))
                 } else if let Some(art_id_str) = path.strip_prefix("/artifacts/") {
                     let art_id = PublicId::parse(IdKind::Artifact, art_id_str)?;
+                    let art_rec = self
+                        .deps
+                        .resources
+                        .get(KIND_ARTIFACT, &art_id.encode())
+                        .await?
+                        .ok_or_else(|| DomainError::not_found("artifact not found"))?;
+                    let art: ArtifactRecord = serde_json::from_value(art_rec.payload)
+                        .map_err(|e| DomainError::internal(e.to_string()))?;
+                    if art.org_id != agent.org_id || art.project_id != agent.project_id {
+                        return Err(DomainError::not_found("artifact not found"));
+                    }
                     let (bytes, digest) = self
                         .deps
                         .blobs
@@ -1822,6 +1907,24 @@ impl AgentRuntimeService {
                 let (store_name, rel_path) = rest
                     .split_once('/')
                     .ok_or_else(|| DomainError::validation("expected /memory/<store>/<path>"))?;
+                let mount = compiled
+                    .definition
+                    .memory_stores
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .find(|ms| ms.name == store_name)
+                    .ok_or_else(|| {
+                        DomainError::forbidden(format!(
+                            "memory store '{store_name}' is not mounted on this agent"
+                        ))
+                    })?;
+                if mount.access != MemoryStoreAccess::ReadWrite {
+                    return Err(DomainError::new(
+                        ErrorCode::FileReadOnly,
+                        "memory store mount is read-only for this agent",
+                    ));
+                }
                 let store = self
                     .secret_skill_memory
                     .get_memory_store_by_name(agent.org_id, agent.project_id, store_name)
@@ -1888,9 +1991,22 @@ impl AgentRuntimeService {
                     .get("limit")
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(20) as usize;
+                let mounted: BTreeSet<&str> = compiled
+                    .definition
+                    .memory_stores
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|ms| ms.name.as_str())
+                    .collect();
                 let mut matches = Vec::new();
                 if let Some(rest) = path.strip_prefix("/memory/") {
                     let store_name = rest.split('/').next().unwrap_or("");
+                    if !mounted.contains(store_name) {
+                        return Err(DomainError::forbidden(format!(
+                            "memory store '{store_name}' is not mounted on this agent"
+                        )));
+                    }
                     if let Some(store) = self
                         .secret_skill_memory
                         .get_memory_store_by_name(agent.org_id, agent.project_id, store_name)
@@ -2073,6 +2189,11 @@ impl AgentRuntimeService {
                 Ok((val.to_string(), Some(val)))
             }
             "run_command" => {
+                if !self.deps.config.allow_local_host_exec {
+                    return Err(DomainError::forbidden(
+                        "local host shell execution is disabled; attach an isolated machine sandbox or set COBORDUM_ALLOW_LOCAL_HOST_EXEC=1 for local dev",
+                    ));
+                }
                 let cmd = tc
                     .input
                     .get("command")
@@ -2088,11 +2209,18 @@ impl AgentRuntimeService {
                     "zsh" => "zsh",
                     _ => "/bin/sh",
                 };
+                let isolated_dir = std::env::temp_dir()
+                    .join("cobordum-exec")
+                    .join(agent.id.encode());
+                let _ = tokio::fs::create_dir_all(&isolated_dir).await;
                 let mut command = tokio::process::Command::new(bin);
-                command.arg("-c").arg(cmd);
-                if let Some(cwd) = tc.input.get("cwd").and_then(serde_json::Value::as_str) {
-                    command.current_dir(cwd);
-                }
+                command
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("HOME", &isolated_dir)
+                    .current_dir(&isolated_dir)
+                    .arg("-c")
+                    .arg(cmd);
                 let output = tokio::time::timeout(
                     std::time::Duration::from_secs(30),
                     command.output(),
@@ -2160,6 +2288,35 @@ impl AgentRuntimeService {
                 }
             }
         }
+        let mut exec_only_secret_redactions = Vec::new();
+        if let Some(machines) = &compiled.definition.machine_sources {
+            for ms in machines {
+                for sec_name in ms.secret_env_overlay.values().flatten() {
+                    if let Ok(Some(sec_rec)) = self
+                        .deps
+                        .resources
+                        .find_by_name(
+                            crate::secret_skill_memory_service::KIND_SECRET,
+                            Some(&agent.org_id.encode()),
+                            Some(&agent.project_id.encode()),
+                            sec_name,
+                        )
+                        .await
+                        && let Ok(sec_id) = PublicId::parse(IdKind::Secret, &sec_rec.id)
+                        && let Ok(decrypted) = self
+                            .secret_skill_memory
+                            .decrypt_secret_internal(agent.org_id, sec_id)
+                            .await
+                    {
+                        for v in decrypted.values() {
+                            if !v.is_empty() {
+                                exec_only_secret_redactions.push(v.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
         SandboxContract {
             contract_id: self.deps.ids.next_uuid(),
             org_id: agent.org_id,
@@ -2174,7 +2331,7 @@ impl AgentRuntimeService {
             max_result_bytes: MAX_TOOL_RESULT_INLINE_BYTES,
             grant_ttl_seconds: 120,
             require_human_approval_on_tainted_escalation: true,
-            exec_only_secret_redactions: Vec::new(),
+            exec_only_secret_redactions,
         }
     }
 
@@ -2244,9 +2401,12 @@ impl AgentRuntimeService {
         if provider_config_name.eq_ignore_ascii_case("local-ollama")
             || provider_config_name.eq_ignore_ascii_case("ollama")
         {
-            let url = std::env::var("OLLAMA_BASE_URL")
-                .unwrap_or_else(|_| "http://127.0.0.1:11434".to_owned());
-            return Ok((ModelApiFormat::OllamaNative, ModelApiVariant::Default, url, None));
+            return Ok((
+                ModelApiFormat::OllamaNative,
+                ModelApiVariant::Default,
+                self.deps.config.ollama_base_url.clone(),
+                None,
+            ));
         }
         Err(DomainError::not_found(format!(
             "model provider config '{provider_config_name}' not found"

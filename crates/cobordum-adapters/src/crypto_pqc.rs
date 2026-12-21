@@ -22,7 +22,7 @@ use ed25519_dalek::{Signature as EdSignature, Signer as _, SigningKey, Verifier 
 use fips203::ml_kem_768;
 use fips203::traits::{Decaps, Encaps, KeyGen as KemKeyGen, SerDes as KemSerDes};
 use fips204::ml_dsa_65;
-use fips204::traits::{SerDes as DsaSerDes, Signer as _, Verifier as _};
+use fips204::traits::{KeyGen as DsaKeyGen, SerDes as DsaSerDes, Signer as _, Verifier as _};
 use hkdf::Hkdf;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -69,10 +69,22 @@ impl HybridPqcSigner {
     pub fn generate(key_id: impl Into<String>) -> DomainResult<Self> {
         let mut seed = Zeroizing::new([0u8; 32]);
         rand::rngs::OsRng.fill_bytes(seed.as_mut());
-        let ed_sk = SigningKey::from_bytes(&seed);
+        Self::from_seed(key_id, &seed)
+    }
+
+    /// Deterministically derives both Ed25519 and NIST FIPS 204 ML-DSA-65 keypairs from a persistent 32-byte seed,
+    /// enabling consistent PQC verification across pod restarts and multi-replica K8s deployments.
+    pub fn from_seed(key_id: impl Into<String>, master_seed: &[u8; 32]) -> DomainResult<Self> {
+        let hk = Hkdf::<Sha3_256>::new(Some(b"cobordum-pqc-signer-v1"), master_seed);
+        let mut ed_seed = Zeroizing::new([0u8; 32]);
+        let mut pq_seed = Zeroizing::new([0u8; 32]);
+        hk.expand(b"ed25519", ed_seed.as_mut())
+            .map_err(|_| DomainError::internal("HKDF ed25519 seed expand failed"))?;
+        hk.expand(b"ml-dsa-65", pq_seed.as_mut())
+            .map_err(|_| DomainError::internal("HKDF ml-dsa-65 seed expand failed"))?;
+        let ed_sk = SigningKey::from_bytes(&ed_seed);
         let ed_pk = ed_sk.verifying_key();
-        let (pq_pk, pq_sk) = ml_dsa_65::try_keygen()
-            .map_err(|e| DomainError::internal(format!("ML-DSA-65 keygen failed: {e}")))?;
+        let (pq_pk, pq_sk) = ml_dsa_65::KG::keygen_from_seed(&pq_seed);
         Ok(Self {
             key_id: key_id.into(),
             ed_sk,
@@ -366,6 +378,29 @@ impl Aes256GcmEnvelopeCrypto {
             active_key_id,
             keys,
         })
+    }
+
+    /// Loads versioned KEK ring from `OMNARA_SECRET_ENCRYPTION_KEYS` JSON + `OMNARA_SECRET_ENCRYPTION_ACTIVE_KEY_ID`.
+    pub fn from_env_json(keys_json: &str, active_key_id: &str) -> DomainResult<Self> {
+        let map: HashMap<String, String> = serde_json::from_str(keys_json).map_err(|e| {
+            DomainError::validation(format!("invalid OMNARA_SECRET_ENCRYPTION_KEYS JSON: {e}"))
+        })?;
+        let mut raw_keys = HashMap::with_capacity(map.len());
+        for (kid, b64) in map {
+            if kid.trim().is_empty() {
+                return Err(DomainError::validation("encryption key_id cannot be empty"));
+            }
+            let decoded = B64.decode(b64.trim()).map_err(|e| {
+                DomainError::validation(format!("invalid base64 for encryption key '{kid}': {e}"))
+            })?;
+            let arr: [u8; 32] = decoded.try_into().map_err(|_| {
+                DomainError::validation(format!(
+                    "encryption key '{kid}' must decode to exactly 32 bytes"
+                ))
+            })?;
+            raw_keys.insert(kid, arr);
+        }
+        Self::new(active_key_id.to_owned(), raw_keys)
     }
 
     pub fn dev_default() -> DomainResult<Self> {

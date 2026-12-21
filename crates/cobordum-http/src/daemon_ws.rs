@@ -4,11 +4,13 @@ use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Path, State, WebSocketUpgrade};
 use axum::response::IntoResponse;
 use cobordum_app::Application;
+use cobordum_app::platform_service::KIND_DAEMON_RUNTIME;
+use cobordum_domain::error::{DomainError, ErrorCode};
 use cobordum_domain::machine::{DAEMON_MAX_MESSAGE_BYTES, DaemonWsMessage};
 use cobordum_domain::public_id::{IdKind, PublicId};
 
 /// Outbound Machine Daemon WebSocket endpoint (`GET /api/v1/daemon/runtimes/{runtimeID}/socket`).
-/// Handles all 17 Omnara daemon wire protocol message types.
+/// Verifies runtime ownership (`parent_id == ctx.principal_id`) and tracks sockets atomically.
 pub async fn daemon_runtime_socket(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
@@ -17,6 +19,20 @@ pub async fn daemon_runtime_socket(
 ) -> ApiResult<impl IntoResponse> {
     ctx.require_machine_daemon()?;
     let rt_id = PublicId::parse(IdKind::DaemonRuntime, &runtime_id)?;
+    let rec = app
+        .deps
+        .resources
+        .get(KIND_DAEMON_RUNTIME, &rt_id.encode())
+        .await?
+        .ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::DaemonRuntimeUnregistered,
+                "daemon runtime is not registered",
+            )
+        })?;
+    if rec.parent_id.as_deref() != Some(&ctx.principal_id.encode()) {
+        return Err(DomainError::forbidden("daemon runtime belongs to another machine").into());
+    }
     Ok(ws
         .max_message_size(DAEMON_MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| handle_daemon_socket(app, rt_id, socket)))
@@ -24,7 +40,7 @@ pub async fn daemon_runtime_socket(
 
 async fn handle_daemon_socket(app: Application, runtime_id: PublicId, mut socket: WebSocket) {
     tracing::info!(runtime_id = %runtime_id, "daemon websocket connected");
-    app.deps.metrics.set_active_daemon_sockets(1);
+    app.deps.metrics.inc_active_daemon_sockets();
 
     while let Some(Ok(msg)) = socket.recv().await {
         match msg {
@@ -76,6 +92,6 @@ async fn handle_daemon_socket(app: Application, runtime_id: PublicId, mut socket
         }
     }
 
-    app.deps.metrics.set_active_daemon_sockets(0);
+    app.deps.metrics.dec_active_daemon_sockets();
     tracing::info!(runtime_id = %runtime_id, "daemon websocket disconnected");
 }

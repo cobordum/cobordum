@@ -13,6 +13,7 @@ spec:
       labels:
         app.kubernetes.io/name: cobordum-migrate
     spec:
+      automountServiceAccountToken: false
       restartPolicy: OnFailure
       securityContext:
         runAsNonRoot: true
@@ -28,6 +29,13 @@ spec:
                 name: cobordum-config
             - secretRef:
                 name: cobordum-secrets
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

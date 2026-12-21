@@ -77,7 +77,12 @@ impl EvalLearningService {
         pass_threshold_pct: u8,
     ) -> DomainResult<EvalSuite> {
         ctx.require_project(org_id, project_id, Action::ProjectManage)?;
-        let _ = self.runtime.get_agent_config(target_agent_config_id).await?;
+        let cfg = self.runtime.get_agent_config(target_agent_config_id).await?;
+        if cfg.org_id != org_id || cfg.project_id != project_id {
+            return Err(DomainError::not_found(
+                "target_agent_config_id not found in project",
+            ));
+        }
         let now = self.deps.clock.now();
         let suite = EvalSuite {
             id: self.deps.ids.next_uuid(),
@@ -133,6 +138,11 @@ impl EvalLearningService {
         ctx.require_project(suite.org_id, suite.project_id, Action::AgentOperate)?;
         let config_id = override_config_id.unwrap_or(suite.target_agent_config_id);
         let cfg = self.runtime.get_agent_config(config_id).await?;
+        if cfg.org_id != suite.org_id || cfg.project_id != suite.project_id {
+            return Err(DomainError::not_found(
+                "override_config_id does not belong to eval suite project",
+            ));
+        }
         let started_at = self.deps.clock.now();
 
         let mut case_results = Vec::with_capacity(suite.cases.len());
@@ -324,8 +334,7 @@ impl EvalLearningService {
         criterion: &str,
         min_score_pct: u8,
     ) -> AssertionOutcome {
-        let base_url =
-            std::env::var("OLLAMA_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".to_owned());
+        let base_url = self.deps.config.ollama_base_url.clone();
         let prompt = format!(
             "Evaluate the following agent response against the criterion.\n\
              Criterion: {criterion}\n\
@@ -478,6 +487,8 @@ impl EvalLearningService {
                 let delta_pct =
                     i16::from(cand_eval.mean_score_pct) - i16::from(current_eval.mean_score_pct);
 
+                let prev_eval_run_id = current_eval.id;
+                let prev_score_pct = current_eval.mean_score_pct;
                 let promoted = matches!(
                     outcome,
                     GenerationOutcome::Promoted | GenerationOutcome::ConvergedTargetReached
@@ -520,13 +531,9 @@ impl EvalLearningService {
                     generation,
                     base_config_id: base_cfg.id,
                     candidate_config_id: cand_cfg.id,
-                    base_eval_run_id: current_eval.id,
+                    base_eval_run_id: prev_eval_run_id,
                     candidate_eval_run_id: cand_eval.id,
-                    base_score_pct: if promoted {
-                        (i16::from(current_eval.mean_score_pct) - delta_pct).max(0) as u8
-                    } else {
-                        current_eval.mean_score_pct
-                    },
+                    base_score_pct: prev_score_pct,
                     candidate_score_pct: cand_eval.mean_score_pct,
                     delta_pct,
                     lessons_distilled: lessons,
@@ -634,8 +641,7 @@ impl EvalLearningService {
             .join("\n");
 
         // Ask reflector LLM to synthesize crisp corrective instruction
-        let base_url =
-            std::env::var("OLLAMA_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".to_owned());
+        let base_url = self.deps.config.ollama_base_url.clone();
         let prompt = format!(
             "An AI agent failed the following evaluation cases:\n{failure_summary}\n\n\
              Distill a concise, concrete corrective rule for the agent's system instruction so it passes all assertions.\n\

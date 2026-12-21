@@ -72,7 +72,20 @@ impl SecretSkillMemoryService {
             }
             SecretOwnerKind::User => {
                 ctx.require_user()?;
+                // Enforce strict RBAC on skill creation
+        match owner_kind {
+            SecretOwnerKind::Org => ctx.require_org(org_id, Action::OrgManage)?,
+            SecretOwnerKind::Project => {
+                let pid = owner_project_id.ok_or_else(|| {
+                    DomainError::validation("owner_project_id is required for project-owned skills")
+                })?;
+                ctx.require_project(org_id, pid, Action::ProjectManage)?;
+            }
+            SecretOwnerKind::User => {
+                ctx.require_user()?;
                 ctx.require_org(org_id, Action::OrgRead)?;
+            }
+        }
             }
         }
         let payload_keys = validate_secret_payload(kind, &payload)?;
@@ -201,6 +214,94 @@ impl SecretSkillMemoryService {
         self.deps.secret_crypto.decrypt_payload(&aad, &envelope)
     }
 
+    pub async fn add_secret_version(
+        &self,
+        ctx: &AuthContext,
+        org_id: PublicId,
+        secret_id: PublicId,
+        payload: BTreeMap<String, String>,
+    ) -> DomainResult<SecretMetadata> {
+        ctx.require_org(org_id, Action::OrgSecretsManage)?;
+        let sec_rec = self
+            .deps
+            .resources
+            .get(KIND_SECRET, &secret_id.encode())
+            .await?
+            .ok_or_else(|| DomainError::not_found("secret not found"))?;
+        if sec_rec.org_id.as_deref() != Some(&org_id.encode()) {
+            return Err(DomainError::not_found("secret not found in org"));
+        }
+        let mut meta: SecretMetadata = serde_json::from_value(sec_rec.payload)
+            .map_err(|e| DomainError::internal(e.to_string()))?;
+        let payload_keys = validate_secret_payload(meta.kind, &payload)?;
+        let next_ver = meta.current_version_number + 1;
+        let version_id = self.deps.ids.next_uuid().to_string();
+        let now = self.deps.clock.now();
+        let aad = SecretEnvelopeAad {
+            schema_version: 1,
+            org_id: org_id.encode(),
+            secret_id: secret_id.encode(),
+            version_id: version_id.clone(),
+            version_number: next_ver,
+            kind: meta.kind,
+            payload_keys: payload_keys.clone(),
+        };
+        let envelope = self.deps.secret_crypto.encrypt_payload(&aad, &payload)?;
+        meta.current_version_number = next_ver;
+        meta.payload_keys = payload_keys;
+        meta.updated_at = now;
+
+        self.deps
+            .resources
+            .upsert(StoredResource {
+                id: secret_id.encode(),
+                org_id: Some(org_id.encode()),
+                project_id: meta.owner_project_id.map(|p| p.encode()),
+                parent_id: Some(version_id.clone()),
+                kind: KIND_SECRET.to_owned(),
+                name: Some(meta.name.clone()),
+                state: Some("active".to_owned()),
+                payload: serde_json::to_value(&meta)
+                    .map_err(|e| DomainError::internal(e.to_string()))?,
+                created_at: meta.created_at,
+                updated_at: now,
+                deleted_at: None,
+            })
+            .await?;
+        self.deps
+            .resources
+            .upsert(StoredResource {
+                id: format!("{}:{next_ver}", secret_id.encode()),
+                org_id: Some(org_id.encode()),
+                project_id: meta.owner_project_id.map(|p| p.encode()),
+                parent_id: Some(secret_id.encode()),
+                kind: KIND_SECRET_VERSION.to_owned(),
+                name: Some(version_id),
+                state: Some("active".to_owned()),
+                payload: serde_json::to_value(&envelope)
+                    .map_err(|e| DomainError::internal(e.to_string()))?,
+                created_at: now,
+                updated_at: now,
+                deleted_at: None,
+            })
+            .await?;
+        let _ = self
+            .audit
+            .record(
+                Some(org_id),
+                meta.owner_project_id,
+                Some(ctx.principal_id),
+                AuditCategory::Secret,
+                "secret.version_added",
+                Some(secret_id.encode()),
+                AuditOutcome::Succeeded,
+                Some("api"),
+                serde_json::json!({"version_number": next_ver}),
+            )
+            .await;
+        Ok(meta)
+    }
+
     pub async fn grant_secret_to_project(
         &self,
         ctx: &AuthContext,
@@ -248,7 +349,20 @@ impl SecretSkillMemoryService {
         skill_md: &str,
         archive_bytes: Bytes,
     ) -> DomainResult<Skill> {
-        ctx.require_org(org_id, Action::OrgRead)?;
+        // Enforce strict RBAC on skill creation
+        match owner_kind {
+            SecretOwnerKind::Org => ctx.require_org(org_id, Action::OrgManage)?,
+            SecretOwnerKind::Project => {
+                let pid = owner_project_id.ok_or_else(|| {
+                    DomainError::validation("owner_project_id is required for project-owned skills")
+                })?;
+                ctx.require_project(org_id, pid, Action::ProjectManage)?;
+            }
+            SecretOwnerKind::User => {
+                ctx.require_user()?;
+                ctx.require_org(org_id, Action::OrgRead)?;
+            }
+        }
         let (name, description) = parse_skill_frontmatter(skill_md)?;
         let now = self.deps.clock.now();
         let skill_id = PublicId::new(IdKind::Skill);

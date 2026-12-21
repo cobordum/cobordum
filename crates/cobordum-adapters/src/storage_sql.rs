@@ -412,42 +412,51 @@ impl ResourceStorePort for UnifiedSqlStore {
         parent_id: Option<&str>,
         include_deleted: bool,
     ) -> DomainResult<Vec<StoredResource>> {
-        let mut all = match &self.backend {
+        // Push all tenant/scope filters directly into SQL WHERE clauses (zero cross-tenant full table scans!)
+        match &self.backend {
             SqlBackend::Sqlite(p) => {
                 let rows = sqlx::query(
                     "SELECT kind, id, org_id, project_id, parent_id, name, state, payload, created_at, updated_at, deleted_at
-                     FROM resources WHERE kind = ?1 ORDER BY created_at ASC",
+                     FROM resources
+                     WHERE kind = ?1
+                       AND (?2 IS NULL OR org_id = ?2)
+                       AND (?3 IS NULL OR project_id = ?3)
+                       AND (?4 IS NULL OR parent_id = ?4)
+                       AND (?5 = 1 OR deleted_at IS NULL)
+                     ORDER BY created_at ASC",
                 )
                 .bind(kind)
+                .bind(org_id)
+                .bind(project_id)
+                .bind(parent_id)
+                .bind(i32::from(include_deleted))
                 .fetch_all(p)
                 .await
                 .map_err(|e| DomainError::internal(e.to_string()))?;
-                rows.iter()
-                    .map(row_to_resource_sqlite)
-                    .collect::<DomainResult<Vec<_>>>()?
+                rows.iter().map(row_to_resource_sqlite).collect()
             }
             SqlBackend::Postgres(p) => {
                 let rows = sqlx::query(
                     "SELECT kind, id, org_id, project_id, parent_id, name, state, payload, created_at, updated_at, deleted_at
-                     FROM resources WHERE kind = $1 ORDER BY created_at ASC",
+                     FROM resources
+                     WHERE kind = $1
+                       AND ($2::TEXT IS NULL OR org_id = $2)
+                       AND ($3::TEXT IS NULL OR project_id = $3)
+                       AND ($4::TEXT IS NULL OR parent_id = $4)
+                       AND ($5 OR deleted_at IS NULL)
+                     ORDER BY created_at ASC",
                 )
                 .bind(kind)
+                .bind(org_id)
+                .bind(project_id)
+                .bind(parent_id)
+                .bind(include_deleted)
                 .fetch_all(p)
                 .await
                 .map_err(|e| DomainError::internal(e.to_string()))?;
-                rows.iter()
-                    .map(row_to_resource_pg)
-                    .collect::<DomainResult<Vec<_>>>()?
+                rows.iter().map(row_to_resource_pg).collect()
             }
-        };
-
-        all.retain(|r| {
-            (include_deleted || r.deleted_at.is_none())
-                && org_id.is_none_or(|o| r.org_id.as_deref() == Some(o))
-                && project_id.is_none_or(|p| r.project_id.as_deref() == Some(p))
-                && parent_id.is_none_or(|pa| r.parent_id.as_deref() == Some(pa))
-        });
-        Ok(all)
+        }
     }
 
     async fn soft_delete(&self, kind: &str, id: &str) -> DomainResult<bool> {
@@ -1077,38 +1086,27 @@ impl AuditLogPort for UnifiedSqlStore {
     async fn append(&self, input: AuditRecordInput) -> DomainResult<AuditEntry> {
         let _guard = self.audit_append_lock.lock().await;
 
-        let tip: Option<(i64, String)> = match &self.backend {
-            SqlBackend::Sqlite(p) => sqlx::query(
-                "SELECT sequence, entry_hash FROM audit_entries ORDER BY sequence DESC LIMIT 1",
-            )
-            .fetch_optional(p)
-            .await
-            .map_err(|e| DomainError::internal(e.to_string()))?
-            .map(|r| (r.get("sequence"), r.get("entry_hash"))),
-            SqlBackend::Postgres(p) => sqlx::query(
-                "SELECT sequence, entry_hash FROM audit_entries ORDER BY sequence DESC LIMIT 1",
-            )
-            .fetch_optional(p)
-            .await
-            .map_err(|e| DomainError::internal(e.to_string()))?
-            .map(|r| (r.get("sequence"), r.get("entry_hash"))),
-        };
-
-        let (next_seq, prev_hash) = match tip {
-            Some((s, h)) => ((s as u64) + 1, h),
-            None => (1u64, GENESIS_AUDIT_HASH.to_owned()),
-        };
-
-        let entry = AuditEntry::chain_next(next_seq, prev_hash, input);
-        let cat = serde_json::to_string(&entry.category).unwrap_or_default();
-        let out = serde_json::to_string(&entry.outcome).unwrap_or_default();
-        let det = serde_json::to_string(&entry.details).unwrap_or_else(|_| "{}".to_owned());
-        let ts = entry
-            .occurred_at
-            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-
         match &self.backend {
             SqlBackend::Sqlite(p) => {
+                let tip: Option<(i64, String)> = sqlx::query(
+                    "SELECT sequence, entry_hash FROM audit_entries ORDER BY sequence DESC LIMIT 1",
+                )
+                .fetch_optional(p)
+                .await
+                .map_err(|e| DomainError::internal(e.to_string()))?
+                .map(|r| (r.get("sequence"), r.get("entry_hash")));
+
+                let (next_seq, prev_hash) = match tip {
+                    Some((s, h)) => ((s as u64) + 1, h),
+                    None => (1u64, GENESIS_AUDIT_HASH.to_owned()),
+                };
+                let entry = AuditEntry::chain_next(next_seq, prev_hash, input);
+                let cat = serde_json::to_string(&entry.category).unwrap_or_default();
+                let out = serde_json::to_string(&entry.outcome).unwrap_or_default();
+                let det = serde_json::to_string(&entry.details).unwrap_or_else(|_| "{}".to_owned());
+                let ts = entry
+                    .occurred_at
+                    .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
                 sqlx::query(
                     "INSERT INTO audit_entries (sequence, org_id, project_id, actor_id, category, action, resource_id, outcome, trace_id, sandbox_zone, details, occurred_at, prev_hash, entry_hash)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
@@ -1130,8 +1128,37 @@ impl AuditLogPort for UnifiedSqlStore {
                 .execute(p)
                 .await
                 .map_err(|e| DomainError::internal(e.to_string()))?;
+                Ok(entry)
             }
             SqlBackend::Postgres(p) => {
+                // Multi-pod serialized audit chain append via transaction-scoped PG advisory lock!
+                let mut tx = p
+                    .begin()
+                    .await
+                    .map_err(|e| DomainError::internal(e.to_string()))?;
+                sqlx::query("SELECT pg_advisory_xact_lock(739182645)")
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| DomainError::internal(e.to_string()))?;
+                let tip: Option<(i64, String)> = sqlx::query(
+                    "SELECT sequence, entry_hash FROM audit_entries ORDER BY sequence DESC LIMIT 1",
+                )
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| DomainError::internal(e.to_string()))?
+                .map(|r| (r.get("sequence"), r.get("entry_hash")));
+
+                let (next_seq, prev_hash) = match tip {
+                    Some((s, h)) => ((s as u64) + 1, h),
+                    None => (1u64, GENESIS_AUDIT_HASH.to_owned()),
+                };
+                let entry = AuditEntry::chain_next(next_seq, prev_hash, input);
+                let cat = serde_json::to_string(&entry.category).unwrap_or_default();
+                let out = serde_json::to_string(&entry.outcome).unwrap_or_default();
+                let det = serde_json::to_string(&entry.details).unwrap_or_else(|_| "{}".to_owned());
+                let ts = entry
+                    .occurred_at
+                    .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
                 sqlx::query(
                     "INSERT INTO audit_entries (sequence, org_id, project_id, actor_id, category, action, resource_id, outcome, trace_id, sandbox_zone, details, occurred_at, prev_hash, entry_hash)
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
@@ -1150,12 +1177,15 @@ impl AuditLogPort for UnifiedSqlStore {
                 .bind(&ts)
                 .bind(&entry.prev_hash)
                 .bind(&entry.entry_hash)
-                .execute(p)
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| DomainError::internal(e.to_string()))?;
+                tx.commit()
+                    .await
+                    .map_err(|e| DomainError::internal(e.to_string()))?;
+                Ok(entry)
             }
         }
-        Ok(entry)
     }
 
     async fn list(
@@ -1391,11 +1421,17 @@ impl ClusterHealthPort for UnifiedSqlStore {
                 for b in lock_name.bytes() {
                     hash = hash.wrapping_mul(31).wrapping_add(i64::from(b));
                 }
-                let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-                    .bind(hash)
-                    .fetch_one(p)
+                // Use transaction-scoped advisory lock (never leaks a session lock onto a pooled connection!)
+                let mut tx = p
+                    .begin()
                     .await
                     .map_err(|e| DomainError::internal(e.to_string()))?;
+                let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+                    .bind(hash)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| DomainError::internal(e.to_string()))?;
+                let _ = tx.commit().await;
                 Ok(acquired)
             }
         }

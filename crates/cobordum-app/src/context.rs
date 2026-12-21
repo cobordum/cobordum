@@ -31,6 +31,9 @@ pub struct AppConfig {
     pub ssrf_policy: SsrfPolicy,
     pub skill_download_signing_key: Vec<u8>,
     pub daemon_release_url: String,
+    pub ollama_base_url: String,
+    /// Explicitly gates host-process `run_command` fallback (false in production; use `cobordum-daemon`).
+    pub allow_local_host_exec: bool,
 }
 
 impl Default for AppConfig {
@@ -51,6 +54,8 @@ impl Default for AppConfig {
             skill_download_signing_key: b"cobordum-dev-skill-signing-key-32b!".to_vec(),
             daemon_release_url: "https://github.com/omnara-ai/omnara/releases/download/omnarad-stable"
                 .to_owned(),
+            ollama_base_url: "http://127.0.0.1:11434".to_owned(),
+            allow_local_host_exec: false,
         }
     }
 }

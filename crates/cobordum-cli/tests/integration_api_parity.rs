@@ -303,7 +303,12 @@ async fn full_platform_http_rbac_pqc_mcp_memory_audit_integration() {
     assert!(verify["verification"]["entries_checked"].as_u64().unwrap() >= 4);
     assert!(verify["checkpoint"]["hybrid_signature_b64"].as_str().is_some());
 
-    // 12. Prometheus `/metrics` exposition check
+    // 12. Prometheus `/metrics` exposition check + W3C traceparent + global HTTP metrics
+    let health_resp = client.get(format!("{base}/healthz")).send().await.unwrap();
+    assert!(
+        health_resp.headers().contains_key("traceparent"),
+        "every HTTP response must propagate W3C traceparent header"
+    );
     let metrics_text = client
         .get(format!("{base}/metrics"))
         .send()
@@ -313,6 +318,185 @@ async fn full_platform_http_rbac_pqc_mcp_memory_audit_integration() {
         .await
         .unwrap();
     assert!(metrics_text.contains("cobordum_audit_entries_total"));
+    assert!(metrics_text.contains("cobordum_http_requests_total"));
+
+    // 13. Adversarial Security & Feature Regression Suite:
+    // 13a. MachineDaemon token MUST get 403 on org secrets and org projects (zero org auth!)
+    let daemon_sec = client
+        .get(format!("{base}/api/v1/orgs/{org_id}/secrets"))
+        .bearer_auth(daemon_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(daemon_sec.status(), 403);
+    let daemon_proj = client
+        .get(format!("{base}/api/v1/orgs/{org_id}/projects"))
+        .bearer_auth(daemon_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(daemon_proj.status(), 403);
+
+    // 13b. Cross-tenant IDOR protection: Bob creates his own org & tries to access Alice's secret & memory store via Bob's org/project URL
+    let bob_org_resp: serde_json::Value = client
+        .post(format!("{base}/api/v1/orgs"))
+        .bearer_auth(&pat_b)
+        .json(&serde_json::json!({"name": "Bob Corp"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_org_id = bob_org_resp["organization"]["id"].as_str().unwrap();
+    let bob_proj_id = bob_org_resp["default_project"]["id"].as_str().unwrap();
+    let alice_sec_id = sec_resp["secret"]["id"].as_str().unwrap();
+
+    let idor_secret = client
+        .get(format!("{base}/api/v1/orgs/{bob_org_id}/secrets/{alice_sec_id}"))
+        .bearer_auth(&pat_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(idor_secret.status(), 404, "cross-tenant secret IDOR must return 404");
+
+    let idor_ms = client
+        .get(format!(
+            "{base}/api/v1/orgs/{bob_org_id}/projects/{bob_proj_id}/memory-stores/{ms_id}/file?path=docs/readme.md"
+        ))
+        .bearer_auth(&pat_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(idor_ms.status(), 404, "cross-tenant memory file IDOR must return 404");
+
+    // 13c. Secret version rotation increments active_version and never leaks plaintext
+    let rot_resp: serde_json::Value = client
+        .post(format!("{base}/api/v1/orgs/{org_id}/secrets/{alice_sec_id}/versions"))
+        .bearer_auth(&pat_a)
+        .json(&serde_json::json!({"payload": {"value": "sk-rotated-v2-secret"}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rot_resp["secret"]["current_version_number"], 2);
+    assert!(!rot_resp.to_string().contains("sk-rotated-v2-secret"));
+
+    // 13d. Last-owner removal MUST fail with 409 Conflict
+    let remove_last_owner = client
+        .delete(format!(
+            "{base}/api/v1/orgs/{org_id}/members/{}",
+            user_a.user.id.encode()
+        ))
+        .bearer_auth(&pat_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(remove_last_owner.status(), 409);
+
+    // 13e. Real Invitation workflow: Alice invites Bob -> Bob accepts -> Bob can now read Alice's org!
+    let inv_resp: serde_json::Value = client
+        .post(format!("{base}/api/v1/orgs/{org_id}/invitations"))
+        .bearer_auth(&pat_a)
+        .json(&serde_json::json!({"email": "bob@example.com", "role": "member"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let inv_id = inv_resp["invitation"]["id"].as_str().unwrap();
+    let acc = client
+        .post(format!("{base}/api/v1/invitations/{inv_id}/accept"))
+        .bearer_auth(&pat_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(acc.status(), 200);
+    let bob_can_read = client
+        .get(format!("{base}/api/v1/orgs/{org_id}/projects"))
+        .bearer_auth(&pat_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_can_read.status(), 200);
+
+    // 13f. PATCH memory store persists updated description
+    let patched_ms: serde_json::Value = client
+        .patch(format!(
+            "{base}/api/v1/orgs/{org_id}/projects/{project_id}/memory-stores/{ms_id}"
+        ))
+        .bearer_auth(&pat_a)
+        .json(&serde_json::json!({"description": "Updated KB description"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        patched_ms["memory_store"]["description"],
+        "Updated KB description"
+    );
+
+    // 13g. /mcp agents_get enforces strict tenant isolation (Bob is member without project access -> denied!)
+    let alice_cfg: serde_json::Value = client
+        .post(format!(
+            "{base}/api/v1/orgs/{org_id}/projects/{project_id}/agent-configs"
+        ))
+        .bearer_auth(&pat_a)
+        .json(&serde_json::json!({
+            "source_format": "yaml",
+            "source": "model:\n  provider_config: local-ollama\n  name: inkling-2-mini:latest\ninstruction: test\n"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cfg_id = alice_cfg["id"].as_str().unwrap();
+    let alice_agt: serde_json::Value = client
+        .post(format!(
+            "{base}/api/v1/orgs/{org_id}/projects/{project_id}/agents"
+        ))
+        .bearer_auth(&pat_a)
+        .json(&serde_json::json!({"config": cfg_id, "name": "secret-agent"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agt_id = alice_agt["agent"]["id"].as_str().unwrap();
+    let bob_mcp_get: serde_json::Value = client
+        .post(format!("{base}/mcp"))
+        .bearer_auth(&pat_b)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "agents_get", "arguments": {"agent_id": agt_id}}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_mcp_get["result"]["isError"], true,
+        "Bob without project access MUST be denied on /mcp agents_get: {bob_mcp_get}"
+    );
+    assert!(
+        bob_mcp_get["result"]["structuredContent"]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("forbidden"),
+        "expected forbidden error message: {bob_mcp_get}"
+    );
 }
 
 #[test]

@@ -232,12 +232,20 @@ impl MetricsPort for PrometheusMetrics {
         self.audit_entries_total.with_label_values(&[category]).inc();
     }
 
-    fn set_active_sse_streams(&self, count: i64) {
-        self.active_sse_streams.set(count);
+    fn inc_active_sse_streams(&self) {
+        self.active_sse_streams.inc();
     }
 
-    fn set_active_daemon_sockets(&self, count: i64) {
-        self.active_daemon_sockets.set(count);
+    fn dec_active_sse_streams(&self) {
+        self.active_sse_streams.dec();
+    }
+
+    fn inc_active_daemon_sockets(&self) {
+        self.active_daemon_sockets.inc();
+    }
+
+    fn dec_active_daemon_sockets(&self) {
+        self.active_daemon_sockets.dec();
     }
 
     fn render_prometheus(&self) -> String {
