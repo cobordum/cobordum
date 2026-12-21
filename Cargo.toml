@@ -79,9 +79,6 @@ clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 prometheus = "0.14"
-zip = "2"
-flate2 = "1"
-tar = "0.4"
 
 # Testing & Property-Based Verification
 proptest = "1"

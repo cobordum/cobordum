@@ -1,0 +1,1068 @@
+use crate::audit_service::AuditService;
+use crate::context::AppDeps;
+use chrono::Duration;
+use cobordum_domain::audit::{AuditCategory, AuditOutcome};
+use cobordum_domain::bearer_token::{
+    BearerTokenKind, encode_unbiased_secret_from_entropy, format_bearer_token, hash_token_sha256,
+    parse_bearer_token,
+};
+use cobordum_domain::error::{DomainError, DomainResult};
+use cobordum_domain::identity::{
+    Actor, OrgApiKey, OrgInvitation, OrgMembership, Organization, PersonalAccessToken, Project,
+    User, normalize_email, validate_password_policy,
+};
+use cobordum_domain::public_id::{IdKind, PublicId};
+use cobordum_domain::rbac::{
+    Action, AuthContext, OrgRole, PrincipalKind, ProjectAccessSummary, ProjectRole,
+    validate_api_key_org_role, validate_membership_change,
+};
+use cobordum_ports::storage::StoredResource;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+pub const KIND_USER: &str = "user";
+pub const KIND_CREDENTIAL: &str = "user_credential";
+pub const KIND_SESSION: &str = "browser_session";
+pub const KIND_PAT: &str = "pat";
+pub const KIND_ORG: &str = "org";
+pub const KIND_PROJECT: &str = "project";
+pub const KIND_ORG_MEMBER: &str = "org_membership";
+pub const KIND_PROJECT_MEMBER: &str = "project_membership";
+pub const KIND_ORG_API_KEY: &str = "org_api_key";
+pub const KIND_INVITATION: &str = "org_invitation";
+pub const KIND_ACTOR: &str = "actor";
+pub const KIND_VERIFY_TOKEN: &str = "auth_verify_token";
+pub const KIND_DEVICE_FLOW: &str = "auth_device_flow";
+pub const KIND_DAEMON_TOKEN: &str = "machine_daemon_token";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthSessionTokens {
+    pub user: User,
+    pub session_token: String,
+    pub csrf_token: String,
+}
+
+#[derive(Clone)]
+pub struct AuthOrgService {
+    deps: Arc<AppDeps>,
+    audit: AuditService,
+}
+
+impl std::fmt::Debug for AuthOrgService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthOrgService").finish()
+    }
+}
+
+impl AuthOrgService {
+    pub fn new(deps: Arc<AppDeps>, audit: AuditService) -> Self {
+        Self { deps, audit }
+    }
+
+    pub async fn signup_request(&self, raw_email: &str) -> DomainResult<String> {
+        if !self.deps.config.signup_enabled {
+            return Err(DomainError::forbidden("signup is disabled"));
+        }
+        let email = normalize_email(raw_email)?;
+        let token = hex::encode(self.deps.ids.random_bytes(24));
+        let token_hash = hash_token_sha256(&token);
+        let now = self.deps.clock.now();
+        self.deps
+            .resources
+            .upsert(StoredResource {
+                id: token_hash,
+                org_id: None,
+                project_id: None,
+                parent_id: None,
+                kind: KIND_VERIFY_TOKEN.to_owned(),
+                name: Some(email.clone()),
+                state: Some("pending".to_owned()),
+                payload: serde_json::json!({
+                    "email": email,
+                    "purpose": "signup",
+                    "expires_at": (now + Duration::hours(1)).to_rfc3339(),
+                }),
+                created_at: now,
+                updated_at: now,
+                deleted_at: None,
+            })
+            .await?;
+        let link = format!("{}/verify-email#token={token}", self.deps.config.public_url);
+        self.deps
+            .email
+            .send_email(&email, "Verify your Cobordum account", &link)
+            .await?;
+        let _ = self
+            .audit
+            .record(
+                None,
+                None,
+                None,
+                AuditCategory::Auth,
+                "auth.signup_requested",
+                None,
+                AuditOutcome::Succeeded,
+                Some("api"),
+                serde_json::json!({"email": email}),
+            )
+            .await;
+        Ok(token)
+    }
+
+    pub async fn verify_signup_and_create_user(
+        &self,
+        token: &str,
+        password: &str,
+        display_name: &str,
+    ) -> DomainResult<AuthSessionTokens> {
+        let token_hash = hash_token_sha256(token);
+        let rec = self
+            .deps
+            .resources
+            .get(KIND_VERIFY_TOKEN, &token_hash)
+            .await?
+            .ok_or_else(|| DomainError::unauthorized("invalid or expired verification token"))?;
+        let email = rec
+            .payload
+            .get("email")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| DomainError::internal("corrupt verify token"))?
+            .to_owned();
+        validate_password_policy(password, &email)?;
+        self.deps
+            .resources
+            .hard_delete(KIND_VERIFY_TOKEN, &token_hash)
+            .await?;
+        self.create_user_with_password(&email, password, display_name)
+            .await
+    }
+
+    /// Direct user creation helper (used by verify_signup and local dev bootstrap/tests).
+    pub async fn create_user_with_password(
+        &self,
+        raw_email: &str,
+        password: &str,
+        display_name: &str,
+    ) -> DomainResult<AuthSessionTokens> {
+        let email = normalize_email(raw_email)?;
+        validate_password_policy(password, &email)?;
+        if self
+            .deps
+            .resources
+            .find_by_name(KIND_USER, None, None, &email)
+            .await?
+            .is_some()
+        {
+            return Err(DomainError::conflict("an account with this email already exists"));
+        }
+        let now = self.deps.clock.now();
+        let user_id = PublicId::new(IdKind::User);
+        let user = User {
+            id: user_id,
+            email: email.clone(),
+            email_verified: true,
+            display_name: if display_name.trim().is_empty() {
+                email.clone()
+            } else {
+                display_name.trim().to_owned()
+            },
+            created_at: now,
+            updated_at: now,
+        };
+        let pw_hash = self.deps.password_hasher.hash_password(password)?;
+        self.deps
+            .resources
+            .upsert(StoredResource {
+                id: user_id.encode(),
+                org_id: None,
+                project_id: None,
+                parent_id: None,
+                kind: KIND_USER.to_owned(),
+                name: Some(email.clone()),
+                state: Some("active".to_owned()),
+                payload: serde_json::to_value(&user).map_err(|e| DomainError::internal(e.to_string()))?,
+                created_at: now,
+                updated_at: now,
+                deleted_at: None,
+            })
+            .await?;
+        self.deps
+            .resources
+            .upsert(StoredResource {
+                id: user_id.encode(),
+                org_id: None,
+                project_id: None,
+                parent_id: None,
+                kind: KIND_CREDENTIAL.to_owned(),
+                name: Some(email),
+                state: Some("active".to_owned()),
+                payload: serde_json::json!({"password_hash": pw_hash}),
+                created_at: now,
+                updated_at: now,
+                deleted_at: None,
+            })
+            .await?;
+
+        let tokens = self.issue_browser_session(user).await?;
+        let _ = self
+            .audit
+            .record(
+                None,
+                None,
+                Some(user_id),
+                AuditCategory::Auth,
+                "auth.user_created",
+                Some(user_id.encode()),
+                AuditOutcome::Succeeded,
+                Some("api"),
+                serde_json::json!({}),
+            )
+            .await;
+        Ok(tokens)
+    }
+
+    pub async fn login(&self, raw_email: &str, password: &str) -> DomainResult<AuthSessionTokens> {
+        let email = normalize_email(raw_email)?;
+        let Some(user_rec) = self
+            .deps
+            .resources
+            .find_by_name(KIND_USER, None, None, &email)
+            .await?
+        else {
+            return Err(DomainError::unauthorized("invalid email or password"));
+        };
+        let Some(cred_rec) = self
+            .deps
+            .resources
+            .get(KIND_CREDENTIAL, &user_rec.id)
+            .await?
+        else {
+            return Err(DomainError::unauthorized("invalid email or password"));
+        };
+        let hash = cred_rec
+            .payload
+            .get("password_hash")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if !self.deps.password_hasher.verify_password(password, hash)? {
+            let _ = self
+                .audit
+                .record(
+                    None,
+                    None,
+                    PublicId::parse_any(&user_rec.id).ok(),
+                    AuditCategory::Auth,
+                    "auth.login_failed",
+                    Some(user_rec.id.clone()),
+                    AuditOutcome::Denied,
+                    Some("api"),
+                    serde_json::json!({}),
+                )
+                .await;
+            return Err(DomainError::unauthorized("invalid email or password"));
+        }
+        let user: User = serde_json::from_value(user_rec.payload)
+            .map_err(|e| DomainError::internal(e.to_string()))?;
+        let tokens = self.issue_browser_session(user.clone()).await?;
+        let _ = self
+            .audit
+            .record(
+                None,
+                None,
+                Some(user.id),
+                AuditCategory::Auth,
+                "auth.login",
+                Some(user.id.encode()),
+                AuditOutcome::Succeeded,
+                Some("api"),
+                serde_json::json!({}),
+            )
+            .await;
+        Ok(tokens)
+    }
+
+    async fn issue_browser_session(&self, user: User) -> DomainResult<AuthSessionTokens> {
+        let now = self.deps.clock.now();
+        let session_token = hex::encode(self.deps.ids.random_bytes(32));
+        let csrf_token = hex::encode(self.deps.ids.random_bytes(24));
+        let session_hash = hash_token_sha256(&session_token);
+        let csrf_hash = hash_token_sha256(&csrf_token);
+        self.deps
+            .resources
+            .upsert(StoredResource {
+                id: session_hash,
+                org_id: None,
+                project_id: None,
+                parent_id: Some(user.id.encode()),
+                kind: KIND_SESSION.to_owned(),
+                name: None,
+                state: Some("active".to_owned()),
+                payload: serde_json::json!({
+                    "user_id": user.id.encode(),
+                    "csrf_token_hash": csrf_hash,
+                    "expires_at": (now + Duration::days(30)).to_rfc3339(),
+                }),
+                created_at: now,
+                updated_at: now,
+                deleted_at: None,
+            })
+            .await?;
+        Ok(AuthSessionTokens {
+            user,
+            session_token,
+            csrf_token,
+        })
+    }
+
+    pub async fn create_pat(
+        &self,
+        ctx: &AuthContext,
+        name: &str,
+    ) -> DomainResult<(PersonalAccessToken, String)> {
+        ctx.require_user()?;
+        let now = self.deps.clock.now();
+        let pat_id = PublicId::new(IdKind::PersonalAccessToken);
+        let entropy = self.deps.ids.random_bytes(96);
+        let secret = encode_unbiased_secret_from_entropy(&entropy)?;
+        let raw_token = format_bearer_token(BearerTokenKind::Pat, &secret)?;
+        let token_hash = hash_token_sha256(&raw_token);
+        let pat = PersonalAccessToken {
+            id: pat_id,
+            user_id: ctx.principal_id,
+            name: name.trim().to_owned(),
+            created_at: now,
+            last_used_at: None,
+            revoked_at: None,
+        };
+        self.deps
+            .resources
+            .upsert(StoredResource {
+                id: pat_id.encode(),
+                org_id: None,
+                project_id: None,
+                parent_id: Some(ctx.principal_id.encode()),
+                kind: KIND_PAT.to_owned(),
+                name: Some(token_hash),
+                state: Some("active".to_owned()),
+                payload: serde_json::to_value(&pat).map_err(|e| DomainError::internal(e.to_string()))?,
+                created_at: now,
+                updated_at: now,
+                deleted_at: None,
+            })
+            .await?;
+        let _ = self
+            .audit
+            .record(
+                None,
+                None,
+                Some(ctx.principal_id),
+                AuditCategory::Auth,
+                "auth.pat_created",
+                Some(pat_id.encode()),
+                AuditOutcome::Succeeded,
+                Some("api"),
+                serde_json::json!({"name": pat.name}),
+            )
+            .await;
+        Ok((pat, raw_token))
+    }
+
+    pub async fn list_pats(&self, ctx: &AuthContext) -> DomainResult<Vec<PersonalAccessToken>> {
+        ctx.require_user()?;
+        let rows = self
+            .deps
+            .resources
+            .list(KIND_PAT, None, None, Some(&ctx.principal_id.encode()), false)
+            .await?;
+        rows.into_iter()
+            .map(|r| serde_json::from_value(r.payload).map_err(|e| DomainError::internal(e.to_string())))
+            .collect()
+    }
+
+    pub async fn revoke_pat(&self, ctx: &AuthContext, pat_id: PublicId) -> DomainResult<()> {
+        ctx.require_user()?;
+        let rec = self
+            .deps
+            .resources
+            .get(KIND_PAT, &pat_id.encode())
+            .await?
+            .ok_or_else(|| DomainError::not_found("PAT not found"))?;
+        if rec.parent_id.as_deref() != Some(&ctx.principal_id.encode()) {
+            return Err(DomainError::forbidden("PAT belongs to another user"));
+        }
+        self.deps.resources.soft_delete(KIND_PAT, &pat_id.encode()).await?;
+        let _ = self
+            .audit
+            .record(
+                None,
+                None,
+                Some(ctx.principal_id),
+                AuditCategory::Auth,
+                "auth.pat_revoked",
+                Some(pat_id.encode()),
+                AuditOutcome::Succeeded,
+                Some("api"),
+                serde_json::json!({}),
+            )
+            .await;
+        Ok(())
+    }
+
+    /// Authenticate a Bearer token (`omnara_<kind>_v1_...`) or browser session token into an `AuthContext`.
+    pub async fn authenticate_bearer(&self, raw_token: &str) -> DomainResult<AuthContext> {
+        let parsed = parse_bearer_token(raw_token)?;
+        match parsed.kind {
+            BearerTokenKind::Pat | BearerTokenKind::Oauth => {
+                let Some(pat_rec) = self
+                    .deps
+                    .resources
+                    .find_by_name(KIND_PAT, None, None, &parsed.sha256_hash_hex)
+                    .await?
+                else {
+                    return Err(DomainError::unauthorized("invalid or revoked bearer token"));
+                };
+                let user_id_str = pat_rec
+                    .parent_id
+                    .as_deref()
+                    .ok_or_else(|| DomainError::unauthorized("corrupt PAT"))?;
+                let user_id = PublicId::parse(IdKind::User, user_id_str)?;
+                self.build_auth_context(PrincipalKind::User, user_id, false)
+                    .await
+            }
+            BearerTokenKind::Org => {
+                let Some(key_rec) = self
+                    .deps
+                    .resources
+                    .find_by_name(KIND_ORG_API_KEY, None, None, &parsed.sha256_hash_hex)
+                    .await?
+                else {
+                    return Err(DomainError::unauthorized("invalid or revoked org API key"));
+                };
+                let key_id = PublicId::parse(IdKind::OrgApiKey, &key_rec.id)?;
+                self.build_auth_context(PrincipalKind::OrgApiKey, key_id, false)
+                    .await
+            }
+            BearerTokenKind::Daemon => {
+                let Some(dt_rec) = self
+                    .deps
+                    .resources
+                    .find_by_name(KIND_DAEMON_TOKEN, None, None, &parsed.sha256_hash_hex)
+                    .await?
+                else {
+                    return Err(DomainError::unauthorized("invalid or revoked daemon token"));
+                };
+                let machine_id_str = dt_rec
+                    .parent_id
+                    .as_deref()
+                    .ok_or_else(|| DomainError::unauthorized("corrupt daemon token"))?;
+                let machine_id = PublicId::parse(IdKind::Machine, machine_id_str)?;
+                let mut org_roles = HashMap::new();
+                if let Some(org_s) = dt_rec.org_id.as_deref()
+                    && let Ok(oid) = PublicId::parse(IdKind::Organization, org_s)
+                {
+                    org_roles.insert(oid, OrgRole::Member);
+                }
+                Ok(AuthContext {
+                    principal_kind: PrincipalKind::MachineDaemon,
+                    principal_id: machine_id,
+                    has_browser_session: false,
+                    org_roles,
+                    project_roles: HashMap::new(),
+                })
+            }
+        }
+    }
+
+    pub async fn authenticate_session(
+        &self,
+        session_token: &str,
+        csrf_header: Option<&str>,
+        is_mutating: bool,
+    ) -> DomainResult<AuthContext> {
+        let hash = hash_token_sha256(session_token);
+        let rec = self
+            .deps
+            .resources
+            .get(KIND_SESSION, &hash)
+            .await?
+            .ok_or_else(|| DomainError::unauthorized("invalid or expired browser session"))?;
+        if is_mutating {
+            let expected_csrf = rec
+                .payload
+                .get("csrf_token_hash")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let provided_hash = csrf_header.map(hash_token_sha256).unwrap_or_default();
+            if !bool::from(subtle::ConstantTimeEq::ct_eq(
+                expected_csrf.as_bytes(),
+                provided_hash.as_bytes(),
+            )) {
+                return Err(DomainError::new(
+                    cobordum_domain::error::ErrorCode::CsrfCheckFailed,
+                    "CSRF token mismatch",
+                ));
+            }
+        }
+        let user_id_str = rec
+            .parent_id
+            .as_deref()
+            .ok_or_else(|| DomainError::unauthorized("corrupt session"))?;
+        let user_id = PublicId::parse(IdKind::User, user_id_str)?;
+        self.build_auth_context(PrincipalKind::User, user_id, true)
+            .await
+    }
+
+    pub async fn build_auth_context(
+        &self,
+        principal_kind: PrincipalKind,
+        principal_id: PublicId,
+        has_browser_session: bool,
+    ) -> DomainResult<AuthContext> {
+        let pid = principal_id.encode();
+        let org_mem_rows = self
+            .deps
+            .resources
+            .list(KIND_ORG_MEMBER, None, None, Some(&pid), false)
+            .await?;
+        let mut org_roles = HashMap::new();
+        for r in org_mem_rows {
+            if let Some(oid_s) = r.org_id.as_deref()
+                && let Ok(oid) = PublicId::parse(IdKind::Organization, oid_s)
+                && let Some(role_v) = r.payload.get("role")
+                && let Ok(role) = serde_json::from_value::<OrgRole>(role_v.clone())
+            {
+                org_roles.insert(oid, role);
+            }
+        }
+
+        let proj_mem_rows = self
+            .deps
+            .resources
+            .list(KIND_PROJECT_MEMBER, None, None, Some(&pid), false)
+            .await?;
+        let mut project_roles = HashMap::new();
+        for r in proj_mem_rows {
+            if let (Some(oid_s), Some(proj_s)) = (r.org_id.as_deref(), r.project_id.as_deref())
+                && let (Ok(oid), Ok(proj_id)) = (
+                    PublicId::parse(IdKind::Organization, oid_s),
+                    PublicId::parse(IdKind::Project, proj_s),
+                )
+                && let Some(role_v) = r.payload.get("role")
+                && let Ok(role) = serde_json::from_value::<ProjectRole>(role_v.clone())
+            {
+                project_roles.insert((oid, proj_id), role);
+            }
+        }
+
+        Ok(AuthContext {
+            principal_kind,
+            principal_id,
+            has_browser_session,
+            org_roles,
+            project_roles,
+        })
+    }
+
+    pub async fn get_me(&self, ctx: &AuthContext) -> DomainResult<User> {
+        ctx.require_user()?;
+        let rec = self
+            .deps
+            .resources
+            .get(KIND_USER, &ctx.principal_id.encode())
+            .await?
+            .ok_or_else(|| DomainError::not_found("user not found"))?;
+        serde_json::from_value(rec.payload).map_err(|e| DomainError::internal(e.to_string()))
+    }
+
+    pub async fn create_org(
+        &self,
+        ctx: &AuthContext,
+        name: &str,
+    ) -> DomainResult<(Organization, Project)> {
+        ctx.require_user()?;
+        if name.trim().is_empty() {
+            return Err(DomainError::validation("organization name cannot be empty"));
+        }
+        let now = self.deps.clock.now();
+        let org_id = PublicId::new(IdKind::Organization);
+        let org = Organization {
+            id: org_id,
+            name: name.trim().to_owned(),
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+        };
+        self.deps
+            .resources
+            .upsert(StoredResource {
+                id: org_id.encode(),
+                org_id: Some(org_id.encode()),
+                project_id: None,
+                parent_id: None,
+                kind: KIND_ORG.to_owned(),
+                name: Some(org.name.clone()),
+                state: Some("active".to_owned()),
+                payload: serde_json::to_value(&org).map_err(|e| DomainError::internal(e.to_string()))?,
+                created_at: now,
+                updated_at: now,
+                deleted_at: None,
+            })
+            .await?;
+
+        // Owner membership for creator
+        let me = self.get_me(ctx).await?;
+        let membership = OrgMembership {
+            org_id,
+            user_id: me.id,
+            role: OrgRole::Owner,
+            email: me.email,
+            display_name: me.display_name,
+            created_at: now,
+        };
+        self.deps
+            .resources
+            .upsert(StoredResource {
+                id: format!("{}:{}", org_id.encode(), me.id.encode()),
+                org_id: Some(org_id.encode()),
+                project_id: None,
+                parent_id: Some(me.id.encode()),
+                kind: KIND_ORG_MEMBER.to_owned(),
+                name: None,
+                state: Some("active".to_owned()),
+                payload: serde_json::to_value(&membership)
+                    .map_err(|e| DomainError::internal(e.to_string()))?,
+                created_at: now,
+                updated_at: now,
+                deleted_at: None,
+            })
+            .await?;
+
+        // Default project created atomically with org
+        let proj_id = PublicId::new(IdKind::Project);
+        let project = Project {
+            id: proj_id,
+            org_id,
+            name: "Default".to_owned(),
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+        };
+        self.deps
+            .resources
+            .upsert(StoredResource {
+                id: proj_id.encode(),
+                org_id: Some(org_id.encode()),
+                project_id: Some(proj_id.encode()),
+                parent_id: Some(org_id.encode()),
+                kind: KIND_PROJECT.to_owned(),
+                name: Some(project.name.clone()),
+                state: Some("active".to_owned()),
+                payload: serde_json::to_value(&project)
+                    .map_err(|e| DomainError::internal(e.to_string()))?,
+                created_at: now,
+                updated_at: now,
+                deleted_at: None,
+            })
+            .await?;
+
+        let _ = self
+            .audit
+            .record(
+                Some(org_id),
+                Some(proj_id),
+                Some(ctx.principal_id),
+                AuditCategory::Rbac,
+                "org.created",
+                Some(org_id.encode()),
+                AuditOutcome::Succeeded,
+                Some("api"),
+                serde_json::json!({"name": org.name}),
+            )
+            .await;
+
+        Ok((org, project))
+    }
+
+    pub async fn list_orgs(&self, ctx: &AuthContext) -> DomainResult<Vec<Organization>> {
+        ctx.require_account()?;
+        let mut out = Vec::new();
+        for org_id in ctx.org_roles.keys() {
+            if let Some(rec) = self.deps.resources.get(KIND_ORG, &org_id.encode()).await?
+                && let Ok(org) = serde_json::from_value::<Organization>(rec.payload)
+            {
+                out.push(org);
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn delete_org(&self, ctx: &AuthContext, org_id: PublicId) -> DomainResult<()> {
+        ctx.require_org(org_id, Action::OrgOwn)?;
+        self.deps.resources.soft_delete(KIND_ORG, &org_id.encode()).await?;
+        let _ = self
+            .audit
+            .record(
+                Some(org_id),
+                None,
+                Some(ctx.principal_id),
+                AuditCategory::Rbac,
+                "org.deleted",
+                Some(org_id.encode()),
+                AuditOutcome::Succeeded,
+                Some("api"),
+                serde_json::json!({}),
+            )
+            .await;
+        Ok(())
+    }
+
+    pub async fn create_project(
+        &self,
+        ctx: &AuthContext,
+        org_id: PublicId,
+        name: &str,
+    ) -> DomainResult<Project> {
+        ctx.require_org(org_id, Action::OrgManage)?;
+        if name.trim().is_empty() {
+            return Err(DomainError::validation("project name cannot be empty"));
+        }
+        let now = self.deps.clock.now();
+        let proj_id = PublicId::new(IdKind::Project);
+        let project = Project {
+            id: proj_id,
+            org_id,
+            name: name.trim().to_owned(),
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+        };
+        self.deps
+            .resources
+            .upsert(StoredResource {
+                id: proj_id.encode(),
+                org_id: Some(org_id.encode()),
+                project_id: Some(proj_id.encode()),
+                parent_id: Some(org_id.encode()),
+                kind: KIND_PROJECT.to_owned(),
+                name: Some(project.name.clone()),
+                state: Some("active".to_owned()),
+                payload: serde_json::to_value(&project)
+                    .map_err(|e| DomainError::internal(e.to_string()))?,
+                created_at: now,
+                updated_at: now,
+                deleted_at: None,
+            })
+            .await?;
+        Ok(project)
+    }
+
+    pub async fn list_visible_projects(
+        &self,
+        ctx: &AuthContext,
+        org_id: PublicId,
+    ) -> DomainResult<Vec<(Project, ProjectAccessSummary)>> {
+        ctx.require_org(org_id, Action::OrgRead)?;
+        let rows = self
+            .deps
+            .resources
+            .list(KIND_PROJECT, Some(&org_id.encode()), None, None, false)
+            .await?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Ok(proj) = serde_json::from_value::<Project>(r.payload)
+                && ctx.can_project(org_id, proj.id, Action::ProjectRead)
+            {
+                let access = ProjectAccessSummary::for_context(ctx, org_id, proj.id);
+                out.push((proj, access));
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn get_project(
+        &self,
+        ctx: &AuthContext,
+        org_id: PublicId,
+        project_id: PublicId,
+    ) -> DomainResult<Project> {
+        ctx.require_project(org_id, project_id, Action::ProjectRead)?;
+        let rec = self
+            .deps
+            .resources
+            .get(KIND_PROJECT, &project_id.encode())
+            .await?
+            .ok_or_else(|| DomainError::not_found("project not found"))?;
+        if rec.org_id.as_deref() != Some(&org_id.encode()) {
+            return Err(DomainError::not_found("project not found in org"));
+        }
+        serde_json::from_value(rec.payload).map_err(|e| DomainError::internal(e.to_string()))
+    }
+
+    pub async fn update_member_role(
+        &self,
+        ctx: &AuthContext,
+        org_id: PublicId,
+        target_user_id: PublicId,
+        new_role: OrgRole,
+    ) -> DomainResult<OrgMembership> {
+        let actor_role = ctx
+            .effective_org_role(org_id)
+            .ok_or_else(|| DomainError::forbidden("not a member of this organization"))?;
+        let members = self.list_org_members(ctx, org_id).await?;
+        let owner_count = members.iter().filter(|m| m.role == OrgRole::Owner).count();
+        let target = members
+            .into_iter()
+            .find(|m| m.user_id == target_user_id)
+            .ok_or_else(|| DomainError::not_found("member not found"))?;
+        validate_membership_change(actor_role, Some(target.role), Some(new_role), owner_count)?;
+        let mut updated = target;
+        updated.role = new_role;
+        let now = self.deps.clock.now();
+        self.deps
+            .resources
+            .upsert(StoredResource {
+                id: format!("{}:{}", org_id.encode(), target_user_id.encode()),
+                org_id: Some(org_id.encode()),
+                project_id: None,
+                parent_id: Some(target_user_id.encode()),
+                kind: KIND_ORG_MEMBER.to_owned(),
+                name: None,
+                state: Some("active".to_owned()),
+                payload: serde_json::to_value(&updated)
+                    .map_err(|e| DomainError::internal(e.to_string()))?,
+                created_at: updated.created_at,
+                updated_at: now,
+                deleted_at: None,
+            })
+            .await?;
+        let _ = self
+            .audit
+            .record(
+                Some(org_id),
+                None,
+                Some(ctx.principal_id),
+                AuditCategory::Rbac,
+                "rbac.member_role_updated",
+                Some(target_user_id.encode()),
+                AuditOutcome::Succeeded,
+                Some("api"),
+                serde_json::json!({"new_role": new_role}),
+            )
+            .await;
+        Ok(updated)
+    }
+
+    pub async fn list_org_members(
+        &self,
+        ctx: &AuthContext,
+        org_id: PublicId,
+    ) -> DomainResult<Vec<OrgMembership>> {
+        ctx.require_org(org_id, Action::OrgRead)?;
+        let rows = self
+            .deps
+            .resources
+            .list(KIND_ORG_MEMBER, Some(&org_id.encode()), None, None, false)
+            .await?;
+        rows.into_iter()
+            .filter_map(|r| serde_json::from_value::<OrgMembership>(r.payload).ok())
+            .collect::<Vec<_>>()
+            .pipe(Ok)
+    }
+
+    pub async fn create_org_api_key(
+        &self,
+        ctx: &AuthContext,
+        org_id: PublicId,
+        name: &str,
+        role: OrgRole,
+    ) -> DomainResult<(OrgApiKey, String)> {
+        ctx.require_org(org_id, Action::OrgManage)?;
+        validate_api_key_org_role(role)?;
+        let now = self.deps.clock.now();
+        let key_id = PublicId::new(IdKind::OrgApiKey);
+        let entropy = self.deps.ids.random_bytes(96);
+        let secret = encode_unbiased_secret_from_entropy(&entropy)?;
+        let raw_token = format_bearer_token(BearerTokenKind::Org, &secret)?;
+        let token_hash = hash_token_sha256(&raw_token);
+        let key = OrgApiKey {
+            id: key_id,
+            org_id,
+            name: name.trim().to_owned(),
+            role,
+            created_at: now,
+            last_used_at: None,
+            revoked_at: None,
+        };
+        self.deps
+            .resources
+            .upsert(StoredResource {
+                id: key_id.encode(),
+                org_id: Some(org_id.encode()),
+                project_id: None,
+                parent_id: Some(org_id.encode()),
+                kind: KIND_ORG_API_KEY.to_owned(),
+                name: Some(token_hash),
+                state: Some("active".to_owned()),
+                payload: serde_json::to_value(&key).map_err(|e| DomainError::internal(e.to_string()))?,
+                created_at: now,
+                updated_at: now,
+                deleted_at: None,
+            })
+            .await?;
+        // Mirror org membership for uniform RBAC evaluation
+        self.deps
+            .resources
+            .upsert(StoredResource {
+                id: format!("{}:{}", org_id.encode(), key_id.encode()),
+                org_id: Some(org_id.encode()),
+                project_id: None,
+                parent_id: Some(key_id.encode()),
+                kind: KIND_ORG_MEMBER.to_owned(),
+                name: None,
+                state: Some("active".to_owned()),
+                payload: serde_json::json!({"role": role}),
+                created_at: now,
+                updated_at: now,
+                deleted_at: None,
+            })
+            .await?;
+        let _ = self
+            .audit
+            .record(
+                Some(org_id),
+                None,
+                Some(ctx.principal_id),
+                AuditCategory::Auth,
+                "auth.org_api_key_created",
+                Some(key_id.encode()),
+                AuditOutcome::Succeeded,
+                Some("api"),
+                serde_json::json!({"name": key.name, "role": role}),
+            )
+            .await;
+        Ok((key, raw_token))
+    }
+
+    pub async fn set_project_role(
+        &self,
+        ctx: &AuthContext,
+        org_id: PublicId,
+        project_id: PublicId,
+        principal_id: PublicId,
+        role: ProjectRole,
+    ) -> DomainResult<()> {
+        ctx.require_project(org_id, project_id, Action::ProjectAccessManage)?;
+        let now = self.deps.clock.now();
+        self.deps
+            .resources
+            .upsert(StoredResource {
+                id: format!("{}:{}", project_id.encode(), principal_id.encode()),
+                org_id: Some(org_id.encode()),
+                project_id: Some(project_id.encode()),
+                parent_id: Some(principal_id.encode()),
+                kind: KIND_PROJECT_MEMBER.to_owned(),
+                name: None,
+                state: Some("active".to_owned()),
+                payload: serde_json::json!({"role": role}),
+                created_at: now,
+                updated_at: now,
+                deleted_at: None,
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn create_invitation(
+        &self,
+        ctx: &AuthContext,
+        org_id: PublicId,
+        email: &str,
+        role: OrgRole,
+    ) -> DomainResult<OrgInvitation> {
+        let actor_role = ctx
+            .effective_org_role(org_id)
+            .ok_or_else(|| DomainError::forbidden("not in org"))?;
+        validate_membership_change(actor_role, None, Some(role), 1)?;
+        let norm = normalize_email(email)?;
+        let now = self.deps.clock.now();
+        let inv = OrgInvitation {
+            id: PublicId::new(IdKind::OrgInvitation),
+            org_id,
+            email: norm.clone(),
+            role,
+            invited_by: ctx.principal_id,
+            status: "pending".to_owned(),
+            created_at: now,
+            expires_at: now + Duration::days(7),
+        };
+        self.deps
+            .resources
+            .upsert(StoredResource {
+                id: inv.id.encode(),
+                org_id: Some(org_id.encode()),
+                project_id: None,
+                parent_id: Some(org_id.encode()),
+                kind: KIND_INVITATION.to_owned(),
+                name: Some(norm),
+                state: Some("pending".to_owned()),
+                payload: serde_json::to_value(&inv).map_err(|e| DomainError::internal(e.to_string()))?,
+                created_at: now,
+                updated_at: now,
+                deleted_at: None,
+            })
+            .await?;
+        Ok(inv)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_actor(
+        &self,
+        ctx: &AuthContext,
+        org_id: PublicId,
+        project_id: PublicId,
+        kind: &str,
+        external_id: Option<String>,
+        display_name: &str,
+        metadata: serde_json::Value,
+    ) -> DomainResult<Actor> {
+        ctx.require_project(org_id, project_id, Action::ProjectManage)?;
+        let now = self.deps.clock.now();
+        let actor = Actor {
+            id: PublicId::new(IdKind::Actor),
+            org_id,
+            project_id,
+            kind: kind.to_owned(),
+            external_id,
+            display_name: display_name.to_owned(),
+            metadata,
+            created_at: now,
+            updated_at: now,
+        };
+        self.deps
+            .resources
+            .upsert(StoredResource {
+                id: actor.id.encode(),
+                org_id: Some(org_id.encode()),
+                project_id: Some(project_id.encode()),
+                parent_id: Some(project_id.encode()),
+                kind: KIND_ACTOR.to_owned(),
+                name: Some(actor.display_name.clone()),
+                state: Some("active".to_owned()),
+                payload: serde_json::to_value(&actor)
+                    .map_err(|e| DomainError::internal(e.to_string()))?,
+                created_at: now,
+                updated_at: now,
+                deleted_at: None,
+            })
+            .await?;
+        Ok(actor)
+    }
+}
+
+trait PipeExt: Sized {
+    fn pipe<B>(self, f: impl FnOnce(Self) -> B) -> B {
+        f(self)
+    }
+}
+impl<T> PipeExt for T {}

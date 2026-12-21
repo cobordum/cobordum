@@ -1,0 +1,312 @@
+//! Optional Dual-Sandbox Contract Broker Service.
+//!
+//! Enforces strict cryptographic separation between Zone A (LLM Reasoning Sandbox) and
+//! Zone B (Tool Execution Sandbox) when `SandboxIsolationMode::DualSandbox` is active:
+//! - Validates `ExecutionIntent` against active `SandboxContract`
+//! - Evaluates Guardrails + Tool Permission Lattice + Taint Containment
+//! - Mints NIST FIPS 204 (ML-DSA-65) + Ed25519 hybrid-signed `ExecutionGrant`
+//! - Verifies `ExecutionResultReceipt` signatures & redacts all `exec_only` secrets
+//! - Logs EVERY verdict & receipt to the tamper-evident SHA3-256 Audit Ledger
+
+use crate::audit_service::AuditService;
+use crate::context::AppDeps;
+use async_trait::async_trait;
+use cobordum_domain::audit::{AuditCategory, AuditOutcome};
+use cobordum_domain::error::{DomainError, DomainResult};
+use cobordum_domain::guardrails::evaluate_tool_execution_guardrails;
+use cobordum_domain::permission::ToolPermissionMode;
+use cobordum_domain::sandbox_contract::{
+    ContractVerdict, ExecutionGrant, ExecutionIntent, ExecutionResultReceipt, SandboxContract,
+    evaluate_contract, redact_exec_secrets,
+};
+use cobordum_ports::sandbox_zone::{BrokerDecision, ContractBrokerPort};
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct ContractBrokerService {
+    deps: Arc<AppDeps>,
+    audit: AuditService,
+}
+
+impl std::fmt::Debug for ContractBrokerService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContractBrokerService").finish()
+    }
+}
+
+impl ContractBrokerService {
+    pub fn new(deps: Arc<AppDeps>, audit: AuditService) -> Self {
+        Self { deps, audit }
+    }
+
+    /// Evaluates Guardrails + SandboxContract + Permission Lattice and mints a PQC-signed ExecutionGrant.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn evaluate_and_mint_grant(
+        &self,
+        contract: &SandboxContract,
+        intent: &ExecutionIntent,
+        permission_mode: ToolPermissionMode,
+        human_approved: bool,
+        turn_tool_calls_so_far: u32,
+        consecutive_tool_errors: u32,
+    ) -> DomainResult<BrokerDecision> {
+        // 1. Evaluate Guardrails (dangerous commands, loop breakers, domain policies)
+        let gr = evaluate_tool_execution_guardrails(
+            &self.deps.config.default_guardrails,
+            &intent.tool_name,
+            &intent.arguments,
+            turn_tool_calls_so_far,
+            consecutive_tool_errors,
+            intent.taint,
+        );
+        for v in &gr.violations {
+            let cat = serde_json::to_string(&v.category)
+                .unwrap_or_default()
+                .trim_matches('"')
+                .to_owned();
+            let act = serde_json::to_string(&v.action)
+                .unwrap_or_default()
+                .trim_matches('"')
+                .to_owned();
+            self.deps.metrics.record_guardrail_trigger(&cat, &act);
+        }
+        if !gr.allowed {
+            let reason = gr
+                .violations
+                .iter()
+                .map(|v| format!("{}: {}", v.rule_id, v.description))
+                .collect::<Vec<_>>()
+                .join("; ");
+            self.deps.metrics.record_contract_verdict("guardrail_blocked");
+            let _ = self
+                .audit
+                .record(
+                    Some(contract.org_id),
+                    Some(contract.project_id),
+                    None,
+                    AuditCategory::ContractBroker,
+                    "contract_broker.guardrail_blocked",
+                    Some(intent.tool_call_id.encode()),
+                    AuditOutcome::Denied,
+                    Some("contract_broker"),
+                    serde_json::json!({
+                        "tool": intent.tool_name,
+                        "violations": gr.violations,
+                    }),
+                )
+                .await;
+            return Ok(BrokerDecision::Denied { reason });
+        }
+        if gr.require_approval && !human_approved {
+            let reason = gr
+                .violations
+                .iter()
+                .map(|v| format!("{}: {}", v.rule_id, v.description))
+                .collect::<Vec<_>>()
+                .join("; ");
+            self.deps
+                .metrics
+                .record_contract_verdict("guardrail_require_approval");
+            let _ = self
+                .audit
+                .record(
+                    Some(contract.org_id),
+                    Some(contract.project_id),
+                    None,
+                    AuditCategory::ContractBroker,
+                    "contract_broker.guardrail_require_approval",
+                    Some(intent.tool_call_id.encode()),
+                    AuditOutcome::PendingApproval,
+                    Some("contract_broker"),
+                    serde_json::json!({
+                        "tool": intent.tool_name,
+                        "violations": gr.violations,
+                    }),
+                )
+                .await;
+            return Ok(BrokerDecision::RequireHumanApproval { reason });
+        }
+
+        // 2. Evaluate SandboxContract + Permission Lattice + Taint Containment
+        let now = self.deps.clock.now();
+        let verdict = evaluate_contract(contract, intent, permission_mode, human_approved, now);
+
+        match verdict {
+            ContractVerdict::Allow {
+                contract_digest,
+                intent_hash,
+                grant_expires_at,
+            } => {
+                let mut grant = ExecutionGrant {
+                    grant_id: self.deps.ids.next_uuid(),
+                    contract_id: contract.contract_id,
+                    contract_digest,
+                    intent_id: intent.intent_id,
+                    intent_hash,
+                    tool_call_id: intent.tool_call_id,
+                    tool_name: intent.tool_name.clone(),
+                    capability: intent.capability,
+                    human_approved,
+                    issued_at: now,
+                    expires_at: grant_expires_at,
+                    signer_key_id: self.deps.pqc_signer.key_id().to_owned(),
+                    hybrid_signature_b64: String::new(),
+                };
+                let payload = grant.signing_payload();
+                grant.hybrid_signature_b64 = self.deps.pqc_signer.sign_hybrid(&payload)?;
+                self.deps.metrics.record_contract_verdict("granted");
+                let _ = self
+                    .audit
+                    .record(
+                        Some(contract.org_id),
+                        Some(contract.project_id),
+                        None,
+                        AuditCategory::ContractBroker,
+                        "contract_broker.grant_minted",
+                        Some(intent.tool_call_id.encode()),
+                        AuditOutcome::Allowed,
+                        Some("contract_broker"),
+                        serde_json::json!({
+                            "grant_id": grant.grant_id,
+                            "contract_digest": grant.contract_digest,
+                            "intent_hash": grant.intent_hash,
+                            "tool": grant.tool_name,
+                            "capability": grant.capability,
+                            "pqc_alg": self.deps.pqc_signer.algorithm_name(),
+                        }),
+                    )
+                    .await;
+                Ok(BrokerDecision::Granted(grant))
+            }
+            ContractVerdict::RequireHumanApproval { reason, .. } => {
+                self.deps.metrics.record_contract_verdict("require_approval");
+                let _ = self
+                    .audit
+                    .record(
+                        Some(contract.org_id),
+                        Some(contract.project_id),
+                        None,
+                        AuditCategory::ContractBroker,
+                        "contract_broker.require_approval",
+                        Some(intent.tool_call_id.encode()),
+                        AuditOutcome::PendingApproval,
+                        Some("contract_broker"),
+                        serde_json::json!({
+                            "tool": intent.tool_name,
+                            "reason": reason,
+                        }),
+                    )
+                    .await;
+                Ok(BrokerDecision::RequireHumanApproval { reason })
+            }
+            ContractVerdict::Deny { reason, .. } => {
+                self.deps.metrics.record_contract_verdict("denied");
+                let _ = self
+                    .audit
+                    .record(
+                        Some(contract.org_id),
+                        Some(contract.project_id),
+                        None,
+                        AuditCategory::ContractBroker,
+                        "contract_broker.denied",
+                        Some(intent.tool_call_id.encode()),
+                        AuditOutcome::Denied,
+                        Some("contract_broker"),
+                        serde_json::json!({
+                            "tool": intent.tool_name,
+                            "reason": reason,
+                        }),
+                    )
+                    .await;
+                Ok(BrokerDecision::Denied { reason })
+            }
+        }
+    }
+
+    /// Execution Sandbox side: verifies PQC-signed ExecutionGrant bounds & signature before executing.
+    pub fn verify_grant_in_exec_sandbox(
+        &self,
+        contract: &SandboxContract,
+        intent: &ExecutionIntent,
+        grant: &ExecutionGrant,
+    ) -> DomainResult<()> {
+        let now = self.deps.clock.now();
+        grant.verify_bounds(contract, intent, now)?;
+        let payload = grant.signing_payload();
+        self.deps
+            .pqc_signer
+            .verify_hybrid(&payload, &grant.hybrid_signature_b64)?;
+        Ok(())
+    }
+
+    /// Execution Sandbox side: constructs a bounded, redacted, PQC-signed ExecutionResultReceipt.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_execution_receipt(
+        &self,
+        contract: &SandboxContract,
+        grant: &ExecutionGrant,
+        succeeded: bool,
+        raw_output: &str,
+        structured_data: Option<serde_json::Value>,
+        artifact_ids: Vec<cobordum_domain::public_id::PublicId>,
+        duration_ms: u64,
+    ) -> DomainResult<ExecutionResultReceipt> {
+        let (redacted, redacted_secret_count) =
+            redact_exec_secrets(raw_output, &contract.exec_only_secret_redactions);
+        let truncated = redacted.len() > contract.max_result_bytes;
+        let bounded: String = if truncated {
+            redacted.chars().take(contract.max_result_bytes).collect()
+        } else {
+            redacted
+        };
+
+        let mut receipt = ExecutionResultReceipt {
+            grant_id: grant.grant_id,
+            tool_call_id: grant.tool_call_id,
+            succeeded,
+            output_text: bounded,
+            structured_data,
+            artifact_ids,
+            redacted_secret_count,
+            truncated,
+            duration_ms,
+            completed_at: self.deps.clock.now(),
+            signer_key_id: self.deps.pqc_signer.key_id().to_owned(),
+            hybrid_signature_b64: String::new(),
+        };
+        let payload = receipt.signing_payload();
+        receipt.hybrid_signature_b64 = self.deps.pqc_signer.sign_hybrid(&payload)?;
+        Ok(receipt)
+    }
+}
+
+#[async_trait]
+impl ContractBrokerPort for ContractBrokerService {
+    async fn authorize_intent(
+        &self,
+        contract: &SandboxContract,
+        intent: &ExecutionIntent,
+        permission_mode: ToolPermissionMode,
+        human_approved: bool,
+    ) -> DomainResult<BrokerDecision> {
+        self.evaluate_and_mint_grant(contract, intent, permission_mode, human_approved, 0, 0)
+            .await
+    }
+
+    async fn verify_receipt(
+        &self,
+        grant: &ExecutionGrant,
+        receipt: &ExecutionResultReceipt,
+    ) -> DomainResult<()> {
+        if receipt.grant_id != grant.grant_id || receipt.tool_call_id != grant.tool_call_id {
+            return Err(DomainError::contract_violation(
+                "execution receipt does not match execution grant",
+            ));
+        }
+        let payload = receipt.signing_payload();
+        self.deps
+            .pqc_signer
+            .verify_hybrid(&payload, &receipt.hybrid_signature_b64)?;
+        Ok(())
+    }
+}
