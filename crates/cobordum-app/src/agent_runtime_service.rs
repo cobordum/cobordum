@@ -1051,6 +1051,27 @@ impl AgentRuntimeService {
             ));
         }
 
+        // Atomically transition opening input `received -> consumed` AFTER acquiring the runtime lock.
+        // Prevents both duplicate execution (API + worker) and silent input loss under lock contention.
+        if let Some(mut inp_rec) = self
+            .deps
+            .resources
+            .get(KIND_AGENT_INPUT, &opening_input.id.encode())
+            .await?
+        {
+            if inp_rec.state.as_deref() == Some("consumed") {
+                return Err(DomainError::conflict(
+                    "agent input has already been consumed",
+                ));
+            }
+            inp_rec.state = Some("consumed".to_owned());
+            if let Some(obj) = inp_rec.payload.as_object_mut() {
+                obj.insert("state".to_owned(), serde_json::json!("consumed"));
+            }
+            inp_rec.updated_at = self.deps.clock.now();
+            self.deps.resources.upsert(inp_rec).await?;
+        }
+
         agent.turn_counter += 1;
         agent.activity_state = AgentActivityState::Running;
         agent.updated_at = self.deps.clock.now();

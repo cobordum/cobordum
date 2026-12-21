@@ -905,10 +905,19 @@ async fn get_org_overview(
         .resources
         .list(KIND_AGENT, Some(&oid.encode()), None, None, false)
         .await?;
+    let visible_agents_count = agents
+        .iter()
+        .filter(|r| {
+            r.project_id
+                .as_deref()
+                .and_then(|s| PublicId::parse(IdKind::Project, s).ok())
+                .is_some_and(|pid| ctx.can_project(oid, pid, Action::AgentRead))
+        })
+        .count();
     Ok(Json(serde_json::json!({
         "org_id": oid.encode(),
         "projects_count": projects.len(),
-        "agents_count": agents.len(),
+        "agents_count": visible_agents_count,
         "projects": projects.into_iter().map(|(p, a)| serde_json::json!({"project": p, "access": a})).collect::<Vec<_>>(),
     })))
 }

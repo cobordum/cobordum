@@ -434,7 +434,7 @@ async fn drain_pending_agent_inputs(app: &Application, zone: &str) {
     else {
         return;
     };
-    for mut rec in rows {
+    for rec in rows {
         if rec.state.as_deref() != Some("received") {
             continue;
         }
@@ -443,13 +443,10 @@ async fn drain_pending_agent_inputs(app: &Application, zone: &str) {
         >(rec.payload.clone()) else {
             continue;
         };
-        rec.state = Some("consumed".to_owned());
-        rec.updated_at = app.deps.clock.now();
-        if app.deps.resources.upsert(rec).await.is_err() {
-            continue;
-        }
+        // `run_agent_turn` acquires the durable agent runtime lock FIRST and transitions the input
+        // from `received` -> `consumed` inside the lock, preventing both duplicate runs and lost inputs.
         if let Err(err) = app.agent_runtime.run_agent_turn(inp.agent_id, inp).await {
-            tracing::warn!(zone, error = %err, "worker agent turn skipped or failed");
+            tracing::debug!(zone, error = %err, "worker agent turn skipped or deferred");
         }
     }
 }

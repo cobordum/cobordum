@@ -160,7 +160,7 @@ async fn run_daemon_loop(api_url: &str, token: &str) -> Result<(), Box<dyn std::
                                     .get("expires_at")
                                     .and_then(serde_json::Value::as_str)
                                     .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                                    .is_none_or(|exp| exp.to_utc() > chrono::Utc::now());
+                                    .is_some_and(|exp| exp.to_utc() > chrono::Utc::now());
                                 if !sig_ok || !not_expired {
                                     let rep = DaemonWsMessage::Report {
                                         report_id: Uuid::now_v7(),
@@ -215,7 +215,11 @@ async fn run_daemon_loop(api_url: &str, token: &str) -> Result<(), Box<dyn std::
                                         );
                                     }
                                     if raw_out.len() > MAX_DAEMON_OUTPUT {
-                                        raw_out.truncate(MAX_DAEMON_OUTPUT);
+                                        let mut end = MAX_DAEMON_OUTPUT;
+                                        while end > 0 && !raw_out.is_char_boundary(end) {
+                                            end -= 1;
+                                        }
+                                        raw_out.truncate(end);
                                         raw_out.push_str("\n[truncated at 1 MiB]");
                                     }
                                     ("exited", o.status.code().unwrap_or(0), raw_out)

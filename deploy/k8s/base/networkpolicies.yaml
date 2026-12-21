@@ -97,8 +97,10 @@ metadata:
   namespace: cobordum
 spec:
   podSelector:
-    matchLabels:
-      cobordum.io/zone: control-plane
+    matchExpressions:
+      - key: cobordum.io/zone
+        operator: In
+        values: ["control-plane", "worker", "maintenance"]
   policyTypes: ["Egress"]
   egress:
     - to:
