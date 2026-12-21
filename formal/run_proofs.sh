@@ -35,6 +35,7 @@ proof_files = [
     "proof_06_compaction.smt2",
     "proof_07_guardrails_learning.smt2",
     "proof_08_swarm_multiagent.smt2",
+    "proof_09_open_factory.smt2",
 ]
 
 ver_proc = subprocess.run([z3_bin, "--version"], capture_output=True, text=True, check=True)

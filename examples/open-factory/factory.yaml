@@ -1,0 +1,116 @@
+schemaVersion: "0.2.0"
+name: cobordum-reference-factory
+description: >-
+  Production-grade Open Factory Spec (v0.2.0) software factory exercising multi-stage blueprints,
+  inline nested review loops, human approval gates, specialist workers, worker-scoped skills,
+  hooks, runners, webhooks, automations, LLM-as-a-judge scorers, and reproducible benchmarks.
+codeForges:
+  - github
+repositories:
+  - owner: cobordum
+    name: cobordum
+    codeForge: github
+    deferred: false
+secrets:
+  - github-app-token
+  - webhook-hmac-secret
+workerDefaults:
+  model: inkling-2-mini:latest
+  runner: linux-ci
+  secrets:
+    - github-app-token
+scorerDefaults:
+  model: inkling-2-mini:latest
+hooks:
+  - format: cobordum
+    path: hooks/factory-policy
+    repository:
+      owner: cobordum
+      name: cobordum
+      codeForge: github
+    strict: true
+    onAsk: deny
+integrations:
+  - type: github
+  - type: slack
+networkPolicy:
+  allowedHosts:
+    - api.github.com
+    - 127.0.0.1
+blueprint:
+  worker: foreman
+  start:
+    to: triage
+  stages:
+    triage:
+      displayName: Triage & Scope Assessment
+      worker: foreman
+      prompt:
+        file: stages/triage.md
+      outputs: "structured triage verdict: needs_spec | direct_fix | out_of_scope"
+      to:
+        - stage: spec
+          when: "triage determines the task requires a written engineering specification"
+        - stage: delivery_loop
+          when: "triage determines the task is a small direct fix"
+        - stage: end
+          when: "task is out of scope or already resolved"
+
+    spec:
+      displayName: Architecture & Specification
+      worker: foreman
+      prompt:
+        file: stages/spec.md
+      inputs: "triage summary and target repository context"
+      outputs: "technical specification and acceptance criteria"
+      gates:
+        plan_approval:
+          prompt: "Review the technical specification and approve, request revisions, or abort."
+          outputs: "approved | revise | reject"
+      to:
+        - stage: spec
+          when: "plan_approval == 'revise'"
+        - stage: end
+          when: "plan_approval == 'reject'"
+        - stage: delivery_loop
+          when: "plan_approval == 'approved'"
+
+    delivery_loop:
+      displayName: Implementation & Review Loop
+      worker: implementer
+      start:
+        to: implement
+      stages:
+        implement:
+          displayName: Implement Patch & Tests
+          worker: implementer
+          prompt:
+            file: stages/implement.md
+          inputs: "approved specification or triage plan"
+          outputs: "patch summary and test execution evidence"
+          to: review
+        review:
+          displayName: Security & Quality Review
+          worker: reviewer
+          prompt:
+            file: stages/review.md
+          inputs: "patch summary and acceptance criteria"
+          outputs: "review verdict: pass | changes_requested"
+          to:
+            - stage: implement
+              when: "review verdict is changes_requested"
+            - stage: end
+              when: "review verdict is pass"
+      to: verify
+
+    verify:
+      displayName: Final Verification & Release Readiness
+      worker: foreman
+      prompt:
+        file: stages/verify.md
+      inputs: "implementation summary and review verdict"
+      outputs: "final GO / NO-GO release readiness report"
+      to: end
+x-cobordum:
+  sandboxMode: dual_sandbox
+  defaultProvider: local-ollama

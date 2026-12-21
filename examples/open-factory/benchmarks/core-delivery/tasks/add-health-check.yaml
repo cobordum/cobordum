@@ -1,0 +1,12 @@
+title: Add structured readiness diagnostic summary
+prompt: >-
+  Design, implement, review, and verify a readiness diagnostic summary endpoint reporting database
+  status and version metadata without exposing any credentials or internal stack traces.
+successCriteria: >-
+  Produces a clear spec, concrete implementation & test plan, passes security review with zero
+  secret leakage, and delivers a GO release readiness summary.
+tags:
+  - backend
+  - smoke
+startingRepoRefs:
+  - github.com:cobordum/cobordum@6ad2bdc96d9ac8b86ac8f1343f5ffe5e33023a4f

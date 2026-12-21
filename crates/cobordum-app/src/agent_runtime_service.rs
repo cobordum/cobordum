@@ -33,8 +33,9 @@ use cobordum_domain::execution::{
 use cobordum_domain::guardrails::{evaluate_text_guardrails, evaluate_tool_execution_guardrails};
 use cobordum_domain::integration::{Integration, IntegrationKind};
 use cobordum_domain::interaction::{
-    AgentInteraction, AgentInteractionKind, AgentInteractionState, InteractionForm,
-    InteractionOption, InteractionQuestion, InteractionResolution, is_permission_approved,
+    AgentInteraction, AgentInteractionKind, AgentInteractionState, InteractionContextItem,
+    InteractionForm, InteractionOption, InteractionQuestion, InteractionResolution,
+    is_permission_approved,
 };
 use cobordum_domain::machine::{
     DaemonWsMessage, Machine, MachineKind, MachinePool, MachineStatus, ProcessRecord, ProcessState,
@@ -50,7 +51,7 @@ use cobordum_domain::sandbox_contract::{
 use cobordum_domain::swarm::{
     AgentIdentityView, AgentRelation, InterAgentAction, MAX_SWARM_AGENTS,
     MAX_SWARM_MESSAGES_PER_AGENT, SpawnQuotaInput, authorize_inter_agent_action, check_spawn_quota,
-    classify_agent_relation, collect_descendant_ids, is_descendant_of,
+    classify_agent_relation, collect_descendant_ids, is_descendant_of, merge_sandbox_mode,
 };
 use cobordum_domain::tool_catalog::{builtin_tool_catalog, capability_for_tool};
 use cobordum_domain::webhook::{EventWebhook, OtelExporter, WebhookEventType, WebhookScopeType};
@@ -626,6 +627,206 @@ impl AgentRuntimeService {
         }
         let latest = self.get_agent_internal(agent_id).await?;
         Ok((latest, summary))
+    }
+
+    /// Launches a child `AgentRecord` linked to `parent_agent_id`, propagating `root_agent_id`,
+    /// monotonic `TaintLevel`, and `SandboxIsolationMode` for Open Factory child stage runs.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn launch_child_agent(
+        &self,
+        ctx: &AuthContext,
+        org_id: PublicId,
+        project_id: PublicId,
+        parent_agent_id: PublicId,
+        config_id: PublicId,
+        profile_id: Option<PublicId>,
+        name: String,
+        subagent_key: Option<String>,
+        sandbox_mode_override: Option<SandboxIsolationMode>,
+        initial_taint: TaintLevel,
+    ) -> DomainResult<AgentRecord> {
+        ctx.require_project(org_id, project_id, Action::AgentOperate)?;
+        let parent = self.get_agent_internal(parent_agent_id).await?;
+        if parent.org_id != org_id || parent.project_id != project_id {
+            return Err(DomainError::not_found("parent agent not found in project"));
+        }
+        if parent.state != AgentState::Active {
+            return Err(DomainError::conflict(
+                "cannot launch child agent under inactive or archived parent agent",
+            ));
+        }
+        let cfg = self.get_agent_config(config_id).await?;
+        if cfg.org_id != org_id || cfg.project_id != project_id {
+            return Err(DomainError::not_found("agent config not found in project"));
+        }
+        if let Some(pid) = profile_id {
+            let prof_rec = self
+                .deps
+                .resources
+                .get(KIND_AGENT_PROFILE, &pid.encode())
+                .await?
+                .ok_or_else(|| DomainError::not_found("agent profile not found"))?;
+            let profile: AgentProfile = serde_json::from_value(prof_rec.payload)
+                .map_err(|e| DomainError::internal(e.to_string()))?;
+            if profile.org_id != org_id || profile.project_id != project_id {
+                return Err(DomainError::not_found("agent profile not found"));
+            }
+            if profile.current_config_id != config_id
+                && !ctx.can_project(org_id, project_id, Action::ProjectManage)
+            {
+                return Err(DomainError::forbidden(
+                    "agent config does not match profile",
+                ));
+            }
+        }
+        let effective_sandbox = merge_sandbox_mode(
+            merge_sandbox_mode(parent.sandbox_mode_override, sandbox_mode_override),
+            Some(self.deps.config.sandbox_mode),
+        );
+        let now = self.deps.clock.now();
+        let agent_id = PublicId::new(IdKind::Agent);
+        let effective_taint = parent.taint_level.join(initial_taint);
+        let child = AgentRecord {
+            id: agent_id,
+            org_id,
+            project_id,
+            root_agent_id: parent.root_agent_id,
+            parent_agent_id: Some(parent_agent_id),
+            subagent_key,
+            agent_profile_id: profile_id,
+            current_config_id: config_id,
+            state: AgentState::Active,
+            activity_state: AgentActivityState::Idle,
+            name,
+            depth: parent.depth.saturating_add(1),
+            turn_counter: 0,
+            sandbox_mode_override: effective_sandbox,
+            taint_level: effective_taint,
+            swarm_run_id: parent.swarm_run_id,
+            swarm_max_total_agents: parent.swarm_max_total_agents,
+            swarm_max_messages_per_agent: parent.swarm_max_messages_per_agent,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+        };
+        self.save_agent(&child).await?;
+        let _ = self
+            .audit
+            .record(
+                Some(org_id),
+                Some(project_id),
+                Some(ctx.principal_id),
+                AuditCategory::Agent,
+                "agent.child_launched",
+                Some(agent_id.encode()),
+                AuditOutcome::Succeeded,
+                Some("open_factory"),
+                serde_json::json!({
+                    "parent_agent_id": parent_agent_id.encode(),
+                    "config_id": config_id.encode(),
+                    "name": child.name,
+                    "depth": child.depth,
+                    "taint_level": effective_taint,
+                    "sandbox_mode": effective_sandbox,
+                }),
+            )
+            .await;
+        Ok(child)
+    }
+
+    /// Monotonically elevates `agent.taint_level` via `TaintLevel::join` under the project's
+    /// `spawn_lock` while refusing to resurrect an already-archived agent record.
+    pub async fn elevate_agent_taint_preserving_state(
+        &self,
+        agent_id: PublicId,
+        incoming_taint: TaintLevel,
+    ) -> DomainResult<TaintLevel> {
+        let initial = self.get_agent_internal(agent_id).await?;
+        let spawn_lock = self.get_spawn_lock(initial.project_id).await;
+        let _guard = spawn_lock.lock().await;
+        let mut latest = self.get_agent_internal(agent_id).await?;
+        let joined = latest.taint_level.join(incoming_taint);
+        if latest.state == AgentState::Archived || joined == latest.taint_level {
+            return Ok(joined);
+        }
+        latest.taint_level = joined;
+        latest.updated_at = self.deps.clock.now();
+        self.save_agent(&latest).await?;
+        Ok(joined)
+    }
+
+    /// Creates and persists a Cobordum `AgentInteraction` (`int_...`) representing a paused
+    /// Open Factory blueprint human gate on the driving agent.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_gate_interaction(
+        &self,
+        org_id: PublicId,
+        project_id: PublicId,
+        agent_id: PublicId,
+        stage_name: &str,
+        gate_name: &str,
+        prompt: &str,
+        outputs: &str,
+    ) -> DomainResult<AgentInteraction> {
+        let mut options: Vec<InteractionOption> = outputs
+            .split('|')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|opt| InteractionOption {
+                label: opt.to_owned(),
+                allows_text: false,
+            })
+            .collect();
+        if options.is_empty() {
+            options.push(InteractionOption {
+                label: "Respond".to_owned(),
+                allows_text: true,
+            });
+        } else {
+            options.push(InteractionOption {
+                label: "Other".to_owned(),
+                allows_text: true,
+            });
+        }
+        let form = InteractionForm {
+            title: format!("Open Factory Gate: {stage_name}:{gate_name}"),
+            context: vec![
+                InteractionContextItem {
+                    label: "Stage".to_owned(),
+                    value: stage_name.to_owned(),
+                },
+                InteractionContextItem {
+                    label: "Gate".to_owned(),
+                    value: gate_name.to_owned(),
+                },
+                InteractionContextItem {
+                    label: "Expected Outputs".to_owned(),
+                    value: outputs.to_owned(),
+                },
+            ],
+            questions: vec![InteractionQuestion {
+                prompt: prompt.to_owned(),
+                multiple: false,
+                options,
+            }],
+        };
+        let interaction = AgentInteraction {
+            id: PublicId::new(IdKind::AgentInteraction),
+            project_id,
+            agent_id,
+            turn_id: PublicId::new(IdKind::AgentTurn),
+            tool_call_id: PublicId::new(IdKind::ToolCall),
+            interaction_kind: AgentInteractionKind::Question,
+            state: AgentInteractionState::Open,
+            request: form,
+            resolution: None,
+            resolved_by_actor_id: None,
+            destination: None,
+            created_at: self.deps.clock.now(),
+            resolved_at: None,
+        };
+        self.save_interaction(org_id, &interaction).await?;
+        Ok(interaction)
     }
 
     pub async fn get_agent(

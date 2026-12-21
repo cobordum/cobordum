@@ -139,9 +139,15 @@ cobordum swarm run examples/swarm-software-factory.yaml --ephemeral
 cobordum eval run examples/agent-factory-worker.yaml \
   --suite examples/eval-software-factory.yaml \
   --ephemeral
+
+# Or validate and run a portable Open Factory Spec (OFS v0.2.0) directory
+cobordum factory validate examples/open-factory --import shared=examples/open-factory-shared
+cobordum factory run examples/open-factory \
+  -m "Add a GET /healthz endpoint with a unit test." \
+  --gate-answer "spec:plan_approval=approved" --run-scorers --ephemeral
 ```
 
-→ Read **[Building Software Factories](docs/software-factories.md)** and **[Evals & Self-Recursive Learning](docs/evals-and-learning.md)**.
+→ Read **[Building Software Factories](docs/software-factories.md)**, **[Open Factory Spec (OFS v0.2.0)](docs/open-factory-spec.md)**, and **[Evals & Self-Recursive Learning](docs/evals-and-learning.md)**.
 
 ---
 
@@ -165,7 +171,7 @@ Verify the tamper-evident audit log at any time with `cobordum audit-verify` (se
 |---|---|
 | **Start Here** | [Documentation Index](docs/README.md) · [Getting Started](docs/getting-started.md) · [CLI & API Reference](docs/cli-and-api-reference.md) |
 | **Core Guides** | [Creating & Running Agents](docs/agents.md) · [Multi-Agent Swarms](docs/swarms.md) · [Evals & Self-Recursive Learning](docs/evals-and-learning.md) |
-| **Scale & Automation** | [Multiple Installations, Tenants & Machines](docs/multi-installation.md) · [Building Software Factories](docs/software-factories.md) |
+| **Scale & Automation** | [Multiple Installations, Tenants & Machines](docs/multi-installation.md) · [Building Software Factories](docs/software-factories.md) · [Open Factory Spec (OFS v0.2.0)](docs/open-factory-spec.md) |
 | **Design & Verification** | [System Architecture](docs/design/architecture.md) · [Security & Dual-Sandbox](docs/design/security-and-dual-sandbox.md) · [Formal Verification & CI/CD Evidence](docs/design/formal-verification-and-evidence.md) |
 | **Contracts & Examples** | [Runnable Examples](examples/README.md) · [OpenAPI 3.1.2 Spec](api/openapi/openapi.yaml) |
 

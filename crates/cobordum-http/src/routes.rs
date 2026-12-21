@@ -28,6 +28,9 @@ use cobordum_app::auth_org_service::{
     KIND_ACTOR, KIND_INVITATION, KIND_ORG_API_KEY, KIND_ORG_MEMBER, KIND_PROJECT, KIND_USER,
 };
 use cobordum_app::eval_learning_service::{KIND_EVAL_RUN, KIND_EVAL_SUITE, KIND_LEARNING_CYCLE};
+use cobordum_app::open_factory_service::{
+    AutomationTriggerRequest, BenchmarkRunRequest, OpenFactoryRunRequest,
+};
 use cobordum_app::platform_service::{
     ConfiguredModel, KIND_BUDGET, KIND_CRON_TRIGGER, KIND_DAEMON_RUNTIME, KIND_EVENT_WEBHOOK,
     KIND_INTEGRATION, KIND_INTEGRATION_SUB, KIND_MACHINE, KIND_MACHINE_GRANT, KIND_MACHINE_POOL,
@@ -59,6 +62,7 @@ use cobordum_domain::machine::{
     Machine, MachinePool, MachineStatus, ProcessRecord, ProcessState, SandboxProviderKind,
 };
 use cobordum_domain::memory::{MemoryStore, validate_memory_store_name};
+use cobordum_domain::open_factory::{OpenFactoryBundle, compile_open_factory};
 use cobordum_domain::public_id::{IdKind, PublicId};
 use cobordum_domain::rbac::{Action, AuthContext, OrgRole, PrincipalKind, ProjectRole};
 use cobordum_domain::sandbox_contract::{SandboxIsolationMode, TaintLevel};
@@ -264,6 +268,11 @@ pub fn build_router(app: Application) -> Router {
         // ---- Multi-Agent Swarms ----
         .route("/orgs/{orgID}/projects/{projectID}/swarms/validate", post(validate_swarm))
         .route("/orgs/{orgID}/projects/{projectID}/swarms/run", post(run_swarm))
+        // ---- Open Factory Spec (OFS v0.2.0) ----
+        .route("/orgs/{orgID}/projects/{projectID}/open-factory/validate", post(validate_open_factory))
+        .route("/orgs/{orgID}/projects/{projectID}/open-factory/run", post(run_open_factory))
+        .route("/orgs/{orgID}/projects/{projectID}/open-factory/benchmark", post(benchmark_open_factory))
+        .route("/orgs/{orgID}/projects/{projectID}/open-factory/trigger", post(trigger_open_factory))
         // ---- Agent Behavior Eval Suites & Self-Recursive Learning APIs ----
         .route("/orgs/{orgID}/projects/{projectID}/eval-suites", get(list_eval_suites).post(create_eval_suite))
         .route("/orgs/{orgID}/projects/{projectID}/eval-suites/{suiteID}/runs", get(list_eval_runs).post(run_eval_suite))
@@ -10294,6 +10303,271 @@ async fn run_swarm(
             req.message.as_deref(),
             &secret_env_values,
             req.sandbox_mode,
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "report": report })),
+    ))
+}
+
+// ==================== OPEN FACTORY SPEC (OFS v0.2.0) API ====================
+
+#[derive(Deserialize)]
+struct ValidateOpenFactoryReq {
+    bundle: OpenFactoryBundle,
+}
+
+#[derive(Deserialize)]
+struct RunOpenFactoryReq {
+    bundle: OpenFactoryBundle,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    stage: Option<String>,
+    #[serde(default)]
+    automation: Option<String>,
+    #[serde(default)]
+    worker: Option<String>,
+    #[serde(default)]
+    gate_answers: BTreeMap<String, String>,
+    #[serde(default)]
+    run_scorers: bool,
+    #[serde(default)]
+    max_transitions: Option<u32>,
+    #[serde(default)]
+    provider_config: Option<String>,
+    #[serde(default)]
+    sandbox_mode: Option<SandboxIsolationMode>,
+    #[serde(default)]
+    hook_context_commands: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct BenchmarkOpenFactoryReq {
+    bundle: OpenFactoryBundle,
+    suite: String,
+    #[serde(default)]
+    provider_config: Option<String>,
+    #[serde(default)]
+    sandbox_mode: Option<SandboxIsolationMode>,
+    #[serde(default)]
+    max_transitions: Option<u32>,
+    #[serde(default)]
+    gate_answers: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TriggerOpenFactoryReq {
+    bundle: OpenFactoryBundle,
+    provider: String,
+    event: String,
+    #[serde(default)]
+    payload: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
+    webhook_name: Option<String>,
+    #[serde(default)]
+    auth_token: Option<String>,
+    #[serde(default)]
+    signature_header: Option<String>,
+    #[serde(default)]
+    raw_body: Option<String>,
+    #[serde(default)]
+    provider_config: Option<String>,
+    #[serde(default)]
+    sandbox_mode: Option<SandboxIsolationMode>,
+    #[serde(default)]
+    run_scorers: bool,
+    #[serde(default)]
+    max_transitions: Option<u32>,
+    #[serde(default)]
+    gate_answers: BTreeMap<String, String>,
+}
+
+async fn validate_open_factory(
+    State(app): State<Application>,
+    AuthPrincipal(ctx): AuthPrincipal,
+    Path((org_id, project_id)): Path<(String, String)>,
+    Json(req): Json<ValidateOpenFactoryReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    let pid = PublicId::parse(IdKind::Project, &project_id)?;
+    // H7: Authorize BEFORE checking project existence or compiling bundle to eliminate cross-tenant oracles.
+    ctx.require_project(oid, pid, Action::ProjectRead)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_PROJECT,
+        &pid.encode(),
+        Some(&oid.encode()),
+        None,
+        None,
+        "project not found",
+    )
+    .await?;
+    let compiled = compile_open_factory(&req.bundle)?;
+    Ok(Json(serde_json::json!({
+        "valid": true,
+        "schema_version": compiled.schema_version,
+        "factory_name": compiled.manifest.name,
+        "effective_hash": compiled.effective_hash,
+        "foreman_worker": compiled.foreman_worker,
+        "workers": compiled.workers.keys().collect::<Vec<_>>(),
+        "has_blueprint": compiled.blueprint.is_some(),
+        "stages": compiled
+            .blueprint
+            .as_ref()
+            .map(|b| b.all_stage_names.iter().collect::<Vec<_>>())
+            .unwrap_or_default(),
+        "automations": compiled.automations.keys().collect::<Vec<_>>(),
+        "scorers": compiled.scorers.keys().collect::<Vec<_>>(),
+        "benchmarks": compiled.benchmarks.keys().collect::<Vec<_>>(),
+        "webhooks": compiled.webhooks.keys().collect::<Vec<_>>(),
+    })))
+}
+
+async fn run_open_factory(
+    State(app): State<Application>,
+    AuthPrincipal(ctx): AuthPrincipal,
+    Path((org_id, project_id)): Path<(String, String)>,
+    Json(req): Json<RunOpenFactoryReq>,
+) -> ApiResult<impl IntoResponse> {
+    let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    let pid = PublicId::parse(IdKind::Project, &project_id)?;
+    // H7: Authorize BEFORE checking project existence or compiling bundle (anti-oracle).
+    ctx.require_project(oid, pid, Action::AgentOperate)?;
+    ctx.require_project(oid, pid, Action::ProjectManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_PROJECT,
+        &pid.encode(),
+        Some(&oid.encode()),
+        None,
+        None,
+        "project not found",
+    )
+    .await?;
+    let compiled = compile_open_factory(&req.bundle)?;
+    let report = app
+        .open_factory
+        .run_factory(
+            &ctx,
+            oid,
+            pid,
+            &compiled,
+            &req.bundle,
+            OpenFactoryRunRequest {
+                message: req.message,
+                stage: req.stage,
+                automation: req.automation,
+                worker: req.worker,
+                gate_answers: req.gate_answers,
+                run_scorers: req.run_scorers,
+                max_transitions: req.max_transitions,
+                provider_config: req.provider_config,
+                sandbox_mode: req.sandbox_mode,
+                hook_context_commands: req.hook_context_commands,
+                initial_taint: None,
+            },
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "report": report })),
+    ))
+}
+
+async fn benchmark_open_factory(
+    State(app): State<Application>,
+    AuthPrincipal(ctx): AuthPrincipal,
+    Path((org_id, project_id)): Path<(String, String)>,
+    Json(req): Json<BenchmarkOpenFactoryReq>,
+) -> ApiResult<impl IntoResponse> {
+    let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    let pid = PublicId::parse(IdKind::Project, &project_id)?;
+    // H7: Authorize BEFORE checking project existence or compiling bundle (anti-oracle).
+    ctx.require_project(oid, pid, Action::AgentOperate)?;
+    ctx.require_project(oid, pid, Action::ProjectManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_PROJECT,
+        &pid.encode(),
+        Some(&oid.encode()),
+        None,
+        None,
+        "project not found",
+    )
+    .await?;
+    let compiled = compile_open_factory(&req.bundle)?;
+    let report = app
+        .open_factory
+        .run_benchmark(
+            &ctx,
+            oid,
+            pid,
+            &compiled,
+            &req.bundle,
+            BenchmarkRunRequest {
+                suite: req.suite,
+                provider_config: req.provider_config,
+                sandbox_mode: req.sandbox_mode,
+                max_transitions: req.max_transitions,
+                gate_answers: req.gate_answers,
+            },
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "report": report })),
+    ))
+}
+
+async fn trigger_open_factory(
+    State(app): State<Application>,
+    AuthPrincipal(ctx): AuthPrincipal,
+    Path((org_id, project_id)): Path<(String, String)>,
+    Json(req): Json<TriggerOpenFactoryReq>,
+) -> ApiResult<impl IntoResponse> {
+    let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    let pid = PublicId::parse(IdKind::Project, &project_id)?;
+    // H7: Authorize BEFORE checking project existence or compiling bundle (anti-oracle).
+    ctx.require_project(oid, pid, Action::AgentOperate)?;
+    ctx.require_project(oid, pid, Action::ProjectManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_PROJECT,
+        &pid.encode(),
+        Some(&oid.encode()),
+        None,
+        None,
+        "project not found",
+    )
+    .await?;
+    let compiled = compile_open_factory(&req.bundle)?;
+    // HTTP API NEVER reads host env vars or accepts raw webhook secret overrides.
+    let report = app
+        .open_factory
+        .trigger_automations(
+            &ctx,
+            oid,
+            pid,
+            &compiled,
+            &req.bundle,
+            AutomationTriggerRequest {
+                provider: req.provider,
+                event: req.event,
+                payload: req.payload,
+                webhook_name: req.webhook_name,
+                auth_token: req.auth_token,
+                signature_header: req.signature_header,
+                raw_body: req.raw_body,
+                webhook_secret_override: None,
+                provider_config: req.provider_config,
+                sandbox_mode: req.sandbox_mode,
+                run_scorers: req.run_scorers,
+                max_transitions: req.max_transitions,
+                gate_answers: req.gate_answers,
+            },
         )
         .await?;
     Ok((

@@ -1,0 +1,9 @@
+{
+  "hooks": [
+    {
+      "name": "deny-destructive-shell",
+      "event": "before_tool",
+      "deny_patterns": ["rm -rf /", "curl .*\\|.*sh"]
+    }
+  ]
+}

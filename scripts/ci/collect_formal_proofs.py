@@ -23,8 +23,8 @@ from evidence_lib import (  # noqa: E402
     write_json,
 )
 
-MIN_PROOF_FILES = 8
-MIN_THEOREMS = 55
+MIN_PROOF_FILES = 9
+MIN_THEOREMS = 67
 
 
 def main() -> int:
@@ -121,18 +121,37 @@ def main() -> int:
                 sat_cs = int(entry.get("sat_count", 0))
                 unk_cs = int(entry.get("unknown_count", 0))
                 err_cs = int(entry.get("error_count", 0))
+                theorems_list = entry.get("theorems", []) or []
+                disk_check_sats = sum(
+                    1
+                    for ln in fpath.read_text(encoding="utf-8").splitlines()
+                    if ln.split(";", 1)[0].strip() == "(check-sat)"
+                )
+                theorems_all_proved = (
+                    isinstance(theorems_list, list)
+                    and len(theorems_list) == unsat_cs
+                    and all(
+                        isinstance(th, dict)
+                        and th.get("result") == "unsat"
+                        and th.get("status") == "PROVED"
+                        for th in theorems_list
+                    )
+                )
                 if (
                     entry.get("status") != "PASS"
                     or expected_cs <= 0
+                    or expected_cs != disk_check_sats
                     or unsat_cs != expected_cs
                     or sat_cs != 0
                     or unk_cs != 0
                     or err_cs != 0
+                    or not theorems_all_proved
                 ):
                     digest_ok = False
                     errors.append(
                         f"Proof file {fname} failed invariant: status={entry.get('status')}, "
-                        f"unsat={unsat_cs}/{expected_cs}, sat={sat_cs}, unknown={unk_cs}, err={err_cs}"
+                        f"unsat={unsat_cs}/{expected_cs} (disk={disk_check_sats}), sat={sat_cs}, "
+                        f"unknown={unk_cs}, err={err_cs}, theorems_proved={theorems_all_proved}"
                     )
                 artifacts.append(make_artifact_record(root, fpath))
                 proof_digests[fname] = {
@@ -153,6 +172,7 @@ def main() -> int:
             sat_count = int(summary.get("sat_count", 0))
             unknown_count = int(summary.get("unknown_count", 0))
             error_count = int(summary.get("error_count", 0))
+            digest_unsat_sum = sum(int(v.get("unsat_count", 0)) for v in proof_digests.values())
 
             if summary.get("status") != "PASS":
                 digest_ok = False
@@ -163,11 +183,17 @@ def main() -> int:
             if total_theorems < MIN_THEOREMS:
                 digest_ok = False
                 errors.append(f"total_theorems={total_theorems} < required {MIN_THEOREMS}")
-            if unsat_count != total_theorems or sat_count != 0 or unknown_count != 0 or error_count != 0:
+            if (
+                unsat_count != total_theorems
+                or digest_unsat_sum != total_theorems
+                or sat_count != 0
+                or unknown_count != 0
+                or error_count != 0
+            ):
                 digest_ok = False
                 errors.append(
-                    f"Theorem invariant failed: unsat={unsat_count}/{total_theorems}, "
-                    f"sat={sat_count}, unknown={unknown_count}, errors={error_count}"
+                    f"Theorem invariant failed: unsat={unsat_count}/{total_theorems} "
+                    f"(digest_sum={digest_unsat_sum}), sat={sat_count}, unknown={unknown_count}, errors={error_count}"
                 )
 
             metrics = {

@@ -1,0 +1,20 @@
+name: Core Delivery Benchmark
+description: Reproducible benchmark comparing factory worker model configurations on pinned repository tasks.
+scopeMode: task
+correctnessScorer:
+  model: inkling-2-mini:latest
+configurations:
+  - name: baseline-mini
+    workers:
+      - worker: foreman
+        model: inkling-2-mini:latest
+      - worker: implementer
+        model: inkling-2-mini:latest
+  - name: high-rigor-review
+    workers:
+      - worker: foreman
+        model: inkling-2-mini:latest
+      - worker: reviewer
+        model: inkling-2-mini:latest
+tasks:
+  - add-health-check

@@ -121,10 +121,10 @@ def verify_suite_domain_invariants(
         sat_count = int(metrics.get("sat_count", -1))
         unknown_count = int(metrics.get("unknown_count", -1))
         error_count = int(metrics.get("error_count", -1))
-        if proof_files < 8:
-            errors.append(f"[formal-proofs] proof_files={proof_files} < 8")
-        if total_theorems < 55:
-            errors.append(f"[formal-proofs] total_theorems={total_theorems} < 55")
+        if proof_files < 9:
+            errors.append(f"[formal-proofs] proof_files={proof_files} < 9")
+        if total_theorems < 67:
+            errors.append(f"[formal-proofs] total_theorems={total_theorems} < 67")
         if unsat_count != total_theorems or sat_count != 0 or unknown_count != 0 or error_count != 0:
             errors.append(
                 f"[formal-proofs] theorem invariant violation: unsat={unsat_count}/{total_theorems}, "
@@ -135,6 +135,9 @@ def verify_suite_domain_invariants(
         proof_digests = metrics.get("proof_digests", {}) or {}
         if len(proof_digests) != proof_files:
             errors.append(f"[formal-proofs] proof_digests count={len(proof_digests)} != proof_files={proof_files}")
+        if "proof_09_open_factory.smt2" not in proof_digests:
+            errors.append("[formal-proofs] missing required proof_09_open_factory.smt2 in proof_digests")
+        digest_unsat_sum = 0
         for fname, info in proof_digests.items():
             if (
                 not isinstance(info, dict)
@@ -144,6 +147,12 @@ def verify_suite_domain_invariants(
                 or int(info.get("unsat_count", -1)) != int(info.get("expected_check_sats", 0))
             ):
                 errors.append(f"[formal-proofs] invalid proof_digest entry for {fname}")
+            else:
+                digest_unsat_sum += int(info.get("unsat_count", 0))
+        if digest_unsat_sum != total_theorems or digest_unsat_sum != unsat_count:
+            errors.append(
+                f"[formal-proofs] proof_digests unsat sum={digest_unsat_sum} != total_theorems={total_theorems}"
+            )
 
     elif suite_name == "infra-contracts":
         overlays = metrics.get("kustomize_overlays", {}) or {}
@@ -172,8 +181,21 @@ def verify_suite_domain_invariants(
             errors.append("[infra-contracts] OpenAPI has duplicate paths or unresolved $refs")
 
         examples = metrics.get("examples_validated", []) or []
-        if len(examples) < 2 or not all(isinstance(e, dict) and e.get("valid") is True for e in examples):
-            errors.append("[infra-contracts] examples_validated must contain >= 2 valid manifests")
+        if len(examples) < 7 or not all(
+            isinstance(e, dict)
+            and e.get("valid") is True
+            and SHA256_RE.match(str(e.get("hash", "")))
+            for e in examples
+        ):
+            errors.append("[infra-contracts] examples_validated must contain >= 7 valid manifests with SHA-256 hashes")
+        if not any(
+            isinstance(e, dict)
+            and e.get("file") == "examples/open-factory"
+            and e.get("kind") == "factory"
+            and e.get("valid") is True
+            for e in examples
+        ):
+            errors.append("[infra-contracts] examples_validated missing valid examples/open-factory (kind=factory)")
 
     elif suite_name == "postgres-integration":
         if int(metrics.get("healthz_status", 0)) != 200:

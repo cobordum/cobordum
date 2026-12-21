@@ -63,17 +63,28 @@ def sample_metrics(suite: str, *, pushed: bool = False, mode: str = "pr") -> Dic
             },
         }
     if suite == "formal-proofs":
+        proof_counts = {
+            "proof_01_state_machine.smt2": 8,
+            "proof_02_dual_sandbox.smt2": 6,
+            "proof_03_rbac_tenancy.smt2": 6,
+            "proof_04_permissions.smt2": 6,
+            "proof_05_audit_chain.smt2": 5,
+            "proof_06_compaction.smt2": 5,
+            "proof_07_guardrails_learning.smt2": 7,
+            "proof_08_swarm_multiagent.smt2": 12,
+            "proof_09_open_factory.smt2": 12,
+        }
         return {
-            "proof_files": 8,
-            "total_theorems": 55,
-            "unsat_count": 55,
+            "proof_files": len(proof_counts),
+            "total_theorems": sum(proof_counts.values()),
+            "unsat_count": sum(proof_counts.values()),
             "sat_count": 0,
             "unknown_count": 0,
             "error_count": 0,
             "formal_evidence_sha256": SAMPLE_DIGEST,
             "proof_digests": {
-                f"proof_0{i}.smt2": {"sha256": SAMPLE_DIGEST, "expected_check_sats": 7, "unsat_count": 7, "status": "PASS"}
-                for i in range(1, 9)
+                fname: {"sha256": SAMPLE_DIGEST, "expected_check_sats": cnt, "unsat_count": cnt, "status": "PASS"}
+                for fname, cnt in proof_counts.items()
             },
         }
     if suite == "infra-contracts":
@@ -99,7 +110,12 @@ def sample_metrics(suite: str, *, pushed: bool = False, mode: str = "pr") -> Dic
             "openapi": {"openapi_version": "3.1.2", "path_count": 120, "operation_count": 211, "duplicate_paths": 0, "unresolved_refs": 0},
             "examples_validated": [
                 {"file": "examples/agent-assistant.yaml", "kind": "agent", "valid": True, "hash": SAMPLE_DIGEST},
+                {"file": "examples/agent-multi-instance-triage.yaml", "kind": "agent", "valid": True, "hash": SAMPLE_DIGEST},
+                {"file": "examples/agent-factory-worker.yaml", "kind": "agent", "valid": True, "hash": SAMPLE_DIGEST},
                 {"file": "examples/swarm-research-review.yaml", "kind": "swarm", "valid": True, "hash": SAMPLE_DIGEST},
+                {"file": "examples/swarm-software-factory.yaml", "kind": "swarm", "valid": True, "hash": SAMPLE_DIGEST},
+                {"file": "examples/swarm-modular-factory.yaml", "kind": "swarm", "valid": True, "hash": SAMPLE_DIGEST},
+                {"file": "examples/open-factory", "kind": "factory", "valid": True, "hash": SAMPLE_DIGEST},
             ],
         }
     if suite == "postgres-integration":
@@ -288,7 +304,7 @@ class TestEvidenceTools(unittest.TestCase):
     def test_rejects_formal_theorem_regression_and_missing_z3_run_check(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             m = sample_metrics("formal-proofs")
-            m["unsat_count"] = 54
+            m["unsat_count"] = 66
             m["sat_count"] = 1
             bad = make_suite("formal-proofs", m)
             bad["checks"] = [c for c in bad["checks"] if c["id"] != "z3_run_proofs"]
@@ -296,6 +312,36 @@ class TestEvidenceTools(unittest.TestCase):
             errs = verify_evidence.verify_bundle(mp, mode="local", expected_git_sha=SAMPLE_SHA)
             self.assertTrue(any("theorem invariant violation" in e for e in errs), errs)
             self.assertTrue(any("missing required check id: z3_run_proofs" in e for e in errs), errs)
+
+        # Reject dropping proof_09_open_factory.smt2 (8 files / 55 theorems regression)
+        with tempfile.TemporaryDirectory() as td:
+            m = sample_metrics("formal-proofs")
+            m["proof_digests"].pop("proof_09_open_factory.smt2")
+            m["proof_files"] = 8
+            m["total_theorems"] = 55
+            m["unsat_count"] = 55
+            mp = write_full_bundle(Path(td), mode="local", overrides={"formal-proofs": make_suite("formal-proofs", m)})
+            errs = verify_evidence.verify_bundle(mp, mode="local", expected_git_sha=SAMPLE_SHA)
+            self.assertTrue(any("proof_files=8 < 9" in e for e in errs), errs)
+            self.assertTrue(any("proof_09_open_factory.smt2" in e for e in errs), errs)
+
+        # Reject mismatched per-file proof_digests unsat sum != total_theorems
+        with tempfile.TemporaryDirectory() as td:
+            m = sample_metrics("formal-proofs")
+            m["proof_digests"]["proof_09_open_factory.smt2"]["expected_check_sats"] = 8
+            m["proof_digests"]["proof_09_open_factory.smt2"]["unsat_count"] = 8
+            mp = write_full_bundle(Path(td), mode="local", overrides={"formal-proofs": make_suite("formal-proofs", m)})
+            errs = verify_evidence.verify_bundle(mp, mode="local", expected_git_sha=SAMPLE_SHA)
+            self.assertTrue(any("proof_digests unsat sum=63 != total_theorems=67" in e for e in errs), errs)
+
+        # Reject infra-contracts missing examples/open-factory or < 7 examples
+        with tempfile.TemporaryDirectory() as td:
+            ic = sample_metrics("infra-contracts")
+            ic["examples_validated"] = [e for e in ic["examples_validated"] if e["file"] != "examples/open-factory"]
+            mp = write_full_bundle(Path(td), mode="local", overrides={"infra-contracts": make_suite("infra-contracts", ic)})
+            errs = verify_evidence.verify_bundle(mp, mode="local", expected_git_sha=SAMPLE_SHA)
+            self.assertTrue(any("examples/open-factory" in e for e in errs), errs)
+            self.assertTrue(any(">= 7 valid manifests" in e for e in errs), errs)
 
     def test_rejects_pr_container_bypass_high_cve_missing_trivy_and_pr_push(self) -> None:
         with tempfile.TemporaryDirectory() as td:

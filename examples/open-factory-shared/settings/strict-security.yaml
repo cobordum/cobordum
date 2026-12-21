@@ -1,0 +1,9 @@
+description: Shared hardened settings enforcing deny-all default egress and strict hook policies.
+networkPolicy:
+  allowedHosts:
+    - api.github.com
+workerDefaults:
+  model: inkling-2-mini:latest
+  runner: shared-linux
+scorerDefaults:
+  model: inkling-2-mini:latest

@@ -1,0 +1,13 @@
+description: Hardened Linux CI runner for building and testing Rust services.
+instanceShape:
+  vcpus: 4
+  memoryGb: 8
+capabilities:
+  computerUse: false
+platform:
+  os: linux
+  arch: x86_64
+  linux:
+    dockerImage: ghcr.io/cobordum/cobordum:latest
+setupCommands:
+  - "cargo --version"

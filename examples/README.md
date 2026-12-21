@@ -14,6 +14,8 @@ Every agent and swarm YAML manifest in this directory is validated automatically
 | [`swarm-modular-factory.yaml`](./swarm-modular-factory.yaml) | Swarm | Modular swarm loading `agent-factory-worker.yaml` via `config_file` alongside an inline reviewer. | `cobordum swarm run examples/swarm-modular-factory.yaml --ephemeral` |
 | [`eval-compliance.yaml`](./eval-compliance.yaml) | Eval Suite | Deterministic tool-use, latency, token-cap, and secret non-leakage checks for `agent-assistant.yaml`. | `cobordum eval run examples/agent-assistant.yaml --suite examples/eval-compliance.yaml --ephemeral` |
 | [`eval-software-factory.yaml`](./eval-software-factory.yaml) | Eval Suite | Deterministic release-compliance and safety gate for `agent-factory-worker.yaml`. | `cobordum eval run examples/agent-factory-worker.yaml --suite examples/eval-software-factory.yaml --ephemeral` |
+| [`open-factory/`](./open-factory/) | Open Factory (OFS v0.2.0) | Full OFS v0.2.0 directory (blueprint, human gate, workers, skills, hooks, webhook, automations, scorers, benchmark suite). | `cobordum factory run examples/open-factory -m "Add /healthz" --gate-answer "spec:plan_approval=approved" --run-scorers --ephemeral` |
+| [`open-factory-shared/`](./open-factory-shared/) | Shared OFS Package | Reusable `@shared/*` settings and runners exported via `warp-factory-component-exports.yaml`. | `cobordum factory validate examples/open-factory --import shared=examples/open-factory-shared` |
 
 > **Using OpenAI or Anthropic instead of Ollama?**
 > All example manifests default to `local-ollama` (`inkling-2-mini:latest`). Swap `model.name` to your target cloud model (for example `gpt-4o-mini`) and pass `--provider-url`, `--api-format`, and `--api-key-env` — see [Getting Started](../docs/getting-started.md).
@@ -24,3 +26,4 @@ Every agent and swarm YAML manifest in this directory is validated automatically
 - [Creating & Running Agents](../docs/agents.md)
 - [Multi-Agent Swarms](../docs/swarms.md)
 - [Building Software Factories](../docs/software-factories.md)
+- [Open Factory Spec (OFS v0.2.0)](../docs/open-factory-spec.md)

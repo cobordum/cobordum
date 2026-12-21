@@ -8,6 +8,7 @@ pub mod auth_org_service;
 pub mod context;
 pub mod contract_broker;
 pub mod eval_learning_service;
+pub mod open_factory_service;
 pub mod platform_service;
 pub mod secret_skill_memory_service;
 pub mod swarm_service;
@@ -18,6 +19,7 @@ use crate::auth_org_service::AuthOrgService;
 use crate::context::AppDeps;
 use crate::contract_broker::ContractBrokerService;
 use crate::eval_learning_service::EvalLearningService;
+use crate::open_factory_service::OpenFactoryService;
 use crate::platform_service::PlatformService;
 use crate::secret_skill_memory_service::SecretSkillMemoryService;
 use crate::swarm_service::SwarmService;
@@ -35,6 +37,7 @@ pub struct Application {
     pub eval_learning: EvalLearningService,
     pub platform: PlatformService,
     pub swarm: SwarmService,
+    pub open_factory: OpenFactoryService,
 }
 
 impl std::fmt::Debug for Application {
@@ -77,6 +80,13 @@ impl Application {
             secret_skill_memory.clone(),
             platform.clone(),
         );
+        let open_factory = OpenFactoryService::new(
+            Arc::clone(&deps),
+            audit.clone(),
+            agent_runtime.clone(),
+            secret_skill_memory.clone(),
+            platform.clone(),
+        );
         Self {
             deps,
             audit,
@@ -87,6 +97,7 @@ impl Application {
             eval_learning,
             platform,
             swarm,
+            open_factory,
         }
     }
 }
