@@ -71,7 +71,7 @@ fips203 = "0.5"
 ed25519-dalek = { version = "3" }
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 aes-gcm = "0.10"
-argon2 = "0.5"
+argon2 = "0.6"
 rand = "0.8"
 
 # Persistence, HTTP, WS, CLI, Archives, Observability
