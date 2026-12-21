@@ -1,0 +1,19 @@
+[package]
+name = "cobordum-ports"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hexagonal port traits (SOLID interface segregation) for Cobordum"
+
+[lints]
+workspace = true
+
+[dependencies]
+cobordum-domain.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

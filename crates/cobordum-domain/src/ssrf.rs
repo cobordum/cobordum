@@ -1,0 +1,290 @@
+use crate::error::{DomainError, DomainResult};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use url::Url;
+
+/// Longest-prefix 3-class SSRF IP classification matching Omnara's `internal/ssrf`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpClass {
+    Public,
+    Private,
+    Never,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowlistEntry {
+    pub network: IpNet,
+    pub port: u16, // 0 means any port
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SsrfPolicy {
+    pub allowlist: Vec<AllowlistEntry>,
+    pub allow_loopback: bool,
+}
+
+/// Canonicalize IPv4-in-IPv6 (`::ffff:0:0/96`) and NAT64 well-known prefix (`64:ff9b::/96`) to IPv4.
+pub fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return IpAddr::V4(v4);
+            }
+            let seg = v6.segments();
+            // NAT64 well-known prefix 64:ff9b::/96
+            if seg[0] == 0x0064
+                && seg[1] == 0xff9b
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0
+            {
+                let octets = v6.octets();
+                return IpAddr::V4(Ipv4Addr::new(
+                    octets[12], octets[13], octets[14], octets[15],
+                ));
+            }
+            IpAddr::V6(v6)
+        }
+    }
+}
+
+/// Classify an IP address into Public, Private, or Never (IMDS/link-local/etc. always blocked).
+pub fn classify_ip(raw_ip: IpAddr) -> IpClass {
+    let ip = canonicalize_ip(raw_ip);
+    match ip {
+        IpAddr::V4(v4) => classify_v4(v4),
+        IpAddr::V6(v6) => classify_v6(v6),
+    }
+}
+
+fn classify_v4(ip: Ipv4Addr) -> IpClass {
+    let octets = ip.octets();
+    // Never-allow list (cloud IMDS, link-local, Azure WireServer, Alibaba IMDS)
+    if (octets[0] == 169 && octets[1] == 254)
+        || octets == [100, 100, 100, 200]
+        || octets == [168, 63, 129, 16]
+    {
+        return IpClass::Never;
+    }
+    // Private / reserved ranges
+    if octets[0] == 0
+        || octets[0] == 10
+        || (octets[0] == 100 && (octets[1] & 0xc0) == 64) // 100.64.0.0/10
+        || octets[0] == 127
+        || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
+        || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
+        || (octets[0] == 192 && octets[1] == 168)
+        || (octets[0] == 198 && (18..=19).contains(&octets[1]))
+        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+        || octets[0] >= 224
+    {
+        return IpClass::Private;
+    }
+    IpClass::Public
+}
+
+fn classify_v6(ip: Ipv6Addr) -> IpClass {
+    let seg = ip.segments();
+    // Never-allow IPv6 ranges (link-local fe80::/10, AWS/GCP/Oracle IMDS v6, Teredo, 6to4, NAT64 local)
+    if (seg[0] & 0xffc0) == 0xfe80
+        || ip == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+        || ip == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0023)
+        || ip == Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254)
+        || ip == Ipv6Addr::new(0xfd00, 0x00c1, 0, 0, 0, 0, 0xa9fe, 0xa9fe)
+        || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
+        || (seg[0] == 0x2001 && seg[1] == 0x0000) // Teredo
+        || seg[0] == 0x2002 // 6to4
+        || (seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0)
+    {
+        return IpClass::Never;
+    }
+    // Global unicast 2000::/3 excluding reserved documentation/benchmark ranges
+    let is_global_unicast = (seg[0] & 0xe000) == 0x2000;
+    let is_reserved_in_global = (seg[0] == 0x2001 && seg[1] < 0x0200)
+        || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+        || (seg[0] == 0x3fff && (seg[1] & 0xf000) == 0x0000);
+    if is_global_unicast && !is_reserved_in_global {
+        IpClass::Public
+    } else {
+        IpClass::Private
+    }
+}
+
+impl SsrfPolicy {
+    pub fn parse_allowlist(raw: &str, allow_loopback: bool) -> DomainResult<Self> {
+        let mut entries = Vec::new();
+        for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if item.contains('%') {
+                return Err(DomainError::validation(
+                    "SSRF allowlist entries must not contain IPv6 zone IDs",
+                ));
+            }
+            let (addr_part, port) = split_optional_port(item)?;
+            let network: IpNet = if addr_part.contains('/') {
+                addr_part
+                    .parse()
+                    .map_err(|e| DomainError::validation(format!("invalid CIDR '{item}': {e}")))?
+            } else {
+                let ip: IpAddr = addr_part
+                    .parse()
+                    .map_err(|e| DomainError::validation(format!("invalid IP '{item}': {e}")))?;
+                match ip {
+                    IpAddr::V4(v4) => IpNet::V4(
+                        Ipv4Net::new(v4, 32)
+                            .map_err(|e| DomainError::validation(e.to_string()))?,
+                    ),
+                    IpAddr::V6(v6) => IpNet::V6(
+                        Ipv6Net::new(v6, 128)
+                            .map_err(|e| DomainError::validation(e.to_string()))?,
+                    ),
+                }
+            };
+            if classify_ip(network.addr()) == IpClass::Never {
+                return Err(DomainError::validation(format!(
+                    "SSRF allowlist cannot include never-allowed range '{item}'"
+                )));
+            }
+            entries.push(AllowlistEntry { network, port });
+        }
+        Ok(Self {
+            allowlist: entries,
+            allow_loopback,
+        })
+    }
+
+    pub fn is_ip_allowed(&self, raw_ip: IpAddr, port: u16) -> bool {
+        let ip = canonicalize_ip(raw_ip);
+        match classify_ip(ip) {
+            IpClass::Never => false,
+            IpClass::Public => true,
+            IpClass::Private => {
+                if self.allow_loopback && ip.is_loopback() {
+                    return true;
+                }
+                self.allowlist
+                    .iter()
+                    .any(|e| e.network.contains(&ip) && (e.port == 0 || e.port == port))
+            }
+        }
+    }
+
+    /// Validate customer-provided outbound endpoint URLs (webhooks, OTel exporters, MCP, models).
+    pub fn validate_endpoint_url(&self, raw: &str, label: &str) -> DomainResult<Url> {
+        if raw.len() > 2048 {
+            return Err(DomainError::validation(format!(
+                "{label} URL exceeds 2048 bytes"
+            )));
+        }
+        let parsed = Url::parse(raw)
+            .map_err(|e| DomainError::validation(format!("invalid {label} URL: {e}")))?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(DomainError::validation(format!(
+                "{label} URL must not contain userinfo credentials"
+            )));
+        }
+        if parsed.fragment().is_some() {
+            return Err(DomainError::validation(format!(
+                "{label} URL must not contain a fragment"
+            )));
+        }
+        let Some(host) = parsed.host_str() else {
+            return Err(DomainError::validation(format!(
+                "{label} URL must contain a host"
+            )));
+        };
+        let port = parsed.port_or_known_default().unwrap_or(0);
+        if port == 0 {
+            return Err(DomainError::validation(format!(
+                "{label} URL has unsupported scheme '{}'",
+                parsed.scheme()
+            )));
+        }
+        match parsed.scheme() {
+            "https" => {}
+            "http" => {
+                let is_local = host.eq_ignore_ascii_case("localhost")
+                    || host
+                        .trim_matches(|c| c == '[' || c == ']')
+                        .parse::<IpAddr>()
+                        .is_ok_and(|ip| self.is_ip_allowed(ip, port) && classify_ip(ip) == IpClass::Private);
+                if !(is_local && (self.allow_loopback || !self.allowlist.is_empty())) {
+                    return Err(DomainError::validation(format!(
+                        "{label} URL must use https unless allowlisted for local/private HTTP"
+                    )));
+                }
+            }
+            other => {
+                return Err(DomainError::validation(format!(
+                    "{label} URL scheme '{other}' is not allowed"
+                )));
+            }
+        }
+        if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>()
+            && !self.is_ip_allowed(ip, port)
+        {
+            return Err(DomainError::validation(format!(
+                "{label} URL target IP {ip} is blocked by SSRF policy"
+            )));
+        }
+        if host.eq_ignore_ascii_case("localhost") && !self.allow_loopback {
+            return Err(DomainError::validation(format!(
+                "{label} URL cannot target localhost"
+            )));
+        }
+        Ok(parsed)
+    }
+}
+
+fn split_optional_port(s: &str) -> DomainResult<(&str, u16)> {
+    if let Some(rest) = s.strip_prefix('[')
+        && let Some((addr, after)) = rest.split_once(']')
+    {
+        if let Some(port_str) = after.strip_prefix(':') {
+            let port: u16 = port_str
+                .parse()
+                .map_err(|_| DomainError::validation(format!("invalid port in '{s}'")))?;
+            return Ok((addr, port));
+        }
+        return Ok((addr, 0));
+    }
+    // IPv4 or CIDR with single colon for port
+    if s.matches(':').count() == 1
+        && let Some((addr, port_str)) = s.split_once(':')
+    {
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| DomainError::validation(format!("invalid port in '{s}'")))?;
+        return Ok((addr, port));
+    }
+    Ok((s, 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imds_is_always_blocked_even_if_in_allowlist() {
+        assert!(SsrfPolicy::parse_allowlist("169.254.169.254/32", true).is_err());
+        let policy = SsrfPolicy {
+            allowlist: vec![],
+            allow_loopback: true,
+        };
+        assert!(!policy.is_ip_allowed(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 80));
+        // IPv4-mapped IPv6 IMDS
+        let mapped: IpAddr = "::ffff:169.254.169.254".parse().unwrap();
+        assert!(!policy.is_ip_allowed(mapped, 80));
+        // NAT64 IMDS
+        let nat64: IpAddr = "64:ff9b::169.254.169.254".parse().unwrap();
+        assert!(!policy.is_ip_allowed(nat64, 80));
+        // Public IP allowed
+        assert!(policy.is_ip_allowed(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443));
+        // Loopback allowed when allow_loopback=true
+        assert!(policy.is_ip_allowed(IpAddr::V4(Ipv4Addr::LOCALHOST), 11434));
+    }
+}

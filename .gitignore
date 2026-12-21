@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+*.pdb
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+.env
+.env.local
+.DS_Store
+formal/evidence.json

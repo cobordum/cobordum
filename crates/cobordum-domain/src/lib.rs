@@ -1,0 +1,29 @@
+//! Pure Hexagonal domain core for Cobordum.
+//!
+//! Strict Dependency Rule: this crate has ZERO infrastructure, async runtime,
+//! HTTP, SQL, or filesystem dependencies.
+
+pub mod agent_config;
+pub mod audit;
+pub mod bearer_token;
+pub mod budget;
+pub mod compaction;
+pub mod cron;
+pub mod error;
+pub mod events;
+pub mod execution;
+pub mod guardrails;
+pub mod identity;
+pub mod integration;
+pub mod interaction;
+pub mod machine;
+pub mod memory;
+pub mod permission;
+pub mod public_id;
+pub mod rbac;
+pub mod sandbox_contract;
+pub mod secret;
+pub mod skill;
+pub mod ssrf;
+pub mod tool_catalog;
+pub mod webhook;

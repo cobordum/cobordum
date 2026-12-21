@@ -1,0 +1,37 @@
+[package]
+name = "cobordum-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Driving Axum HTTP/SSE/WebSocket/MCP/Metrics adapter for Cobordum"
+
+[lints]
+workspace = true
+
+[dependencies]
+cobordum-domain.workspace = true
+cobordum-ports.workspace = true
+cobordum-app.workspace = true
+axum.workspace = true
+axum-extra.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+futures.workspace = true
+hex.workspace = true
+hmac.workspace = true
+prometheus.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+cobordum-adapters.workspace = true
+tempfile.workspace = true

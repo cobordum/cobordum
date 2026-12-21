@@ -1,0 +1,52 @@
+[package]
+name = "cobordum-adapters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Driven infrastructure adapters (SQLite/Postgres, NIST PQC, Ollama/OpenAI/Anthropic, Dual-Sandbox, 14 machine providers, Observability)"
+
+[lints]
+workspace = true
+
+[dependencies]
+cobordum-domain.workspace = true
+cobordum-ports.workspace = true
+aes-gcm.workspace = true
+argon2.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+dashmap.workspace = true
+ed25519-dalek.workspace = true
+fips203.workspace = true
+fips204.workspace = true
+futures.workspace = true
+hex.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+ipnet.workspace = true
+prometheus.workspace = true
+rand.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sha3.workspace = true
+sqlx.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+wiremock.workspace = true

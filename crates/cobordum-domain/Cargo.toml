@@ -1,0 +1,32 @@
+[package]
+name = "cobordum-domain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure Hexagonal domain core for Cobordum (zero infrastructure dependencies)"
+
+[lints]
+workspace = true
+
+[dependencies]
+# STRICT CLEAN/HEXAGONAL RULE: Zero async runtime, zero HTTP, zero DB, zero filesystem IO!
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+regex.workspace = true
+crc32fast.workspace = true
+hex.workspace = true
+url.workspace = true
+cron.workspace = true
+sha2.workspace = true
+sha3.workspace = true
+subtle.workspace = true
+ipnet.workspace = true
+rust_decimal.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

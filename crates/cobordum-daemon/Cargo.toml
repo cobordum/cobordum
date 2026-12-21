@@ -1,0 +1,31 @@
+[package]
+name = "cobordum-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standalone omnarad-compatible outbound machine daemon with PQC grant verification"
+
+[[bin]]
+name = "cobordum-daemon"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+cobordum-domain.workspace = true
+cobordum-ports.workspace = true
+cobordum-adapters.workspace = true
+clap.workspace = true
+chrono.workspace = true
+futures.workspace = true
+hex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

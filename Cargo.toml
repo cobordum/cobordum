@@ -1,0 +1,96 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cobordum-domain",
+    "crates/cobordum-ports",
+    "crates/cobordum-app",
+    "crates/cobordum-adapters",
+    "crates/cobordum-http",
+    "crates/cobordum-cli",
+    "crates/cobordum-daemon",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+
+[workspace.dependencies]
+# Pure / Domain
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+regex = "1"
+crc32fast = "1"
+hex = "0.4"
+base64 = "0.22"
+url = "2"
+cron = "0.15"
+sha2 = "0.10"
+sha3 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+subtle = "2"
+zeroize = { version = "1", features = ["derive"] }
+ipnet = "2"
+rust_decimal = { version = "1", features = ["serde-with-str"] }
+
+# Async & Ports
+async-trait = "0.1"
+futures = "0.3"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+bytes = "1"
+
+# NIST Post-Quantum & Classical Cryptography
+fips204 = "0.5"
+fips203 = "0.5"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+aes-gcm = "0.10"
+argon2 = "0.5"
+rand = "0.8"
+
+# Persistence, HTTP, WS, CLI, Archives, Observability
+sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres", "chrono", "uuid", "json", "migrate"] }
+axum = { version = "0.8", features = ["ws", "multipart", "macros"] }
+axum-extra = { version = "0.10", features = ["cookie", "typed-header"] }
+tower = { version = "0.5", features = ["util", "limit", "timeout"] }
+tower-http = { version = "0.6", features = ["trace", "cors", "limit", "fs", "compression-gzip", "request-id", "set-header"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "multipart"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+dashmap = "6"
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+prometheus = "0.14"
+zip = "2"
+flate2 = "1"
+tar = "0.4"
+
+# Testing & Property-Based Verification
+proptest = "1"
+tempfile = "3"
+wiremock = "0.6"
+
+# Internal workspace crates
+cobordum-domain = { path = "crates/cobordum-domain" }
+cobordum-ports = { path = "crates/cobordum-ports" }
+cobordum-app = { path = "crates/cobordum-app" }
+cobordum-adapters = { path = "crates/cobordum-adapters" }
+cobordum-http = { path = "crates/cobordum-http" }
