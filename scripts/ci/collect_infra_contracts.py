@@ -212,7 +212,11 @@ def main() -> int:
     ex_ok = True
     example_expectations = [
         ("examples/agent-assistant.yaml", "agent"),
+        ("examples/agent-multi-instance-triage.yaml", "agent"),
+        ("examples/agent-factory-worker.yaml", "agent"),
         ("examples/swarm-research-review.yaml", "swarm"),
+        ("examples/swarm-software-factory.yaml", "swarm"),
+        ("examples/swarm-modular-factory.yaml", "swarm"),
     ]
     for rel_file, expected_kind in example_expectations:
         fpath = root / rel_file

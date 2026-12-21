@@ -1,0 +1,237 @@
+# CLI & API Reference
+
+> [Documentation Index](./README.md) · [Getting Started](./getting-started.md) · [Creating & Running Agents](./agents.md) · [Multi-Agent Swarms](./swarms.md) · [Multiple Installations & Machines](./multi-installation.md) · [Building Software Factories](./software-factories.md) · [Evals & Self-Recursive Learning](./evals-and-learning.md)
+
+Authoritative quick reference for the `cobordum` CLI (12 subcommands), the `cobordum-daemon` machine daemon (7 subcommands), environment variables, bearer token and session authentication, HTTP API route groups (211 OpenAPI routes), SSE streaming, the `/mcp` JSON-RPC 2.0 server (75 tools), and internal observability on `:9090`.
+
+> **Complete machine-readable OpenAPI 3.1.2 contract:** [`api/openapi/openapi.yaml`](../api/openapi/openapi.yaml) (also served live at `GET /api/openapi.yaml`).
+
+---
+
+## 1. `cobordum` CLI
+
+### Global Flags
+
+All flags below apply globally to every `cobordum` subcommand:
+
+| Flag | Environment Variable | Default | Description |
+|---|---|---|---|
+| `--database-url <URL>` | `COBORDUM_DATABASE_URL` | `sqlite://cobordum.db?mode=rwc` | SQLite file/memory URL (`sqlite://...`, `sqlite::memory:`) or PostgreSQL URL (`postgres://...`). |
+| `--listen-addr <ADDR>` | `COBORDUM_LISTEN_ADDR` | `0.0.0.0:8000` | Public HTTP listener (REST API, SSE, Daemon WS, `/mcp`, OAuth/OIDC). |
+| `--metrics-addr <ADDR>` | `COBORDUM_METRICS_ADDR` | `0.0.0.0:9090` | Dedicated internal observability listener (`/metrics`, `/healthz`, `/readyz`). |
+| `--public-url <URL>` | `COBORDUM_PUBLIC_URL` | `http://localhost:8000` | Public origin URL used for CORS, OIDC discovery, OAuth redirects, and daemon install script. |
+| `--sandbox-mode <MODE>` | `COBORDUM_SANDBOX_MODE` | *(omitted)* | `direct` or `dual` (Dual-Sandbox Contract Broker). When omitted, standalone runs default to `direct` and swarms preserve their declared `sandbox_mode` (upgrade-only). |
+| `--log-json` | `COBORDUM_LOG_JSON` | `false` | Emit structured JSON logs instead of pretty terminal output. |
+| `--log-level <LEVEL>` | `COBORDUM_LOG_LEVEL` | `info` | Tracing filter level (e.g., `debug`, `info`, `warn`, `error`). |
+
+### Remote Server Flags (for `run`, `swarm run`, `eval run`)
+
+When `--url` (or `COBORDUM_URL`) is omitted, `cobordum run`, `cobordum swarm run`, and `cobordum eval run` execute locally. When `--url` is provided, `--token`, `--org`, and `--project` are all required:
+
+| Flag | Environment Variable | Description |
+|---|---|---|
+| `--url <URL>` | `COBORDUM_URL` | Remote Cobordum server base URL (e.g., `https://agents.example.com`). |
+| `--token <TOKEN>` | `COBORDUM_TOKEN` | Bearer token (`cobordum_pat_v1_...` or `cobordum_org_v1_...`). |
+| `--org <ORG_ID>` | `COBORDUM_ORG` | Target organization ID (`org_...`). |
+| `--project <PROJECT_ID>` | `COBORDUM_PROJECT` | Target project ID (`proj_...`). |
+
+### All 12 `cobordum` Subcommands
+
+| # | Subcommand | Synopsis & Key Flags | Purpose |
+|---|---|---|---|
+| 1 | `serve` | `cobordum serve` | Zero-dependency all-in-one server: runs migrations + API + unified Worker + Maintenance in a single binary (dev defaults enabled unless `COBORDUM_ALLOW_INSECURE_DEV_DEFAULTS=0`). |
+| 2 | `api` | `cobordum api` | Stateless horizontally scalable Kubernetes API pod (`:8000` public + `:9090` internal observability). |
+| 3 | `worker` | `cobordum worker` | Stateless horizontally scalable unified worker pod (`direct` or `dual` mode). |
+| 4 | `llm-worker` | `cobordum llm-worker` | Dual-Sandbox **Zone A** (LLM reasoning only; forces `dual_sandbox`, strips exec/skill/OAuth KEKs and tool adapters). |
+| 5 | `exec-worker` | `cobordum exec-worker` | Dual-Sandbox **Zone B** (tool execution only; forces `dual_sandbox`, strips LLM provider access, verifies PQC `ExecutionGrant`s). |
+| 6 | `maintenance` | `cobordum maintenance [--interval-secs 5]` | Leader-elected maintenance loop using the `maintenance_leases` SQL table (30-second TTL atomic upsert in both SQLite and PostgreSQL), executing all 30 background jobs (`COBORDUM_MAINTENANCE_INTERVAL_SECS`). |
+| 7 | `migrate` | `cobordum migrate` | One-shot idempotent SQL schema migration job, then exits `0`. |
+| 8 | `audit-verify` | `cobordum audit-verify [--pqc-public-key-file <PATH>]` | Verifies the SHA3-256 tamper-evident audit chain and `Ed25519+ML-DSA-65` checkpoints, printing JSON evidence. Supports read-only verification via `--pqc-public-key-file` (`COBORDUM_PQC_PUBLIC_KEY_FILE`) without holding the signing seed. |
+| 9 | `validate` | `cobordum validate <FILE> [--kind auto\|agent\|swarm] [--json]` | Validates and compiles an Agent or Swarm YAML/JSON manifest offline. |
+| 10 | `run` | `cobordum run <AGENT_YAML> -m <MESSAGE> [--name <NAME>] [--provider-url <URL>] [--api-format <FMT>] [--api-key-env <VAR>] [--memory-store <NAME>]... [--allow-local-exec] [--ephemeral] [--json] [REMOTE FLAGS]` | Runs a single declarative agent YAML locally or remotely. `--api-format` accepts `ollama-native`, `openai-chat-completions`, `openai-responses`, `anthropic-messages`. |
+| 11 | `swarm` | `cobordum swarm validate <SWARM_YAML> [--json]`<br>`cobordum swarm run <SWARM_YAML> [-m <MESSAGE>] [--allow-local-exec] [--ephemeral] [--json] [REMOTE FLAGS]` | Validates or executes a declarative multi-agent swarm manifest (resolving `config_file:` references automatically). |
+| 12 | `eval` | `cobordum eval run <AGENT_YAML> --suite <SUITE_YAML> [--provider-url <URL>] [--api-format <FMT>] [--api-key-env <VAR>] [--allow-local-exec] [--ephemeral] [--json] [REMOTE FLAGS]` | Runs a YAML behavior evaluation suite against an agent YAML locally or remotely. |
+
+> **No `cobordum learn` CLI subcommand:** Self-recursive learning cycles are triggered exclusively through the HTTP API (`POST /api/v1/orgs/{orgID}/projects/{projectID}/learning-cycles`). See [Evals & Self-Recursive Learning](./evals-and-learning.md).
+
+### Server & Runtime Environment Variables
+
+| Variable | Required in Prod? | Purpose |
+|---|---|---|
+| `COBORDUM_ALLOW_INSECURE_DEV_DEFAULTS` | Set `0` in prod | Defaults to `1` only for `cobordum serve` / local CLI dev runs; fail-closed (`0`) for `api`, `worker`, `llm-worker`, `exec-worker`, `maintenance`, `audit-verify`. |
+| `COBORDUM_PQC_SIGNING_SEED_B64` | Yes (`dev=0`) | Base64-encoded 32-byte seed for `Ed25519+ML-DSA-65` audit checkpoint and `ExecutionGrant` signing. |
+| `COBORDUM_PQC_KEY_ID` | Optional | Key identifier for the hybrid PQC signer (default `cobordum-pqc-sig-v1`). |
+| `COBORDUM_PQC_PUBLIC_KEY_FILE` | Optional | Path to PQC public key bundle JSON/base64 for read-only `audit-verify`. |
+| `COBORDUM_SECRET_ENCRYPTION_KEYS` | Yes (`dev=0`) | JSON map of key IDs to 32-byte base64 AES-256-GCM KEKs (e.g., `'{"k1":"..."}'`). |
+| `COBORDUM_SECRET_ENCRYPTION_ACTIVE_KEY_ID` | Yes with above | Active KEK ID inside `COBORDUM_SECRET_ENCRYPTION_KEYS`. |
+| `COBORDUM_LLM_PROVIDER_KEYS_JSON` | Zone A optional | Static JSON map (`secret_id -> value` or key/value object) exposing only LLM provider keys to Zone A (`llm-worker`). |
+| `COBORDUM_LLM_SECRET_ENCRYPTION_KEYS` / `_ACTIVE_KEY_ID` | Zone A optional | Dedicated KEK ring for Zone A (`llm-worker`) scoped strictly to generic LLM provider secrets. |
+| `COBORDUM_SKILL_DOWNLOAD_SIGNING_KEY` | Yes (`dev=0`) | >=32-byte HMAC key (raw or base64) signing skill archive download tokens. |
+| `COBORDUM_ALLOW_LOCAL_HOST_EXEC` | Optional (`0`) | Set `1`/`true` to allow local worker-host `run_command` execution (ignored in Zone A / `audit-verify`). |
+| `COBORDUM_DOCKER_POOLS_ENABLED` | Optional (`0`) | Set `1` to enable the `docker` machine pool provider. |
+| `COBORDUM_ALLOW_SIMULATED_PROVIDERS` | Dev only (`0`) | Requires `COBORDUM_ALLOW_INSECURE_DEV_DEFAULTS=1`; enables `mode: local_simulated` machine pools. |
+| `COBORDUM_PRIVATE_ENDPOINT_CIDRS` | Optional | Comma-separated CIDR allowlist for internal/private endpoints under SSRF protection. |
+| `COBORDUM_OAUTH_ALLOWED_REDIRECT_ORIGINS` | Optional | Comma-separated `https://` allowlist origins for OAuth 2.0 PKCE `redirect_uri`. |
+| `COBORDUM_OIDC_ISSUER` / `COBORDUM_OIDC_NAME` | Optional | Advertise an external OIDC SSO connector via `GET /api/auth/connectors`. |
+| `COBORDUM_EMAIL_WEBHOOK_URL` / `_FROM` / `_API_KEY` | Optional | HTTP email delivery adapter (defaults to console logger if unset). |
+| `OLLAMA_BASE_URL` | Optional | Default Ollama base URL (`http://127.0.0.1:11434`). |
+| `EXA_API_KEY` | Optional | Enables Exa-backed `web_search`. |
+| `GITHUB_WEBHOOK_SECRET` / `SLACK_SIGNING_SECRET` / `DISCORD_PUBLIC_KEY` | Optional | Global webhook verification fallbacks for integrations without per-integration credentials. |
+
+---
+
+## 2. `cobordum-daemon` CLI
+
+Standalone outbound machine daemon connecting over HTTPS + WebSocket to Cobordum with zero inbound ports.
+
+### Top-Level Flags & Environment Variables
+
+Unlike `cobordum`, these top-level `cobordum-daemon` CLI flags are **not** global — pass them **before** the subcommand (`cobordum-daemon [FLAGS] <SUBCOMMAND>`) or set the corresponding environment variables.
+
+| Flag | Environment Variable | Default | Description |
+|---|---|---|---|
+| `--api-url <URL>` | `COBORDUM_API_URL` | `http://localhost:8000/api/v1` | Cobordum control-plane `/api/v1` base URL. |
+| `--machine-token <TOKEN>` | `COBORDUM_MACHINE_TOKEN` | *(from `config.json`)* | Machine daemon bearer token (`cobordum_daemon_v1_...`). Prefer env var over CLI arg so tokens stay out of `ps`. |
+| `--state-dir <DIR>` | `COBORDUM_DAEMON_STATE_DIR` | `~/.cobordum-daemon` | `0o700` directory holding `config.json` (`0o600`), PID file, IPC socket, and `skills/` cache. |
+| `--ipc-socket <PATH>` | `COBORDUM_DAEMON_IPC_SOCK` | `<state-dir>/daemon.sock` | Local Unix domain socket path for `cobordum-daemon call`. |
+| `--broker-pubkey-json <JSON\|@PATH>` | `COBORDUM_BROKER_PUBKEY_JSON` | *(fetched/optional)* | Control-plane PQC public key JSON string or `@/path/to/pubkeys.json`. |
+| `--require-pqc-grants` | `COBORDUM_REQUIRE_PQC_GRANTS` | `false` | Require cryptographically verified `Ed25519+ML-DSA-65` `ExecutionGrant` + `ExecutionIntent` on every `ProcessOffer`. |
+
+### All 7 `cobordum-daemon` Subcommands
+
+| # | Subcommand | Flags / Args | Purpose |
+|---|---|---|---|
+| 1 | `install` | `[--release-manifest-url <URL>] [--no-start]` | Persists atomic `0o600` `config.json` in `--state-dir` and starts the daemon in the background (unless `--no-start`). |
+| 2 | `start` *(alias: `run`)* | `[--no-service]` | Runs the outbound HTTPS + WebSocket daemon loop, heartbeat monitor, bounded child-process supervisor, and Unix IPC listener (default subcommand when none is specified). |
+| 3 | `stop` | — | Stops the running daemon process using its PID file and cleans up the IPC socket. |
+| 4 | `restart` | — | Stops the running daemon and spawns a fresh background instance using persisted config (passing token via env, never argv). |
+| 5 | `status` | — | Prints JSON status (`status`, `pid`, `configured`, `api_url`, `ipc_socket`, `ipc_socket_exists`, `state_dir`). |
+| 6 | `uninstall` | `--yes` *(required)* | Stops the daemon and removes `config.json`, PID file, IPC socket, and local `skills/` cache. |
+| 7 | `call` | `<TOOL> [INPUT_JSON]` | Sends a programmatic `ToolCallOffer` over the running daemon's local Unix IPC socket (reads optional `COBORDUM_PROCESS_ID` env var; defaults `INPUT_JSON` to `{}`) and prints the resulting `ToolCallReport`. |
+
+---
+
+## 3. Authentication, Tokens & Rate Limits
+
+### Bearer Token Wire Formats
+
+All 4 Cobordum bearer token types follow the deterministic self-checksummed format:
+
+```text
+cobordum_<kind>_v1_<43-char-base62-secret>_<6-char-crc32-base62>
+```
+
+| Token Prefix | Principal Kind | Allowed Scope |
+|---|---|---|
+| `cobordum_pat_v1_...` | `user` | Full user API access matching the user's org/project RBAC roles (blocked only on browser-session-exclusive operations). |
+| `cobordum_org_v1_...` | `org_api_key` | Scoped to a single org (`admin` or `member` — **never `owner`**) plus explicit per-project role assignments. |
+| `cobordum_daemon_v1_...` | `machine_daemon` | Strictly restricted to `/api/v1/daemon/*` endpoints. **Never** holds org or project API roles. (Managed pools may also inject via `Authorization: Bearer provider-injected` + `X-Cobordum-Machine-Token` strictly on `/api/v1/daemon/*`.) |
+| `cobordum_oauth_v1_...` | `user` (OAuth2 PKCE / Device Flow) | Strictly scoped to `/mcp` and `/api/auth/userinfo`. |
+
+### Browser Sessions & CSRF Protection
+
+- **Cookies:** `POST /api/auth/login` and `POST /api/auth/email/verify` set `__Host-cobordum_session` (`HttpOnly; SameSite=Lax; Path=/; Secure` on HTTPS/production; plain `cobordum_session` only on local HTTP dev) plus `cobordum_csrf`.
+- **CSRF Header:** Every mutating request (`POST`, `PUT`, `PATCH`, `DELETE`) authenticated by browser session cookie **must** send the matching **`X-Cobordum-CSRF`** header.
+
+### Per-Principal GCRA Rate Limits
+
+Enforced on every authenticated API request:
+
+| Request Class | Limit | Window | Burst |
+|---|---|---|---|
+| **Read** (`GET`, `HEAD`, `OPTIONS`) | `100,000` requests | `3,600s` (1 hour) | `1,000` |
+| **Mutating** (`POST`, `PUT`, `PATCH`, `DELETE`) | `50,000` requests | `3,600s` (1 hour) | `1,000` |
+
+Auth endpoints apply tighter per-identity GCRA buckets (`auth_signup`: 5/min, `auth_login`: 10/min, `auth_password_reset_request`: 5/min, `auth_device_code`: 30/min).
+
+---
+
+## 4. HTTP API Endpoint Groups (211 OpenAPI Routes)
+
+All versioned endpoints live under `/api/v1`; public auth, OIDC, MCP, and inbound webhook endpoints live at top-level paths. See [`api/openapi/openapi.yaml`](../api/openapi/openapi.yaml) for full schemas and status codes.
+
+| Group | Base Path(s) | Key Operations |
+|---|---|---|
+| **System & Discovery** | `/healthz`, `/readyz`, `/api/openapi.yaml`, `/api/web-config`, `/install/cobordum-daemon.sh`, `/.well-known/*` | Health/readiness probes, live OpenAPI YAML, SHA-256 daemon install script, OIDC/OAuth/JWKS/MCP discovery. |
+| **Auth, OAuth2 PKCE & Device Flow** | `/api/auth/*`, `/oauth/authorize`, `/oauth/token`, `/api/mcp-oauth/callback` | Email signup/verify, login/logout, password reset, OAuth2 S256 PKCE (explicit `POST` consent required), Device Authorization flow, OIDC connectors, `/api/auth/userinfo`. |
+| **Identity, PATs & Invitations** | `/api/v1/me`, `/api/v1/personal-access-tokens`, `/api/v1/invitations`, `/api/v1/tool-catalog`, `/api/v1/mcp-servers`, `/api/v1/pqc/public-keys` | User profile, PAT lifecycle, org invitations, 33 built-in tools catalog, MCP registry search, hybrid PQC public key bundle (`Ed25519+ML-DSA-65` + `X25519+ML-KEM-768`). |
+| **Organizations, Projects, Members & API Keys** | `/api/v1/orgs/{orgID}`, `/members`, `/api-keys`, `/invitations`, `/projects/{projectID}`, `/actors` | Multi-tenant org/project CRUD, org overview, quick assistant agent creation, member/API-key RBAC role management, external actor upsert. |
+| **Tamper-Evident Audit Ledger** | `/api/v1/orgs/{orgID}/audit-logs`, `/audit-logs/verify` | List SHA3-256 hash-chained audit entries and run on-demand chain + PQC checkpoint verification (`OrgManage`). |
+| **Budgets & Usage** | `/api/v1/orgs/{orgID}/budgets`, `/usage`, `/usage/timeseries`, `/projects/{projectID}/usage` | Hierarchical spend limits (`org` > `project` > `profile` > `agent`) and token/USD usage aggregation & timeseries. |
+| **Secrets, Skills & Virtual Memory** | `/api/v1/orgs/{orgID}/secrets`, `/skills`, `/projects/{projectID}/memory-stores` | AES-256-GCM envelope secrets (5 kinds: `generic`, `oauth_token_set`, `slack_app_credentials`, `github_app_credentials`, `aws_credentials`), MCP OAuth flows, versioned skills, project grants, and `/memory` store file CRUD. |
+| **Model Providers & Grants** | `/api/v1/orgs/{orgID}/model-provider-configs`, `/models`, `/projects/{projectID}/model-grants` | Provider configs, live model catalog discovery, configured models with pricing, and per-project model grants with token caps. |
+| **Agent Configs, Profiles & Runtime** | `/api/v1/orgs/{orgID}/projects/{projectID}/agent-configs`, `/agent-profiles`, `/agents`, `/tool-calls`, `/interactions` | Immutable compiled configs, batch config edit, MCP tool discovery, profiles, agent launch/archive/cancel/live-config update, input queue/steering/backlog, turns/traces, events, SSE streaming, tool call result submission, human interaction resolution, and artifact downloads. |
+| **Machines, Pools & Daemon Protocol** | `/api/v1/orgs/{orgID}/machines`, `/machine-pools`, `/projects/{projectID}/machine-grants`, `/machine-pool-grants`, `/api/v1/daemon/*` | BYO machine registration (`/machines` & `/machines/connect`), daemon token mint/revoke, 14-provider machine pools + connectivity checks, daemon bootstrap/runtime WS/sleep/end, git credentials, skill archives, and file upload/download. |
+| **Cron Triggers, Webhooks & OTel** | `/api/v1/orgs/{orgID}/projects/{projectID}/cron-triggers`, `/event-webhooks`, `/otel-exporters` | 5-field IANA cron schedules + manual `/run`, signed event webhooks (5 event types), OTel exporters (`otel`, `langfuse`, `braintrust`, `langsmith`). |
+| **Integrations & Inbound Webhooks** | `/api/v1/orgs/{orgID}/projects/{projectID}/integrations`, `/api/integrations/{slack,discord,github}/*` | `slack_thread`, `discord_thread`, `github_pr` setup/subscriptions/repo listing + cryptographically verified inbound webhooks. |
+| **Multi-Agent Swarms** | `/api/v1/orgs/{orgID}/projects/{projectID}/swarms/validate`, `/swarms/run` | Remote compilation/validation and execution of declarative multi-agent swarms (with optional `external_configs` map for `config_file:` modules). |
+| **Evals & Self-Recursive Learning** | `/api/v1/orgs/{orgID}/projects/{projectID}/eval-suites`, `/eval-runs/{runID}`, `/learning-cycles` | Eval suite creation and execution plus bounded, eval-gated self-recursive learning cycles (`1..=5` generations). |
+
+---
+
+## 5. SSE Real-Time Event Streaming
+
+Stream durable and live agent events via:
+
+```text
+GET /api/v1/orgs/{orgID}/projects/{projectID}/agents/{agentID}/events/stream
+```
+
+- **Query parameters:**
+  - `after_sequence=<i64>` — replay all durable events strictly after this sequence number (also honors the standard **`Last-Event-ID`** HTTP header for seamless reconnects).
+  - `stream_deltas=true|false` — include token-by-token `model_output_delta` streaming events (default `false`).
+- **Race-free delivery:** The handler subscribes to the live event stream **before** paginating durable replay pages, deduplicating independently per `agent_id` so root-agent streams receive descendant subagent fan-out without dropping subagent sequence numbers `1..N`.
+
+```bash
+curl -N \
+  -H "Authorization: Bearer ${COBORDUM_TOKEN}" \
+  -H "Last-Event-ID: 0" \
+  "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/projects/${COBORDUM_PROJECT}/agents/${AGENT_ID}/events/stream?stream_deltas=true"
+```
+
+---
+
+## 6. Built-In `/mcp` JSON-RPC 2.0 Server (75 Tools)
+
+Cobordum exposes its own Streamable HTTP MCP server so external IDE agents and orchestrators can manage Cobordum resources natively:
+
+- **Endpoint:** `POST /mcp` (authenticated via Bearer token — including `cobordum_oauth_v1_...` — or browser session + `X-Cobordum-CSRF`)
+- **Server Card:** `GET /mcp/server-card` (`application/mcp-server-card+json`, reports `tools_count: 75`)
+- **OAuth Protected Resource Metadata:** `GET /.well-known/oauth-protected-resource/mcp`
+
+| Category | Count | Tools |
+|---|---|---|
+| **Identity & Tenancy** | 5 | `whoami`, `orgs_list`, `orgs_create`, `projects_list`, `projects_create` |
+| **Agents, Configs, Events & Interactions** | 12 | `agents_list`, `agents_get`, `agents_launch`, `agents_update`, `configs_get`, `configs_create`, `agents_input`, `agents_cancel`, `agents_archive`, `agents_events_list`, `agents_interactions_list`, `agents_interactions_resolve` |
+| **Machines & Pools** | 10 | `machines_list`, `machines_get`, `machines_create`, `machines_update`, `machines_delete`, `pools_list`, `pools_get`, `pools_create`, `pools_update`, `pools_delete` |
+| **Model Providers & Models** | 10 | `model_providers_list`, `model_providers_get`, `model_providers_create`, `model_providers_update`, `model_providers_delete`, `model_providers_catalog`, `models_list`, `models_create`, `models_update`, `models_delete` |
+| **Secrets** | 5 | `secrets_list`, `secrets_get`, `secrets_create`, `secrets_update`, `secrets_delete` |
+| **Skills** | 3 | `skills_list`, `skills_get`, `skills_delete` |
+| **Profiles & Tool Catalog** | 7 | `profiles_list`, `profiles_get`, `profiles_create`, `profiles_update`, `profiles_rename`, `profiles_delete`, `tools_catalog` |
+| **Cron Triggers** | 5 | `crons_list`, `crons_get`, `crons_create`, `crons_update`, `crons_delete` |
+| **Project Grants** | 18 | `grant_skills_{list,add,delete}`, `grant_secrets_{list,add,delete}`, `grant_machines_{list,add,delete}`, `grant_pools_{list,get,add,edit,delete}`, `grant_models_{list,add,edit,delete}` |
+
+```bash
+# Discover MCP server card
+curl -sS "${COBORDUM_URL}/mcp/server-card"
+
+# List all 75 tools via JSON-RPC 2.0
+curl -sS -X POST "${COBORDUM_URL}/mcp" \
+  -H "Authorization: Bearer ${COBORDUM_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+```
+
+---
+
+## 7. Dedicated Internal Observability Port (`:9090`)
+
+Prometheus metrics are **never** exposed on the public `:8000` API router. Cobordum binds a separate internal observability router on `--metrics-addr` (default `0.0.0.0:9090`):
+
+| Route | Content-Type | Purpose |
+|---|---|---|
+| `GET /metrics` | `text/plain; version=0.0.4; charset=utf-8` | Prometheus scrape endpoint (HTTP request counters/histograms, active SSE stream gauge, execution metrics). Scraped by `deploy/k8s/base/servicemonitor.yaml`. |
+| `GET /healthz` | `application/json` | Liveness probe (`{"status":"ok"}`, `Cache-Control: no-store`). |
+| `GET /readyz` | `application/json` | Readiness probe verifying database connectivity and reporting `sandbox_mode`, `pqc_signer`, and `pqc_kem`. |
+
+In addition, every public HTTP request on `:8000` propagates W3C `traceparent` headers automatically.
