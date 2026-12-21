@@ -68,7 +68,7 @@ bytes = "1"
 # NIST Post-Quantum & Classical Cryptography
 fips204 = "0.5"
 fips203 = "0.5"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 aes-gcm = "0.10"
 argon2 = "0.5"
