@@ -150,6 +150,34 @@ async fn run_daemon_loop(api_url: &str, token: &str) -> Result<(), Box<dyn std::
                 {
                     match parsed {
                         DaemonWsMessage::ProcessOffer { process_id, execution_spec, .. } => {
+                            // If a broker ExecutionGrant is attached, verify non-empty signature & expiry before accepting
+                            if let Some(grant) = execution_spec.get("execution_grant") {
+                                let sig_ok = grant
+                                    .get("hybrid_signature_b64")
+                                    .and_then(serde_json::Value::as_str)
+                                    .is_some_and(|s| !s.is_empty());
+                                let not_expired = grant
+                                    .get("expires_at")
+                                    .and_then(serde_json::Value::as_str)
+                                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                                    .is_none_or(|exp| exp.to_utc() > chrono::Utc::now());
+                                if !sig_ok || !not_expired {
+                                    let rep = DaemonWsMessage::Report {
+                                        report_id: Uuid::now_v7(),
+                                        event: serde_json::json!({
+                                            "kind": "process_finished",
+                                            "process_id": process_id,
+                                            "state": "denied",
+                                            "exit_code": -1,
+                                            "output": "missing or expired PQC execution grant",
+                                        }),
+                                    };
+                                    if let Ok(raw) = serde_json::to_string(&rep) {
+                                        let _ = write.send(Message::Text(raw.into())).await;
+                                    }
+                                    continue;
+                                }
+                            }
                             let acc = DaemonWsMessage::ProcessAccept { process_id };
                             if let Ok(raw) = serde_json::to_string(&acc) {
                                 let _ = write.send(Message::Text(raw.into())).await;
@@ -158,18 +186,46 @@ async fn run_daemon_loop(api_url: &str, token: &str) -> Result<(), Box<dyn std::
                                 .get("command")
                                 .and_then(serde_json::Value::as_str)
                                 .unwrap_or("true");
-                            let out = tokio::process::Command::new("/bin/sh")
+                            let timeout_secs = execution_spec
+                                .get("timeout_seconds")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(60)
+                                .clamp(1, 300);
+                            let mut child_cmd = tokio::process::Command::new("/bin/sh");
+                            child_cmd
+                                .env_clear()
+                                .env("PATH", "/usr/bin:/bin")
                                 .arg("-c")
-                                .arg(cmd)
-                                .output()
-                                .await;
+                                .arg(cmd);
+                            let out = tokio::time::timeout(
+                                Duration::from_secs(timeout_secs),
+                                child_cmd.output(),
+                            )
+                            .await;
                             let (state, code, output_text) = match out {
-                                Ok(o) => (
-                                    "exited",
-                                    o.status.code().unwrap_or(0),
-                                    String::from_utf8_lossy(&o.stdout).into_owned(),
+                                Ok(Ok(o)) => {
+                                    const MAX_DAEMON_OUTPUT: usize = 1_048_576;
+                                    let mut raw_out = String::from_utf8_lossy(&o.stdout)
+                                        .replace('\0', "\u{2400}");
+                                    if !o.stderr.is_empty() {
+                                        raw_out.push_str("\n[stderr]\n");
+                                        raw_out.push_str(
+                                            &String::from_utf8_lossy(&o.stderr)
+                                                .replace('\0', "\u{2400}"),
+                                        );
+                                    }
+                                    if raw_out.len() > MAX_DAEMON_OUTPUT {
+                                        raw_out.truncate(MAX_DAEMON_OUTPUT);
+                                        raw_out.push_str("\n[truncated at 1 MiB]");
+                                    }
+                                    ("exited", o.status.code().unwrap_or(0), raw_out)
+                                }
+                                Ok(Err(e)) => ("failed", -1, e.to_string()),
+                                Err(_) => (
+                                    "timed_out",
+                                    -1,
+                                    format!("command timed out after {timeout_secs}s"),
                                 ),
-                                Err(e) => ("failed", -1, e.to_string()),
                             };
                             let rep = DaemonWsMessage::Report {
                                 report_id: Uuid::now_v7(),

@@ -18,7 +18,7 @@ use cobordum_adapters::crypto_pqc::{
     Aes256GcmEnvelopeCrypto, Argon2idPasswordHasher, HybridPqcKem, HybridPqcSigner,
 };
 use cobordum_adapters::event_bus::{InMemoryEventBus, PostgresNotifyEventBus};
-use cobordum_adapters::machine_providers::UnifiedMachinePoolProvider;
+use cobordum_adapters::machine_providers::{TokioLocalExecAdapter, UnifiedMachinePoolProvider};
 use cobordum_adapters::mcp_client::{InMemoryMcpRegistry, StreamableHttpMcpClient};
 use cobordum_adapters::model_providers::ReqwestModelProvider;
 use cobordum_adapters::observability::{
@@ -119,7 +119,17 @@ enum Commands {
     AuditVerify,
 }
 
-async fn compose_application(cli: &Cli) -> DomainResult<Application> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimeRole {
+    DevAllInOne,
+    Api,
+    UnifiedWorker,
+    LlmSandbox,
+    ExecSandbox,
+    Maintenance,
+}
+
+async fn compose_application(cli: &Cli, role: RuntimeRole) -> DomainResult<Application> {
     let store = Arc::new(UnifiedSqlStore::connect(&cli.database_url).await?);
 
     // Zero-Redis EventBus: PG LISTEN/NOTIFY when connected to Postgres, InMemory broadcast when SQLite!
@@ -132,9 +142,11 @@ async fn compose_application(cli: &Cli) -> DomainResult<Application> {
     };
 
     let ssrf_allowlist = std::env::var("OMNARA_PRIVATE_ENDPOINT_CIDRS").unwrap_or_default();
+    // Fail-closed by default on production subcommands; convenient dev default only on `serve` / `audit-verify`.
+    let default_dev = matches!(role, RuntimeRole::DevAllInOne);
     let allow_insecure_dev = std::env::var("OMNARA_ALLOW_INSECURE_DEV_DEFAULTS")
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-        .unwrap_or(true);
+        .unwrap_or(default_dev);
     let ssrf_policy = SsrfPolicy::parse_allowlist(&ssrf_allowlist, allow_insecure_dev)?;
 
     let pqc_key_id =
@@ -158,7 +170,7 @@ async fn compose_application(cli: &Cli) -> DomainResult<Application> {
         }
         None if !allow_insecure_dev => {
             return Err(DomainError::validation(
-                "COBORDUM_PQC_SIGNING_SEED_B64 is required when OMNARA_ALLOW_INSECURE_DEV_DEFAULTS=0",
+                "COBORDUM_PQC_SIGNING_SEED_B64 is required in production (OMNARA_ALLOW_INSECURE_DEV_DEFAULTS=0)",
             ));
         }
         None => Arc::new(HybridPqcSigner::generate(&pqc_key_id)?),
@@ -184,22 +196,32 @@ async fn compose_application(cli: &Cli) -> DomainResult<Application> {
         }
         None if !allow_insecure_dev => {
             return Err(DomainError::validation(
-                "OMNARA_SECRET_ENCRYPTION_KEYS is required when OMNARA_ALLOW_INSECURE_DEV_DEFAULTS=0",
+                "OMNARA_SECRET_ENCRYPTION_KEYS is required in production (OMNARA_ALLOW_INSECURE_DEV_DEFAULTS=0)",
             ));
         }
         None => Arc::new(Aes256GcmEnvelopeCrypto::dev_default()?),
     };
 
+    // Zone A (LlmSandbox) does NOT mount execution/skill signing secrets (strict secret split!)
+    let requires_skill_key = !allow_insecure_dev && !matches!(role, RuntimeRole::LlmSandbox);
     let skill_signing_key = match std::env::var("OMNARA_SKILL_DOWNLOAD_SIGNING_KEY")
         .ok()
         .filter(|s| !s.trim().is_empty())
     {
-        Some(k) => base64::engine::general_purpose::STANDARD
-            .decode(k.trim())
-            .unwrap_or_else(|_| k.into_bytes()),
-        None if !allow_insecure_dev => {
+        Some(k) => {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(k.trim())
+                .unwrap_or_else(|_| k.into_bytes());
+            if !allow_insecure_dev && decoded.len() < 32 {
+                return Err(DomainError::validation(
+                    "OMNARA_SKILL_DOWNLOAD_SIGNING_KEY must be at least 32 bytes in production",
+                ));
+            }
+            decoded
+        }
+        None if requires_skill_key => {
             return Err(DomainError::validation(
-                "OMNARA_SKILL_DOWNLOAD_SIGNING_KEY is required when OMNARA_ALLOW_INSECURE_DEV_DEFAULTS=0",
+                "OMNARA_SKILL_DOWNLOAD_SIGNING_KEY is required in production",
             ));
         }
         None => AppConfig::default().skill_download_signing_key,
@@ -247,6 +269,7 @@ async fn compose_application(cli: &Cli) -> DomainResult<Application> {
         password_hasher: Arc::new(Argon2idPasswordHasher),
         model_provider: Arc::new(ReqwestModelProvider::new(ssrf_policy.clone())?),
         machine_provider: Arc::new(UnifiedMachinePoolProvider::new(ssrf_policy.clone())?),
+        local_exec: Arc::new(TokioLocalExecAdapter),
         mcp_client: Arc::new(StreamableHttpMcpClient::new(ssrf_policy.clone())?),
         mcp_registry: Arc::new(InMemoryMcpRegistry::with_defaults()),
         web_access: Arc::new(HttpWebAccessAdapter::new(
@@ -313,7 +336,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!("schema migrations completed successfully");
         }
         Commands::Serve => {
-            let app = compose_application(&cli).await?;
+            let app = compose_application(&cli, RuntimeRole::DevAllInOne).await?;
             let maint_app = app.clone();
             tokio::spawn(async move {
                 loop {
@@ -324,22 +347,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             run_http_server(app, cli.listen_addr).await?;
         }
         Commands::Api => {
-            let app = compose_application(&cli).await?;
+            let app = compose_application(&cli, RuntimeRole::Api).await?;
             run_http_server(app, cli.listen_addr).await?;
         }
         Commands::Worker | Commands::LlmWorker | Commands::ExecWorker => {
-            let app = compose_application(&cli).await?;
-            let zone = match cli.command {
-                Commands::LlmWorker => "llm_reasoning_sandbox",
-                Commands::ExecWorker => "tool_execution_sandbox",
-                _ => "unified_worker",
+            let (role, zone) = match cli.command {
+                Commands::LlmWorker => (RuntimeRole::LlmSandbox, "llm_reasoning_sandbox"),
+                Commands::ExecWorker => (RuntimeRole::ExecSandbox, "tool_execution_sandbox"),
+                _ => (RuntimeRole::UnifiedWorker, "unified_worker"),
             };
+            let app = compose_application(&cli, role).await?;
             tracing::info!(
                 zone,
                 sandbox_mode = ?app.deps.config.sandbox_mode,
-                "worker loop online and subscribed to control event bus"
+                "worker loop online and processing queued agent inputs"
             );
             let mut control_rx = app.deps.event_bus.subscribe_control().await?;
+            let mut poll = tokio::time::interval(Duration::from_secs(2));
             let shutdown = shutdown_signal();
             tokio::pin!(shutdown);
             loop {
@@ -349,15 +373,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         match msg {
                             Some(signal) => {
                                 tracing::debug!(zone, ?signal, "received worker control signal");
+                                drain_pending_agent_inputs(&app, zone).await;
                             }
                             None => break,
                         }
+                    }
+                    _ = poll.tick() => {
+                        drain_pending_agent_inputs(&app, zone).await;
                     }
                 }
             }
         }
         Commands::Maintenance { interval_secs } => {
-            let app = compose_application(&cli).await?;
+            let app = compose_application(&cli, RuntimeRole::Maintenance).await?;
             tracing::info!(interval_secs, "maintenance leader loop online");
             loop {
                 tokio::select! {
@@ -372,7 +400,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::AuditVerify => {
-            let app = compose_application(&cli).await?;
+            let app = compose_application(&cli, RuntimeRole::DevAllInOne).await?;
             let (verification, checkpoint) = app.audit.verify_and_checkpoint(false).await?;
             println!(
                 "{}",
@@ -387,4 +415,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// Claims and executes pending `received` agent inputs across horizontally scaled worker pods
+/// (each turn acquires a durable runtime lock in SQL so duplicate execution is impossible).
+async fn drain_pending_agent_inputs(app: &Application, zone: &str) {
+    let Ok(rows) = app
+        .deps
+        .resources
+        .list(
+            cobordum_app::agent_runtime_service::KIND_AGENT_INPUT,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+    else {
+        return;
+    };
+    for mut rec in rows {
+        if rec.state.as_deref() != Some("received") {
+            continue;
+        }
+        let Ok(inp) = serde_json::from_value::<
+            cobordum_app::agent_runtime_service::AgentInputRecord,
+        >(rec.payload.clone()) else {
+            continue;
+        };
+        rec.state = Some("consumed".to_owned());
+        rec.updated_at = app.deps.clock.now();
+        if app.deps.resources.upsert(rec).await.is_err() {
+            continue;
+        }
+        if let Err(err) = app.agent_runtime.run_agent_turn(inp.agent_id, inp).await {
+            tracing::warn!(zone, error = %err, "worker agent turn skipped or failed");
+        }
+    }
 }

@@ -578,6 +578,19 @@ impl AuthOrgService {
             }
         }
 
+        if principal_kind == PrincipalKind::User {
+            // Soft-deleted / deactivated users lose all session & PAT access immediately
+            if self
+                .deps
+                .resources
+                .get(KIND_USER, &pid)
+                .await?
+                .is_none()
+            {
+                return Err(DomainError::unauthorized("user account is deactivated"));
+            }
+        }
+
         let proj_mem_rows = self
             .deps
             .resources
@@ -986,6 +999,65 @@ impl AuthOrgService {
         Ok((key, raw_token))
     }
 
+    pub async fn update_org_api_key(
+        &self,
+        ctx: &AuthContext,
+        org_id: PublicId,
+        key_id: PublicId,
+        new_name: Option<String>,
+        new_role: Option<OrgRole>,
+    ) -> DomainResult<OrgApiKey> {
+        ctx.require_org(org_id, Action::OrgManage)?;
+        if let Some(role) = new_role {
+            validate_api_key_org_role(role)?;
+        }
+        let mut rec = self
+            .deps
+            .resources
+            .get(KIND_ORG_API_KEY, &key_id.encode())
+            .await?
+            .ok_or_else(|| DomainError::not_found("API key not found"))?;
+        if rec.org_id.as_deref() != Some(org_id.encode().as_str()) {
+            return Err(DomainError::not_found("API key not found"));
+        }
+        let mut key: OrgApiKey = serde_json::from_value(rec.payload)
+            .map_err(|e| DomainError::internal(e.to_string()))?;
+        if let Some(name) = new_name {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err(DomainError::validation("API key name cannot be empty"));
+            }
+            key.name = trimmed.to_owned();
+        }
+        let now = self.deps.clock.now();
+        if let Some(role) = new_role {
+            key.role = role;
+            // Keep mirrored KIND_ORG_MEMBER in sync with updated role
+            self.deps
+                .resources
+                .upsert(StoredResource {
+                    id: format!("{}:{}", org_id.encode(), key_id.encode()),
+                    org_id: Some(org_id.encode()),
+                    project_id: None,
+                    parent_id: Some(key_id.encode()),
+                    kind: KIND_ORG_MEMBER.to_owned(),
+                    name: None,
+                    state: Some("active".to_owned()),
+                    payload: serde_json::json!({"role": role}),
+                    created_at: key.created_at,
+                    updated_at: now,
+                    deleted_at: None,
+                })
+                .await?;
+        }
+        // IMPORTANT: preserve `rec.name` which stores the SHA-256 token_hash for auth lookup!
+        rec.payload =
+            serde_json::to_value(&key).map_err(|e| DomainError::internal(e.to_string()))?;
+        rec.updated_at = now;
+        self.deps.resources.upsert(rec).await?;
+        Ok(key)
+    }
+
     pub async fn set_project_role(
         &self,
         ctx: &AuthContext,
@@ -995,6 +1067,15 @@ impl AuthOrgService {
         role: ProjectRole,
     ) -> DomainResult<()> {
         ctx.require_project(org_id, project_id, Action::ProjectAccessManage)?;
+        let proj = self
+            .deps
+            .resources
+            .get(KIND_PROJECT, &project_id.encode())
+            .await?
+            .ok_or_else(|| DomainError::not_found("project not found"))?;
+        if proj.org_id.as_deref() != Some(org_id.encode().as_str()) {
+            return Err(DomainError::not_found("project not found in organization"));
+        }
         let now = self.deps.clock.now();
         self.deps
             .resources
@@ -1012,6 +1093,57 @@ impl AuthOrgService {
                 deleted_at: None,
             })
             .await?;
+        Ok(())
+    }
+
+    pub async fn remove_project_role(
+        &self,
+        ctx: &AuthContext,
+        org_id: PublicId,
+        project_id: PublicId,
+        principal_id: PublicId,
+    ) -> DomainResult<()> {
+        ctx.require_project(org_id, project_id, Action::ProjectAccessManage)?;
+        let proj = self
+            .deps
+            .resources
+            .get(KIND_PROJECT, &project_id.encode())
+            .await?
+            .ok_or_else(|| DomainError::not_found("project not found"))?;
+        if proj.org_id.as_deref() != Some(org_id.encode().as_str()) {
+            return Err(DomainError::not_found("project not found in organization"));
+        }
+        self.deps
+            .resources
+            .hard_delete(
+                KIND_PROJECT_MEMBER,
+                &format!("{}:{}", project_id.encode(), principal_id.encode()),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn deactivate_me(&self, ctx: &AuthContext) -> DomainResult<()> {
+        ctx.require_browser_session()?;
+        let uid = ctx.principal_id.encode();
+        // Revoke all active sessions & PATs immediately
+        for sess in self
+            .deps
+            .resources
+            .list(KIND_SESSION, None, None, Some(&uid), false)
+            .await?
+        {
+            let _ = self.deps.resources.soft_delete(KIND_SESSION, &sess.id).await;
+        }
+        for pat in self
+            .deps
+            .resources
+            .list(KIND_PAT, None, None, Some(&uid), false)
+            .await?
+        {
+            let _ = self.deps.resources.soft_delete(KIND_PAT, &pat.id).await;
+        }
+        self.deps.resources.soft_delete(KIND_USER, &uid).await?;
         Ok(())
     }
 

@@ -293,6 +293,17 @@ impl PlatformService {
         context_window_tokens: Option<u32>,
     ) -> DomainResult<ConfiguredModel> {
         ctx.require_org(org_id, Action::OrgManage)?;
+        let prov = self
+            .deps
+            .resources
+            .get(KIND_MODEL_PROVIDER, &provider_id.encode())
+            .await?
+            .ok_or_else(|| DomainError::not_found("model provider config not found"))?;
+        if prov.org_id.as_deref() != Some(org_id.encode().as_str()) {
+            return Err(DomainError::not_found(
+                "model provider config not found in organization",
+            ));
+        }
         let now = self.deps.clock.now();
         let model = ConfiguredModel {
             id: PublicId::new(IdKind::ConfiguredModel),
@@ -378,6 +389,17 @@ impl PlatformService {
         label: &str,
     ) -> DomainResult<(PublicId, String)> {
         ctx.require_org(org_id, Action::MachineManage)?;
+        let machine = self
+            .deps
+            .resources
+            .get(KIND_MACHINE, &machine_id.encode())
+            .await?
+            .ok_or_else(|| DomainError::not_found("machine not found"))?;
+        if machine.org_id.as_deref() != Some(org_id.encode().as_str()) {
+            return Err(DomainError::not_found(
+                "machine not found in organization",
+            ));
+        }
         let now = self.deps.clock.now();
         let token_id = PublicId::new(IdKind::MachineDaemonToken);
         let entropy = self.deps.ids.random_bytes(96);
@@ -879,6 +901,17 @@ impl PlatformService {
         conversation_key: String,
     ) -> DomainResult<IntegrationSubscription> {
         ctx.require_project(org_id, project_id, Action::ProjectManage)?;
+        let itg = self
+            .deps
+            .resources
+            .get(KIND_INTEGRATION, &integration_id.encode())
+            .await?
+            .ok_or_else(|| DomainError::not_found("integration not found"))?;
+        if itg.org_id.as_deref() != Some(org_id.encode().as_str())
+            || itg.project_id.as_deref() != Some(project_id.encode().as_str())
+        {
+            return Err(DomainError::not_found("integration not found in project"));
+        }
         let now = self.deps.clock.now();
         let sub = IntegrationSubscription {
             id: PublicId::new(IdKind::IntegrationSubscription),

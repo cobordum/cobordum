@@ -26,12 +26,11 @@ pub struct ReqwestModelProvider {
 
 impl ReqwestModelProvider {
     pub fn new(ssrf: SsrfPolicy) -> DomainResult<Self> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(300))
-            .user_agent("cobordum-model-client/1.0")
-            .build()
-            .map_err(|e| DomainError::internal(format!("model http client init failed: {e}")))?;
+        let client = crate::ssrf_http::build_ssrf_safe_client(
+            ssrf.clone(),
+            Duration::from_secs(300),
+            "cobordum-model-client/1.0",
+        )?;
         Ok(Self { client, ssrf })
     }
 

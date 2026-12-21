@@ -72,20 +72,7 @@ impl SecretSkillMemoryService {
             }
             SecretOwnerKind::User => {
                 ctx.require_user()?;
-                // Enforce strict RBAC on skill creation
-        match owner_kind {
-            SecretOwnerKind::Org => ctx.require_org(org_id, Action::OrgManage)?,
-            SecretOwnerKind::Project => {
-                let pid = owner_project_id.ok_or_else(|| {
-                    DomainError::validation("owner_project_id is required for project-owned skills")
-                })?;
-                ctx.require_project(org_id, pid, Action::ProjectManage)?;
-            }
-            SecretOwnerKind::User => {
-                ctx.require_user()?;
                 ctx.require_org(org_id, Action::OrgRead)?;
-            }
-        }
             }
         }
         let payload_keys = validate_secret_payload(kind, &payload)?;
@@ -310,6 +297,27 @@ impl SecretSkillMemoryService {
         project_id: PublicId,
     ) -> DomainResult<SecretGrant> {
         ctx.require_org(org_id, Action::OrgSecretsManage)?;
+        let sec = self
+            .deps
+            .resources
+            .get(KIND_SECRET, &secret_id.encode())
+            .await?
+            .ok_or_else(|| DomainError::not_found("secret not found"))?;
+        if sec.org_id.as_deref() != Some(org_id.encode().as_str()) {
+            return Err(DomainError::not_found("secret not found in organization"));
+        }
+        let proj = self
+            .deps
+            .resources
+            .get(
+                crate::auth_org_service::KIND_PROJECT,
+                &project_id.encode(),
+            )
+            .await?
+            .ok_or_else(|| DomainError::not_found("project not found"))?;
+        if proj.org_id.as_deref() != Some(org_id.encode().as_str()) {
+            return Err(DomainError::not_found("project not found in organization"));
+        }
         let now = self.deps.clock.now();
         let grant = SecretGrant {
             id: PublicId::new(IdKind::SecretGrant),
@@ -435,6 +443,27 @@ impl SecretSkillMemoryService {
         project_id: PublicId,
     ) -> DomainResult<SkillGrant> {
         ctx.require_org(org_id, Action::OrgManage)?;
+        let skill = self
+            .deps
+            .resources
+            .get(KIND_SKILL, &skill_id.encode())
+            .await?
+            .ok_or_else(|| DomainError::not_found("skill not found"))?;
+        if skill.org_id.as_deref() != Some(org_id.encode().as_str()) {
+            return Err(DomainError::not_found("skill not found in organization"));
+        }
+        let proj = self
+            .deps
+            .resources
+            .get(
+                crate::auth_org_service::KIND_PROJECT,
+                &project_id.encode(),
+            )
+            .await?
+            .ok_or_else(|| DomainError::not_found("project not found"))?;
+        if proj.org_id.as_deref() != Some(org_id.encode().as_str()) {
+            return Err(DomainError::not_found("project not found in organization"));
+        }
         let now = self.deps.clock.now();
         let grant = SkillGrant {
             id: PublicId::new(IdKind::SkillGrant),

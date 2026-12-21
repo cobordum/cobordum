@@ -18,7 +18,7 @@ use cobordum_domain::secret::{
 use cobordum_ports::crypto::{
     HybridKemEncapsulation, PasswordHasherPort, PqcKemPort, PqcSignerPort, SecretEnvelopePort,
 };
-use ed25519_dalek::{Signature as EdSignature, Signer as _, SigningKey, Verifier as _, VerifyingKey};
+use ed25519_dalek::{Signature as EdSignature, Signer as _, SigningKey, VerifyingKey};
 use fips203::ml_kem_768;
 use fips203::traits::{Decaps, Encaps, KeyGen as KemKeyGen, SerDes as KemSerDes};
 use fips204::ml_dsa_65;
@@ -150,7 +150,7 @@ impl PqcSignerPort for HybridPqcSigner {
             .map_err(|_| DomainError::contract_violation("invalid Ed25519 signature length"))?;
         let ed_sig = EdSignature::from_bytes(&ed_arr);
         self.ed_pk
-            .verify(message, &ed_sig)
+            .verify_strict(message, &ed_sig)
             .map_err(|_| DomainError::contract_violation("Ed25519 signature verification failed"))?;
 
         // 2. Verify NIST FIPS 204 ML-DSA-65 post-quantum signature

@@ -71,3 +71,16 @@ pub trait MachinePoolProviderPort: Send + Sync {
         provider_resource_id: &str,
     ) -> DomainResult<ProviderRuntimeState>;
 }
+
+/// Driven port for optional isolated local shell execution (dev/single-node fallback when gated).
+/// Keeps `cobordum-app` 100% free of direct OS process/filesystem/env calls.
+#[async_trait]
+pub trait LocalExecPort: Send + Sync {
+    async fn run_command(
+        &self,
+        agent_id: cobordum_domain::public_id::PublicId,
+        shell: &str,
+        command: &str,
+        timeout_secs: u64,
+    ) -> DomainResult<(i32, String)>;
+}

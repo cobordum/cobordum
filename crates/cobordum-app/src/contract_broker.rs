@@ -251,8 +251,13 @@ impl ContractBrokerService {
         artifact_ids: Vec<cobordum_domain::public_id::PublicId>,
         duration_ms: u64,
     ) -> DomainResult<ExecutionResultReceipt> {
-        let (redacted, redacted_secret_count) =
+        let (redacted, mut redacted_secret_count) =
             redact_exec_secrets(raw_output, &contract.exec_only_secret_redactions);
+        let redacted_structured = structured_data.map(|v| {
+            let (rv, cnt) = redact_json_secrets(v, &contract.exec_only_secret_redactions);
+            redacted_secret_count += cnt;
+            rv
+        });
         let truncated = redacted.len() > contract.max_result_bytes;
         let bounded: String = if truncated {
             redacted.chars().take(contract.max_result_bytes).collect()
@@ -265,7 +270,7 @@ impl ContractBrokerService {
             tool_call_id: grant.tool_call_id,
             succeeded,
             output_text: bounded,
-            structured_data,
+            structured_data: redacted_structured,
             artifact_ids,
             redacted_secret_count,
             truncated,
@@ -277,6 +282,44 @@ impl ContractBrokerService {
         let payload = receipt.signing_payload();
         receipt.hybrid_signature_b64 = self.deps.pqc_signer.sign_hybrid(&payload)?;
         Ok(receipt)
+    }
+}
+
+/// Recursively redacts all `exec_only_secret_redactions` from every string value inside structured JSON tool results.
+fn redact_json_secrets(value: serde_json::Value, secrets: &[String]) -> (serde_json::Value, usize) {
+    if secrets.is_empty() {
+        return (value, 0);
+    }
+    match value {
+        serde_json::Value::String(s) => {
+            let (redacted, cnt) = redact_exec_secrets(&s, secrets);
+            (serde_json::Value::String(redacted), cnt)
+        }
+        serde_json::Value::Array(items) => {
+            let mut total = 0usize;
+            let out = items
+                .into_iter()
+                .map(|item| {
+                    let (v, c) = redact_json_secrets(item, secrets);
+                    total += c;
+                    v
+                })
+                .collect();
+            (serde_json::Value::Array(out), total)
+        }
+        serde_json::Value::Object(map) => {
+            let mut total = 0usize;
+            let out = map
+                .into_iter()
+                .map(|(k, v)| {
+                    let (rv, c) = redact_json_secrets(v, secrets);
+                    total += c;
+                    (k, rv)
+                })
+                .collect();
+            (serde_json::Value::Object(out), total)
+        }
+        other => (other, 0),
     }
 }
 

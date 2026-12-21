@@ -5,7 +5,7 @@ use cobordum_adapters::crypto_pqc::{
     Aes256GcmEnvelopeCrypto, Argon2idPasswordHasher, HybridPqcKem, HybridPqcSigner,
 };
 use cobordum_adapters::event_bus::InMemoryEventBus;
-use cobordum_adapters::machine_providers::UnifiedMachinePoolProvider;
+use cobordum_adapters::machine_providers::{TokioLocalExecAdapter, UnifiedMachinePoolProvider};
 use cobordum_adapters::mcp_client::{InMemoryMcpRegistry, StreamableHttpMcpClient};
 use cobordum_adapters::model_providers::ReqwestModelProvider;
 use cobordum_adapters::observability::{
@@ -53,6 +53,7 @@ async fn spawn_test_server(sandbox_mode: SandboxIsolationMode) -> (SocketAddr, A
         password_hasher: Arc::new(Argon2idPasswordHasher),
         model_provider: Arc::new(ReqwestModelProvider::new(ssrf.clone()).unwrap()),
         machine_provider: Arc::new(UnifiedMachinePoolProvider::new(ssrf.clone()).unwrap()),
+        local_exec: Arc::new(TokioLocalExecAdapter),
         mcp_client: Arc::new(StreamableHttpMcpClient::new(ssrf.clone()).unwrap()),
         mcp_registry: Arc::new(InMemoryMcpRegistry::with_defaults()),
         web_access: Arc::new(HttpWebAccessAdapter::new(ssrf, None).unwrap()),
@@ -496,6 +497,133 @@ async fn full_platform_http_rbac_pqc_mcp_memory_audit_integration() {
             .unwrap_or("")
             .contains("forbidden"),
         "expected forbidden error message: {bob_mcp_get}"
+    );
+
+    // 14. P0/P1 Hardening Regression Tests:
+    // 14a. P0-1: Bob (Owner of Bob Corp) MUST NOT be able to mint a daemon token for Alice's machine!
+    let alice_mach_id = mach["machine"]["id"].as_str().unwrap();
+    let hijack_daemon = client
+        .post(format!(
+            "{base}/api/v1/orgs/{bob_org_id}/machines/{alice_mach_id}/daemon-tokens"
+        ))
+        .bearer_auth(&pat_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        hijack_daemon.status(),
+        404,
+        "cross-tenant daemon token minting must return 404"
+    );
+
+    // 14b. P0-4: Project role grant + revocation actually revokes Bob's access!
+    let grant_proj = client
+        .put(format!(
+            "{base}/api/v1/orgs/{org_id}/members/{}/projects/{project_id}",
+            user_b.user.id.encode()
+        ))
+        .bearer_auth(&pat_a)
+        .json(&serde_json::json!({"role": "viewer"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(grant_proj.status(), 204);
+    let bob_can_see_agent = client
+        .get(format!(
+            "{base}/api/v1/orgs/{org_id}/projects/{project_id}/agents/{agt_id}"
+        ))
+        .bearer_auth(&pat_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_can_see_agent.status(), 200);
+
+    let revoke_proj = client
+        .delete(format!(
+            "{base}/api/v1/orgs/{org_id}/members/{}/projects/{project_id}",
+            user_b.user.id.encode()
+        ))
+        .bearer_auth(&pat_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_proj.status(), 204);
+    let bob_after_revoke = client
+        .get(format!(
+            "{base}/api/v1/orgs/{org_id}/projects/{project_id}/agents/{agt_id}"
+        ))
+        .bearer_auth(&pat_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_after_revoke.status(),
+        403,
+        "revoked member must immediately lose project access"
+    );
+
+    // 14c. P1-2: Plain Org Member (Bob) MUST get 403 on org secrets list and sees 0 agents in org list without project role
+    let bob_org_secrets = client
+        .get(format!("{base}/api/v1/orgs/{org_id}/secrets"))
+        .bearer_auth(&pat_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_org_secrets.status(), 403);
+    let bob_org_agents: serde_json::Value = client
+        .get(format!("{base}/api/v1/orgs/{org_id}/agents"))
+        .bearer_auth(&pat_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_org_agents["agents"].as_array().unwrap().len(),
+        0,
+        "org member without project grant must see 0 project agents"
+    );
+
+    // 14d. P1-3: PATCH org API key preserves bearer token auth hash & updates mirrored role
+    let key_resp: serde_json::Value = client
+        .post(format!("{base}/api/v1/orgs/{org_id}/api-keys"))
+        .bearer_auth(&pat_a)
+        .json(&serde_json::json!({"name": "ci-bot", "role": "admin"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let key_id = key_resp["api_key"]["id"].as_str().unwrap();
+    let key_tok = key_resp["token"].as_str().unwrap();
+    let patch_key = client
+        .patch(format!("{base}/api/v1/orgs/{org_id}/api-keys/{key_id}"))
+        .bearer_auth(&pat_a)
+        .json(&serde_json::json!({"name": "ci-bot-renamed", "role": "member"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_key.status(), 200);
+    // Token MUST still authenticate (hash not corrupted!) AND now have downgraded `member` role (403 on org secrets!)
+    let key_list_projects = client
+        .get(format!("{base}/api/v1/orgs/{org_id}/projects"))
+        .bearer_auth(key_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(key_list_projects.status(), 200);
+    let key_org_secrets = client
+        .get(format!("{base}/api/v1/orgs/{org_id}/secrets"))
+        .bearer_auth(key_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        key_org_secrets.status(),
+        403,
+        "downgraded org API key must reflect member role immediately"
     );
 }
 

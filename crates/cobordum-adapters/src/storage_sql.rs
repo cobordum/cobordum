@@ -35,11 +35,13 @@ pub enum SqlBackend {
 pub struct UnifiedSqlStore {
     backend: SqlBackend,
     audit_append_lock: Mutex<()>,
+    instance_id: String,
 }
 
 impl UnifiedSqlStore {
     /// Connects to either `sqlite://...` (or `:memory:`) or `postgres://...` and runs embedded migrations.
     pub async fn connect(database_url: &str) -> DomainResult<Self> {
+        let instance_id = Uuid::new_v4().to_string();
         if database_url.starts_with("postgres://") || database_url.starts_with("postgresql://") {
             let pool = PgPoolOptions::new()
                 .max_connections(32)
@@ -49,6 +51,7 @@ impl UnifiedSqlStore {
             let store = Self {
                 backend: SqlBackend::Postgres(pool),
                 audit_append_lock: Mutex::new(()),
+                instance_id,
             };
             store.migrate().await?;
             Ok(store)
@@ -65,6 +68,7 @@ impl UnifiedSqlStore {
             let store = Self {
                 backend: SqlBackend::Sqlite(pool),
                 audit_append_lock: Mutex::new(()),
+                instance_id,
             };
             store.migrate().await?;
             Ok(store)
@@ -155,6 +159,11 @@ impl UnifiedSqlStore {
                     signer_key_id TEXT NOT NULL,
                     hybrid_signature_b64 TEXT NOT NULL
                 )",
+                "CREATE TABLE IF NOT EXISTS maintenance_leases (
+                    lease_key TEXT PRIMARY KEY,
+                    holder_id TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
+                )",
             ],
             SqlBackend::Postgres(_) => &[
                 "CREATE TABLE IF NOT EXISTS resources (
@@ -229,6 +238,11 @@ impl UnifiedSqlStore {
                     signed_at TEXT NOT NULL,
                     signer_key_id TEXT NOT NULL,
                     hybrid_signature_b64 TEXT NOT NULL
+                )",
+                "CREATE TABLE IF NOT EXISTS maintenance_leases (
+                    lease_key TEXT PRIMARY KEY,
+                    holder_id TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
                 )",
             ],
         };
@@ -1200,9 +1214,12 @@ impl AuditLogPort for UnifiedSqlStore {
             SqlBackend::Sqlite(p) => {
                 let raw = sqlx::query(
                     "SELECT sequence, org_id, project_id, actor_id, category, action, resource_id, outcome, trace_id, sandbox_zone, details, occurred_at, prev_hash, entry_hash
-                     FROM audit_entries WHERE sequence > ?1 ORDER BY sequence ASC LIMIT ?2",
+                     FROM audit_entries
+                     WHERE sequence > ?1 AND (?2 IS NULL OR org_id = ?2)
+                     ORDER BY sequence ASC LIMIT ?3",
                 )
                 .bind(after_sequence as i64)
+                .bind(org_str.as_deref())
                 .bind(lim)
                 .fetch_all(p)
                 .await
@@ -1229,9 +1246,12 @@ impl AuditLogPort for UnifiedSqlStore {
             SqlBackend::Postgres(p) => {
                 let raw = sqlx::query(
                     "SELECT sequence, org_id, project_id, actor_id, category, action, resource_id, outcome, trace_id, sandbox_zone, details, occurred_at, prev_hash, entry_hash
-                     FROM audit_entries WHERE sequence > $1 ORDER BY sequence ASC LIMIT $2",
+                     FROM audit_entries
+                     WHERE sequence > $1 AND ($2::TEXT IS NULL OR org_id = $2)
+                     ORDER BY sequence ASC LIMIT $3",
                 )
                 .bind(after_sequence as i64)
+                .bind(org_str.as_deref())
                 .bind(lim)
                 .fetch_all(p)
                 .await
@@ -1256,14 +1276,7 @@ impl AuditLogPort for UnifiedSqlStore {
                     .collect::<DomainResult<Vec<_>>>()?
             }
         };
-        Ok(rows
-            .into_iter()
-            .filter(|e| {
-                org_str
-                    .as_deref()
-                    .is_none_or(|o| e.org_id.map(|id| id.encode()).as_deref() == Some(o))
-            })
-            .collect())
+        Ok(rows)
     }
 
     async fn save_checkpoint(&self, cp: AuditCheckpoint) -> DomainResult<()> {
@@ -1414,25 +1427,43 @@ impl ClusterHealthPort for UnifiedSqlStore {
     }
 
     async fn try_advisory_leader_lock(&self, lock_name: &str) -> DomainResult<bool> {
+        let now = Utc::now();
+        let now_s = now.to_rfc3339();
+        let exp_s = (now + Duration::seconds(30)).to_rfc3339();
         match &self.backend {
-            SqlBackend::Sqlite(_) => Ok(true),
+            SqlBackend::Sqlite(p) => {
+                let res = sqlx::query(
+                    "INSERT INTO maintenance_leases (lease_key, holder_id, expires_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(lease_key) DO UPDATE
+                     SET holder_id = excluded.holder_id, expires_at = excluded.expires_at
+                     WHERE maintenance_leases.expires_at < ?4 OR maintenance_leases.holder_id = ?2",
+                )
+                .bind(lock_name)
+                .bind(&self.instance_id)
+                .bind(&exp_s)
+                .bind(&now_s)
+                .execute(p)
+                .await
+                .map_err(|e| DomainError::internal(e.to_string()))?;
+                Ok(res.rows_affected() > 0)
+            }
             SqlBackend::Postgres(p) => {
-                let mut hash: i64 = 0x517c_c1b7_2722_0a95;
-                for b in lock_name.bytes() {
-                    hash = hash.wrapping_mul(31).wrapping_add(i64::from(b));
-                }
-                // Use transaction-scoped advisory lock (never leaks a session lock onto a pooled connection!)
-                let mut tx = p
-                    .begin()
-                    .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?;
-                let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-                    .bind(hash)
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?;
-                let _ = tx.commit().await;
-                Ok(acquired)
+                let res = sqlx::query(
+                    "INSERT INTO maintenance_leases (lease_key, holder_id, expires_at)
+                     VALUES ($1, $2, $3)
+                     ON CONFLICT(lease_key) DO UPDATE
+                     SET holder_id = EXCLUDED.holder_id, expires_at = EXCLUDED.expires_at
+                     WHERE maintenance_leases.expires_at < $4 OR maintenance_leases.holder_id = $2",
+                )
+                .bind(lock_name)
+                .bind(&self.instance_id)
+                .bind(&exp_s)
+                .bind(&now_s)
+                .execute(p)
+                .await
+                .map_err(|e| DomainError::internal(e.to_string()))?;
+                Ok(res.rows_affected() > 0)
             }
         }
     }

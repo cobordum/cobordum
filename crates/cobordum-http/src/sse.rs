@@ -43,7 +43,7 @@ pub async fn stream_agent_events(
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     let aid = PublicId::parse(IdKind::Agent, &agent_id)?;
     ctx.require_project(oid, pid, Action::AgentRead)?;
-    let _ = app.agent_runtime.get_agent(&ctx, oid, pid, aid).await?;
+    let agent = app.agent_runtime.get_agent(&ctx, oid, pid, aid).await?;
 
     let after_seq = query
         .after_sequence
@@ -56,8 +56,13 @@ pub async fn stream_agent_events(
         .unwrap_or(0);
     let include_deltas = query.stream_deltas.unwrap_or(false);
 
-    // Subscribe FIRST so events committed during replay are buffered instead of dropped!
-    let live_rx = app.deps.event_bus.subscribe_agent_stream(aid).await?;
+    // Subscribe FIRST on root_agent_id (matches ModelOutputDelta & ToolCallUpdate fan-out)
+    // so events committed during replay are buffered instead of dropped!
+    let live_rx = app
+        .deps
+        .event_bus
+        .subscribe_agent_stream(agent.root_agent_id)
+        .await?;
     let replay_events = app.deps.events.list_events(aid, after_seq, 500).await?;
     let last_replayed_seq = replay_events.last().map_or(after_seq, |e| e.sequence);
 

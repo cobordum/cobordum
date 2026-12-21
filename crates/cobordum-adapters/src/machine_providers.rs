@@ -6,7 +6,8 @@ use cobordum_domain::error::{DomainError, DomainResult};
 use cobordum_domain::machine::SandboxProviderKind;
 use cobordum_domain::ssrf::SsrfPolicy;
 use cobordum_ports::machine_provider::{
-    MachinePoolProviderPort, ProviderRuntimeState, ProvisionOutcome, ProvisionRequest,
+    LocalExecPort, MachinePoolProviderPort, ProviderRuntimeState, ProvisionOutcome,
+    ProvisionRequest,
 };
 use std::time::Duration;
 
@@ -18,12 +19,11 @@ pub struct UnifiedMachinePoolProvider {
 
 impl UnifiedMachinePoolProvider {
     pub fn new(ssrf: SsrfPolicy) -> DomainResult<Self> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
-            .user_agent("cobordum-machine-pool/1.0")
-            .build()
-            .map_err(|e| DomainError::internal(e.to_string()))?;
+        let client = crate::ssrf_http::build_ssrf_safe_client(
+            ssrf.clone(),
+            Duration::from_secs(15),
+            "cobordum-machine-pool/1.0",
+        )?;
         Ok(Self { client, ssrf })
     }
 
@@ -192,5 +192,53 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
             return Ok(ProviderRuntimeState::Running);
         }
         Ok(ProviderRuntimeState::Unknown)
+    }
+}
+
+/// Isolated local-process execution adapter implementing `LocalExecPort` (strictly gated by config).
+#[derive(Debug, Clone, Default)]
+pub struct TokioLocalExecAdapter;
+
+#[async_trait]
+impl LocalExecPort for TokioLocalExecAdapter {
+    async fn run_command(
+        &self,
+        agent_id: cobordum_domain::public_id::PublicId,
+        shell: &str,
+        command: &str,
+        timeout_secs: u64,
+    ) -> DomainResult<(i32, String)> {
+        let bin = match shell {
+            "bash" => "bash",
+            "zsh" => "zsh",
+            _ => "/bin/sh",
+        };
+        let isolated_dir = std::env::temp_dir()
+            .join("cobordum-exec")
+            .join(agent_id.encode());
+        let _ = tokio::fs::create_dir_all(&isolated_dir).await;
+        let mut child = tokio::process::Command::new(bin);
+        child
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &isolated_dir)
+            .current_dir(&isolated_dir)
+            .arg("-c")
+            .arg(command);
+        let output = tokio::time::timeout(
+            Duration::from_secs(timeout_secs.clamp(1, 300)),
+            child.output(),
+        )
+        .await
+        .map_err(|_| DomainError::internal(format!("command timed out after {timeout_secs}s")))?
+        .map_err(|e| DomainError::internal(format!("command exec failed: {e}")))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).replace('\0', "\u{2400}");
+        let stderr = String::from_utf8_lossy(&output.stderr).replace('\0', "\u{2400}");
+        let combined = if stderr.is_empty() {
+            stdout
+        } else {
+            format!("{stdout}\n[stderr]\n{stderr}")
+        };
+        Ok((output.status.code().unwrap_or(-1), combined))
     }
 }

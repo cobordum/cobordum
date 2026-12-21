@@ -304,12 +304,11 @@ pub struct HttpOutboundDeliveryAdapter {
 
 impl HttpOutboundDeliveryAdapter {
     pub fn new(ssrf: SsrfPolicy) -> DomainResult<Self> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
-            .user_agent("cobordum/1.0")
-            .build()
-            .map_err(|e| DomainError::internal(format!("http client init failed: {e}")))?;
+        let client = crate::ssrf_http::build_ssrf_safe_client(
+            ssrf.clone(),
+            Duration::from_secs(15),
+            "cobordum/1.0",
+        )?;
         Ok(Self { client, ssrf })
     }
 }

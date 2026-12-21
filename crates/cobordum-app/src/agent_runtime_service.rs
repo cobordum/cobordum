@@ -812,12 +812,16 @@ impl AgentRuntimeService {
         resolution: InteractionResolution,
     ) -> DomainResult<AgentInteraction> {
         ctx.require_project(org_id, project_id, Action::AgentOperate)?;
+        let agent = self.get_agent(ctx, org_id, project_id, agent_id).await?;
         let rec = self
             .deps
             .resources
             .get(KIND_INTERACTION, &interaction_id.encode())
             .await?
             .ok_or_else(|| DomainError::not_found("interaction not found"))?;
+        if rec.org_id.as_deref() != Some(org_id.encode().as_str()) {
+            return Err(DomainError::not_found("interaction not found for agent"));
+        }
         let mut interaction: AgentInteraction = serde_json::from_value(rec.payload)
             .map_err(|e| DomainError::internal(e.to_string()))?;
         if interaction.agent_id != agent_id || interaction.project_id != project_id {
@@ -844,7 +848,7 @@ impl AgentRuntimeService {
         interaction.resolution = Some(norm.clone());
         interaction.resolved_by_actor_id = Some(ctx.principal_id);
         interaction.resolved_at = Some(now);
-        self.save_interaction(&interaction).await?;
+        self.save_interaction(agent.org_id, &interaction).await?;
 
         let _ = self
             .audit
@@ -955,7 +959,7 @@ impl AgentRuntimeService {
             .ok_or_else(|| DomainError::not_found("tool call not found"))?;
         let mut tc: ToolCallRecord = serde_json::from_value(rec.payload)
             .map_err(|e| DomainError::internal(e.to_string()))?;
-        if tc.agent_id != agent_id {
+        if tc.org_id != org_id || tc.project_id != project_id || tc.agent_id != agent_id {
             return Err(DomainError::not_found("tool call not found for agent"));
         }
         if tc.state.is_terminal() {
@@ -1344,10 +1348,16 @@ impl AgentRuntimeService {
                 break;
             }
 
-            // Execute tool batch respecting BOTH SandboxIsolationMode (Direct vs DualSandbox) & Permissions
-            let effective_sandbox_mode = agent
-                .sandbox_mode_override
-                .unwrap_or(self.deps.config.sandbox_mode);
+            // Execute tool batch respecting BOTH SandboxIsolationMode (Direct vs DualSandbox) & Permissions.
+            // Cluster-wide DualSandbox cannot be downgraded by per-agent override (upgrade-only policy!).
+            let effective_sandbox_mode =
+                if self.deps.config.sandbox_mode == SandboxIsolationMode::DualSandbox {
+                    SandboxIsolationMode::DualSandbox
+                } else {
+                    agent
+                        .sandbox_mode_override
+                        .unwrap_or(self.deps.config.sandbox_mode)
+                };
 
             for mut tc in pending_calls {
                 invoked_tools.push(tc.name.clone());
@@ -1684,9 +1694,13 @@ impl AgentRuntimeService {
         turn_tool_calls: u32,
         consecutive_errors: u32,
     ) -> DomainResult<(String, Option<serde_json::Value>)> {
-        let mode = agent
-            .sandbox_mode_override
-            .unwrap_or(self.deps.config.sandbox_mode);
+        let mode = if self.deps.config.sandbox_mode == SandboxIsolationMode::DualSandbox {
+            SandboxIsolationMode::DualSandbox
+        } else {
+            agent
+                .sandbox_mode_override
+                .unwrap_or(self.deps.config.sandbox_mode)
+        };
         if mode == SandboxIsolationMode::DualSandbox {
             let contract = self.build_sandbox_contract(agent, compiled).await;
             let intent = ExecutionIntent {
@@ -2204,38 +2218,11 @@ impl AgentRuntimeService {
                     .get("shell")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("sh");
-                let bin = match shell {
-                    "bash" => "bash",
-                    "zsh" => "zsh",
-                    _ => "/bin/sh",
-                };
-                let isolated_dir = std::env::temp_dir()
-                    .join("cobordum-exec")
-                    .join(agent.id.encode());
-                let _ = tokio::fs::create_dir_all(&isolated_dir).await;
-                let mut command = tokio::process::Command::new(bin);
-                command
-                    .env_clear()
-                    .env("PATH", "/usr/bin:/bin")
-                    .env("HOME", &isolated_dir)
-                    .current_dir(&isolated_dir)
-                    .arg("-c")
-                    .arg(cmd);
-                let output = tokio::time::timeout(
-                    std::time::Duration::from_secs(30),
-                    command.output(),
-                )
-                .await
-                .map_err(|_| DomainError::internal("command timed out after 30s"))?
-                .map_err(|e| DomainError::internal(format!("command exec failed: {e}")))?;
-                let stdout = String::from_utf8_lossy(&output.stdout).replace('\0', "\u{2400}");
-                let stderr = String::from_utf8_lossy(&output.stderr).replace('\0', "\u{2400}");
-                let combined = if stderr.is_empty() {
-                    stdout.clone()
-                } else {
-                    format!("{stdout}\n[stderr]\n{stderr}")
-                };
-                let exit_code = output.status.code().unwrap_or(-1);
+                let (exit_code, combined) = self
+                    .deps
+                    .local_exec
+                    .run_command(agent.id, shell, cmd, 30)
+                    .await?;
                 let val = serde_json::json!({
                     "exit_code": exit_code,
                     "output": combined,
@@ -2292,7 +2279,8 @@ impl AgentRuntimeService {
         if let Some(machines) = &compiled.definition.machine_sources {
             for ms in machines {
                 for sec_name in ms.secret_env_overlay.values().flatten() {
-                    if let Ok(Some(sec_rec)) = self
+                    // Check both project-owned and org-owned secrets!
+                    let found_rec = match self
                         .deps
                         .resources
                         .find_by_name(
@@ -2302,6 +2290,22 @@ impl AgentRuntimeService {
                             sec_name,
                         )
                         .await
+                    {
+                        Ok(Some(r)) => Some(r),
+                        _ => self
+                            .deps
+                            .resources
+                            .find_by_name(
+                                crate::secret_skill_memory_service::KIND_SECRET,
+                                Some(&agent.org_id.encode()),
+                                None,
+                                sec_name,
+                            )
+                            .await
+                            .ok()
+                            .flatten(),
+                    };
+                    if let Some(sec_rec) = found_rec
                         && let Ok(sec_id) = PublicId::parse(IdKind::Secret, &sec_rec.id)
                         && let Ok(decrypted) = self
                             .secret_skill_memory
@@ -2440,7 +2444,7 @@ impl AgentRuntimeService {
             created_at: self.deps.clock.now(),
             resolved_at: None,
         };
-        self.save_interaction(&interaction).await?;
+        self.save_interaction(agent.org_id, &interaction).await?;
         Ok(interaction)
     }
 
@@ -2516,17 +2520,21 @@ impl AgentRuntimeService {
             created_at: self.deps.clock.now(),
             resolved_at: None,
         };
-        self.save_interaction(&interaction).await?;
+        self.save_interaction(agent.org_id, &interaction).await?;
         Ok(interaction)
     }
 
-    async fn save_interaction(&self, interaction: &AgentInteraction) -> DomainResult<()> {
+    async fn save_interaction(
+        &self,
+        org_id: PublicId,
+        interaction: &AgentInteraction,
+    ) -> DomainResult<()> {
         let now = self.deps.clock.now();
         self.deps
             .resources
             .upsert(StoredResource {
                 id: interaction.id.encode(),
-                org_id: None,
+                org_id: Some(org_id.encode()),
                 project_id: Some(interaction.project_id.encode()),
                 parent_id: Some(interaction.agent_id.encode()),
                 kind: KIND_INTERACTION.to_owned(),

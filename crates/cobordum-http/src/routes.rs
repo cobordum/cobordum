@@ -250,6 +250,7 @@ pub fn build_router(app: Application) -> Router {
                 header::CONTENT_TYPE,
                 header::ACCEPT,
                 HeaderName::from_static("x-csrf-token"),
+                HeaderName::from_static("x-omnara-csrf"),
                 HeaderName::from_static("idempotency-key"),
                 HeaderName::from_static("traceparent"),
             ])
@@ -636,7 +637,7 @@ async fn auth_verify_email(
         .auth_org
         .verify_signup_and_create_user(&req.token, &req.password, &req.display_name)
         .await?;
-    Ok(session_cookie_response(tokens))
+    Ok(session_cookie_response(&app, tokens))
 }
 
 #[derive(Deserialize)]
@@ -658,21 +659,29 @@ async fn auth_login(
         )));
     }
     let tokens = app.auth_org.login(&req.email, &req.password).await?;
-    Ok(session_cookie_response(tokens))
+    Ok(session_cookie_response(&app, tokens))
 }
 
 fn session_cookie_response(
+    app: &Application,
     tokens: cobordum_app::auth_org_service::AuthSessionTokens,
-) -> impl IntoResponse {
+) -> impl IntoResponse + use<> {
+    let secure_attr = if !app.deps.config.allow_insecure_dev_defaults
+        || app.deps.config.public_url.starts_with("https://")
+    {
+        "; Secure"
+    } else {
+        ""
+    };
     let mut headers = HeaderMap::new();
     if let Ok(v) = HeaderValue::from_str(&format!(
-        "omnara_session={}; HttpOnly; SameSite=Lax; Path=/",
+        "omnara_session={}; HttpOnly; SameSite=Lax; Path=/{secure_attr}",
         tokens.session_token
     )) {
         headers.append(header::SET_COOKIE, v);
     }
     if let Ok(v) = HeaderValue::from_str(&format!(
-        "omnara_csrf={}; SameSite=Lax; Path=/",
+        "omnara_csrf={}; SameSite=Lax; Path=/{secure_attr}",
         tokens.csrf_token
     )) {
         headers.append(header::SET_COOKIE, v);
@@ -693,7 +702,11 @@ async fn auth_logout(State(app): State<Application>, headers: HeaderMap) -> impl
         .and_then(|v| v.to_str().ok())
     {
         for part in cookie_hdr.split(';') {
-            if let Some(tok) = part.trim().strip_prefix("omnara_session=") {
+            let trimmed = part.trim();
+            if let Some(tok) = trimmed
+                .strip_prefix("omnara_session=")
+                .or_else(|| trimmed.strip_prefix("__Host-omnara_session="))
+            {
                 let _ = app.auth_org.logout_session(tok.trim()).await;
             }
         }
@@ -702,6 +715,12 @@ async fn auth_logout(State(app): State<Application>, headers: HeaderMap) -> impl
     out_headers.append(
         header::SET_COOKIE,
         HeaderValue::from_static("omnara_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"),
+    );
+    out_headers.append(
+        header::SET_COOKIE,
+        HeaderValue::from_static(
+            "__Host-omnara_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+        ),
     );
     out_headers.append(
         header::SET_COOKIE,
@@ -740,14 +759,7 @@ async fn delete_me(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
 ) -> ApiResult<StatusCode> {
-    ctx.require_browser_session()?;
-    app.deps
-        .resources
-        .soft_delete(
-            cobordum_app::auth_org_service::KIND_USER,
-            &ctx.principal_id.encode(),
-        )
-        .await?;
+    app.auth_org.deactivate_me(&ctx).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -922,7 +934,17 @@ async fn list_org_agents(
         .resources
         .list(KIND_AGENT, Some(&oid.encode()), None, None, false)
         .await?;
-    Ok(Json(serde_json::json!({"agents": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    let visible: Vec<serde_json::Value> = rows
+        .into_iter()
+        .filter(|r| {
+            r.project_id
+                .as_deref()
+                .and_then(|s| PublicId::parse(IdKind::Project, s).ok())
+                .is_some_and(|pid| ctx.can_project(oid, pid, Action::AgentRead))
+        })
+        .map(|r| r.payload)
+        .collect();
+    Ok(Json(serde_json::json!({"agents": visible})))
 }
 
 async fn list_org_profiles(
@@ -937,7 +959,17 @@ async fn list_org_profiles(
         .resources
         .list(KIND_AGENT_PROFILE, Some(&oid.encode()), None, None, false)
         .await?;
-    Ok(Json(serde_json::json!({"agent_profiles": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    let visible: Vec<serde_json::Value> = rows
+        .into_iter()
+        .filter(|r| {
+            r.project_id
+                .as_deref()
+                .and_then(|s| PublicId::parse(IdKind::Project, s).ok())
+                .is_some_and(|pid| ctx.can_project(oid, pid, Action::ProjectRead))
+        })
+        .map(|r| r.payload)
+        .collect();
+    Ok(Json(serde_json::json!({"agent_profiles": visible})))
 }
 
 async fn list_org_memory_stores(
@@ -952,7 +984,17 @@ async fn list_org_memory_stores(
         .resources
         .list(KIND_MEMORY_STORE, Some(&oid.encode()), None, None, false)
         .await?;
-    Ok(Json(serde_json::json!({"memory_stores": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    let visible: Vec<serde_json::Value> = rows
+        .into_iter()
+        .filter(|r| {
+            r.project_id
+                .as_deref()
+                .and_then(|s| PublicId::parse(IdKind::Project, s).ok())
+                .is_some_and(|pid| ctx.can_project(oid, pid, Action::ProjectRead))
+        })
+        .map(|r| r.payload)
+        .collect();
+    Ok(Json(serde_json::json!({"memory_stores": visible})))
 }
 
 async fn list_org_otel_exporters(
@@ -967,7 +1009,17 @@ async fn list_org_otel_exporters(
         .resources
         .list(KIND_OTEL_EXPORTER, Some(&oid.encode()), None, None, false)
         .await?;
-    Ok(Json(serde_json::json!({"otel_exporters": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    let visible: Vec<serde_json::Value> = rows
+        .into_iter()
+        .filter(|r| {
+            r.project_id
+                .as_deref()
+                .and_then(|s| PublicId::parse(IdKind::Project, s).ok())
+                .is_some_and(|pid| ctx.can_project(oid, pid, Action::ProjectRead))
+        })
+        .map(|r| r.payload)
+        .collect();
+    Ok(Json(serde_json::json!({"otel_exporters": visible})))
 }
 
 async fn list_org_integrations(
@@ -982,7 +1034,17 @@ async fn list_org_integrations(
         .resources
         .list(KIND_INTEGRATION, Some(&oid.encode()), None, None, false)
         .await?;
-    Ok(Json(serde_json::json!({"integrations": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    let visible: Vec<serde_json::Value> = rows
+        .into_iter()
+        .filter(|r| {
+            r.project_id
+                .as_deref()
+                .and_then(|s| PublicId::parse(IdKind::Project, s).ok())
+                .is_some_and(|pid| ctx.can_project(oid, pid, Action::ProjectRead))
+        })
+        .map(|r| r.payload)
+        .collect();
+    Ok(Json(serde_json::json!({"integrations": visible})))
 }
 
 // ==================== TAMPER-EVIDENT AUDIT LOG API ====================
@@ -1200,12 +1262,14 @@ async fn set_member_project_role(
 }
 
 async fn remove_member_project_role(
+    State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
-    Path((org_id, _user_id, project_id)): Path<(String, String, String)>,
+    Path((org_id, user_id, project_id)): Path<(String, String, String)>,
 ) -> ApiResult<StatusCode> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    let uid = PublicId::parse(IdKind::User, &user_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
-    ctx.require_project(oid, pid, Action::ProjectAccessManage)?;
+    app.auth_org.remove_project_role(&ctx, oid, pid, uid).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1267,31 +1331,25 @@ async fn get_org_api_key(
     Ok(Json(serde_json::json!({"api_key": rec.payload})))
 }
 
+#[derive(Deserialize, Default)]
+struct PatchApiKeyReq {
+    name: Option<String>,
+    role: Option<OrgRole>,
+}
+
 async fn patch_org_api_key(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
     Path((org_id, key_id)): Path<(String, String)>,
-    body: Option<Json<serde_json::Value>>,
+    body: Option<Json<PatchApiKeyReq>>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
-    ctx.require_org(oid, Action::OrgManage)?;
-    let patch = body.map(|b| b.0).unwrap_or_else(|| serde_json::json!({}));
-    if patch.get("role").and_then(serde_json::Value::as_str) == Some("owner") {
-        return Err(ApiError(DomainError::validation(
-            "org API keys cannot hold the owner role",
-        )));
-    }
-    let updated = patch_scoped_resource(
-        &app,
-        KIND_ORG_API_KEY,
-        &key_id,
-        Some(&oid.encode()),
-        None,
-        None,
-        patch,
-        "API key not found",
-    )
-    .await?;
+    let kid = PublicId::parse(IdKind::OrgApiKey, &key_id)?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let updated = app
+        .auth_org
+        .update_org_api_key(&ctx, oid, kid, req.name, req.role)
+        .await?;
     Ok(Json(serde_json::json!({"api_key": updated})))
 }
 
@@ -1339,12 +1397,14 @@ async fn set_api_key_project_role(
 }
 
 async fn remove_api_key_project_role(
+    State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
-    Path((org_id, _key_id, project_id)): Path<(String, String, String)>,
+    Path((org_id, key_id, project_id)): Path<(String, String, String)>,
 ) -> ApiResult<StatusCode> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
+    let kid = PublicId::parse(IdKind::OrgApiKey, &key_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
-    ctx.require_project(oid, pid, Action::ProjectAccessManage)?;
+    app.auth_org.remove_project_role(&ctx, oid, pid, kid).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1496,7 +1556,7 @@ async fn list_org_secrets(
     Path(org_id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
-    ctx.require_org(oid, Action::OrgRead)?;
+    ctx.require_org(oid, Action::OrgSecretsList)?;
     let rows = app
         .deps
         .resources
@@ -1550,7 +1610,7 @@ async fn get_secret(
     Path((org_id, secret_id)): Path<(String, String)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
-    ctx.require_org(oid, Action::OrgRead)?;
+    ctx.require_org(oid, Action::OrgSecretsList)?;
     let rec = get_scoped_resource(
         &app,
         KIND_SECRET,
@@ -1638,7 +1698,7 @@ async fn list_secret_grants(
     Path((org_id, secret_id)): Path<(String, String)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
-    ctx.require_org(oid, Action::OrgRead)?;
+    ctx.require_org(oid, Action::OrgSecretsList)?;
     let rows = app
         .deps
         .resources
@@ -1669,7 +1729,7 @@ async fn get_secret_grant(
     Path((org_id, secret_id, grant_id)): Path<(String, String, String)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
-    ctx.require_org(oid, Action::OrgRead)?;
+    ctx.require_org(oid, Action::OrgSecretsList)?;
     let rec = get_scoped_resource(
         &app,
         KIND_SECRET_GRANT,
@@ -1920,12 +1980,30 @@ async fn list_project_skills(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::ProjectRead)?;
+    let pid_str = pid.encode();
+    let grants = app
+        .deps
+        .resources
+        .list(KIND_SKILL_GRANT, Some(&oid.encode()), Some(&pid_str), None, false)
+        .await?;
+    let granted_skill_ids: std::collections::BTreeSet<String> = grants
+        .into_iter()
+        .filter_map(|g| g.parent_id)
+        .collect();
     let rows = app
         .deps
         .resources
         .list(KIND_SKILL, Some(&oid.encode()), None, None, false)
         .await?;
-    Ok(Json(serde_json::json!({"skills": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    let visible: Vec<serde_json::Value> = rows
+        .into_iter()
+        .filter(|r| {
+            r.project_id.as_deref() == Some(pid_str.as_str())
+                || granted_skill_ids.contains(&r.id)
+        })
+        .map(|r| r.payload)
+        .collect();
+    Ok(Json(serde_json::json!({"skills": visible})))
 }
 
 // ---- Memory Stores ----
@@ -2471,6 +2549,16 @@ async fn create_model_grant(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_org(oid, Action::OrgManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_PROJECT,
+        &pid.encode(),
+        Some(&oid.encode()),
+        None,
+        None,
+        "project not found",
+    )
+    .await?;
     let gid = PublicId::new(IdKind::ProjectModelGrant);
     let now = app.deps.clock.now();
     let payload = serde_json::json!({"id": gid.encode(), "org_id": oid.encode(), "project_id": pid.encode(), "spec": body});
@@ -2847,7 +2935,6 @@ async fn launch_agent(
     Path((org_id, project_id)): Path<(String, String)>,
     Json(req): Json<LaunchAgentReq>,
 ) -> ApiResult<impl IntoResponse> {
-    let t0 = Instant::now();
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     let cid = PublicId::parse(IdKind::AgentConfig, &req.config)?;
@@ -2860,9 +2947,6 @@ async fn launch_agent(
         .agent_runtime
         .launch_agent(&ctx, oid, pid, cid, prf, req.name, req.message, req.sandbox_mode, req.sync)
         .await?;
-    app.deps
-        .metrics
-        .record_http_request("POST", "/agents", 201, t0.elapsed().as_secs_f64());
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({"agent": agent, "turn_summary": summary})),
@@ -3287,10 +3371,20 @@ async fn list_project_interactions(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::AgentRead)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_PROJECT,
+        &pid.encode(),
+        Some(&oid.encode()),
+        None,
+        None,
+        "project not found",
+    )
+    .await?;
     let rows = app
         .deps
         .resources
-        .list(KIND_INTERACTION, None, Some(&pid.encode()), None, false)
+        .list(KIND_INTERACTION, Some(&oid.encode()), Some(&pid.encode()), None, false)
         .await?;
     Ok(Json(serde_json::json!({"interactions": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
 }
@@ -3302,11 +3396,12 @@ async fn list_agent_interactions(
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
-    ctx.require_project(oid, pid, Action::AgentRead)?;
+    let aid = PublicId::parse(IdKind::Agent, &agent_id)?;
+    let _ = app.agent_runtime.get_agent(&ctx, oid, pid, aid).await?;
     let rows = app
         .deps
         .resources
-        .list(KIND_INTERACTION, None, Some(&pid.encode()), Some(&agent_id), false)
+        .list(KIND_INTERACTION, Some(&oid.encode()), Some(&pid.encode()), Some(&agent_id), false)
         .await?;
     Ok(Json(serde_json::json!({"interactions": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
 }
@@ -3549,12 +3644,31 @@ async fn list_project_machines(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::ProjectRead)?;
+    let grants = app
+        .deps
+        .resources
+        .list(KIND_MACHINE_GRANT, Some(&oid.encode()), Some(&pid.encode()), None, false)
+        .await?;
+    let granted_ids: std::collections::BTreeSet<String> = grants
+        .into_iter()
+        .filter_map(|g| {
+            g.payload
+                .pointer("/spec/machine_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
     let rows = app
         .deps
         .resources
         .list(KIND_MACHINE, Some(&oid.encode()), None, None, false)
         .await?;
-    Ok(Json(serde_json::json!({"machines": rows.into_iter().map(|r| r.payload).collect::<Vec<_>>()})))
+    let visible: Vec<serde_json::Value> = rows
+        .into_iter()
+        .filter(|r| granted_ids.contains(&r.id))
+        .map(|r| r.payload)
+        .collect();
+    Ok(Json(serde_json::json!({"machines": visible})))
 }
 
 async fn list_machine_grants(
@@ -3582,6 +3696,28 @@ async fn create_machine_grant(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_org(oid, Action::OrgManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_PROJECT,
+        &pid.encode(),
+        Some(&oid.encode()),
+        None,
+        None,
+        "project not found",
+    )
+    .await?;
+    if let Some(mid) = body.get("machine_id").and_then(serde_json::Value::as_str) {
+        let _ = get_scoped_resource(
+            &app,
+            KIND_MACHINE,
+            mid,
+            Some(&oid.encode()),
+            None,
+            None,
+            "machine not found",
+        )
+        .await?;
+    }
     let gid = PublicId::new(IdKind::ProjectMachineGrant);
     let now = app.deps.clock.now();
     let payload = serde_json::json!({"id": gid.encode(), "org_id": oid.encode(), "project_id": pid.encode(), "spec": body});
@@ -3793,6 +3929,28 @@ async fn create_pool_grant(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_org(oid, Action::OrgManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_PROJECT,
+        &pid.encode(),
+        Some(&oid.encode()),
+        None,
+        None,
+        "project not found",
+    )
+    .await?;
+    if let Some(pool_id) = body.get("machine_pool_id").and_then(serde_json::Value::as_str) {
+        let _ = get_scoped_resource(
+            &app,
+            KIND_MACHINE_POOL,
+            pool_id,
+            Some(&oid.encode()),
+            None,
+            None,
+            "machine pool not found",
+        )
+        .await?;
+    }
     let gid = PublicId::new(IdKind::ProjectMachinePoolGrant);
     let now = app.deps.clock.now();
     let payload = serde_json::json!({"id": gid.encode(), "org_id": oid.encode(), "project_id": pid.encode(), "spec": body});
@@ -5002,6 +5160,14 @@ async fn discord_interactions_webhook(
             .get("x-signature-timestamp")
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| DomainError::unauthorized("missing X-Signature-Timestamp"))?;
+        let ts_secs: i64 = ts
+            .parse()
+            .map_err(|_| DomainError::unauthorized("invalid X-Signature-Timestamp"))?;
+        if (app.deps.clock.now().timestamp() - ts_secs).abs() > 300 {
+            return Err(ApiError(DomainError::unauthorized(
+                "Discord webhook timestamp skew exceeded 5 minutes",
+            )));
+        }
         let pk_bytes: [u8; 32] = hex::decode(&pub_hex)
             .ok()
             .and_then(|b| b.try_into().ok())
@@ -5153,6 +5319,16 @@ async fn run_eval_suite(
     ctx.require_project(oid, pid, Action::AgentOperate)?;
     let sid = Uuid::parse_str(&suite_id)
         .map_err(|_| ApiError(DomainError::validation("invalid eval suite UUID")))?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_EVAL_SUITE,
+        &sid.to_string(),
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "eval suite not found",
+    )
+    .await?;
     let req = body.map(|b| b.0).unwrap_or_default();
     let override_cid = req
         .override_config_id
@@ -5220,6 +5396,16 @@ async fn run_learning_cycle(
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
     ctx.require_project(oid, pid, Action::ProjectManage)?;
+    let _ = get_scoped_resource(
+        &app,
+        KIND_EVAL_SUITE,
+        &req.eval_suite_id.to_string(),
+        Some(&oid.encode()),
+        Some(&pid.encode()),
+        None,
+        "eval suite not found",
+    )
+    .await?;
     let cycle = app
         .eval_learning
         .run_recursive_learning_cycle(&ctx, req.eval_suite_id, req.policy, req.sandbox_mode)

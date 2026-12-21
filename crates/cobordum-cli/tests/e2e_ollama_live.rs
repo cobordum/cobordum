@@ -13,7 +13,7 @@ use cobordum_adapters::crypto_pqc::{
     Aes256GcmEnvelopeCrypto, Argon2idPasswordHasher, HybridPqcKem, HybridPqcSigner,
 };
 use cobordum_adapters::event_bus::InMemoryEventBus;
-use cobordum_adapters::machine_providers::UnifiedMachinePoolProvider;
+use cobordum_adapters::machine_providers::{TokioLocalExecAdapter, UnifiedMachinePoolProvider};
 use cobordum_adapters::mcp_client::{InMemoryMcpRegistry, StreamableHttpMcpClient};
 use cobordum_adapters::model_providers::ReqwestModelProvider;
 use cobordum_adapters::observability::{
@@ -92,6 +92,7 @@ async fn boot_live_server(sandbox_mode: SandboxIsolationMode) -> (SocketAddr, Ap
         password_hasher: Arc::new(Argon2idPasswordHasher),
         model_provider: Arc::new(ReqwestModelProvider::new(ssrf.clone()).unwrap()),
         machine_provider: Arc::new(UnifiedMachinePoolProvider::new(ssrf.clone()).unwrap()),
+        local_exec: Arc::new(TokioLocalExecAdapter),
         mcp_client: Arc::new(StreamableHttpMcpClient::new(ssrf.clone()).unwrap()),
         mcp_registry: Arc::new(InMemoryMcpRegistry::with_defaults()),
         web_access: Arc::new(HttpWebAccessAdapter::new(ssrf, None).unwrap()),

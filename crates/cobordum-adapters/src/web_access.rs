@@ -25,11 +25,11 @@ pub struct HttpWebAccessAdapter {
 
 impl HttpWebAccessAdapter {
     pub fn new(ssrf: SsrfPolicy, exa_api_key: Option<String>) -> DomainResult<Self> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("omnara-agent/1.0")
-            .build()
-            .map_err(|e| DomainError::internal(e.to_string()))?;
+        let client = crate::ssrf_http::build_ssrf_safe_client(
+            ssrf.clone(),
+            Duration::from_secs(30),
+            "omnara-agent/1.0",
+        )?;
         Ok(Self {
             client,
             ssrf,

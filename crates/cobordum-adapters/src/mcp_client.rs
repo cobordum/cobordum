@@ -14,12 +14,11 @@ pub struct StreamableHttpMcpClient {
 
 impl StreamableHttpMcpClient {
     pub fn new(ssrf: SsrfPolicy) -> DomainResult<Self> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
-            .user_agent("cobordum-mcp-client/1.0")
-            .build()
-            .map_err(|e| DomainError::internal(e.to_string()))?;
+        let client = crate::ssrf_http::build_ssrf_safe_client(
+            ssrf.clone(),
+            Duration::from_secs(30),
+            "cobordum-mcp-client/1.0",
+        )?;
         Ok(Self { client, ssrf })
     }
 
@@ -52,9 +51,8 @@ impl StreamableHttpMcpClient {
             .await
             .map_err(|e| DomainError::new(ErrorCode::UpstreamUnavailable, e.to_string()))?;
         let status = resp.status();
-        let val: serde_json::Value = resp
-            .json()
-            .await
+        let bytes = crate::ssrf_http::read_bounded_response(resp, 5 * 1024 * 1024).await?;
+        let val: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|e| DomainError::new(ErrorCode::UpstreamUnavailable, e.to_string()))?;
         if !status.is_success() {
             return Err(DomainError::new(

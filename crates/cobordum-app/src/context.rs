@@ -4,7 +4,7 @@ use cobordum_domain::ssrf::SsrfPolicy;
 use cobordum_ports::clock::{ClockPort, IdGeneratorPort};
 use cobordum_ports::crypto::{PasswordHasherPort, PqcKemPort, PqcSignerPort, SecretEnvelopePort};
 use cobordum_ports::event_bus::EventBusPort;
-use cobordum_ports::machine_provider::MachinePoolProviderPort;
+use cobordum_ports::machine_provider::{LocalExecPort, MachinePoolProviderPort};
 use cobordum_ports::mcp::{McpClientPort, McpRegistryPort};
 use cobordum_ports::model_provider::ModelProviderPort;
 use cobordum_ports::observability::{
@@ -79,6 +79,7 @@ pub struct AppDeps {
     pub password_hasher: Arc<dyn PasswordHasherPort>,
     pub model_provider: Arc<dyn ModelProviderPort>,
     pub machine_provider: Arc<dyn MachinePoolProviderPort>,
+    pub local_exec: Arc<dyn LocalExecPort>,
     pub mcp_client: Arc<dyn McpClientPort>,
     pub mcp_registry: Arc<dyn McpRegistryPort>,
     pub web_access: Arc<dyn WebAccessPort>,

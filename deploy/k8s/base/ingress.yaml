@@ -9,13 +9,55 @@ metadata:
     nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
     nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
     nginx.ingress.kubernetes.io/proxy-body-size: "48m"
+    # Block public exposure of Prometheus /metrics (scraped internally via ServiceMonitor only)
+    nginx.ingress.kubernetes.io/server-snippet: |
+      location = /metrics { deny all; return 404; }
 spec:
+  tls:
+    - hosts:
+        - agents.example.com
+      secretName: cobordum-tls
   rules:
     - host: agents.example.com
       http:
         paths:
-          - path: /
+          - path: /api
             pathType: Prefix
+            backend:
+              service:
+                name: cobordum-api
+                port:
+                  number: 80
+          - path: /mcp
+            pathType: Prefix
+            backend:
+              service:
+                name: cobordum-api
+                port:
+                  number: 80
+          - path: /.well-known
+            pathType: Prefix
+            backend:
+              service:
+                name: cobordum-api
+                port:
+                  number: 80
+          - path: /install
+            pathType: Prefix
+            backend:
+              service:
+                name: cobordum-api
+                port:
+                  number: 80
+          - path: /healthz
+            pathType: Exact
+            backend:
+              service:
+                name: cobordum-api
+                port:
+                  number: 80
+          - path: /readyz
+            pathType: Exact
             backend:
               service:
                 name: cobordum-api
