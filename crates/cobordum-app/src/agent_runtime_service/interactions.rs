@@ -584,6 +584,13 @@ impl AgentRuntimeService {
             return Ok(false);
         }
         let mut tc: ToolCallRecord = decode(row.clone())?;
+        // An approved tool runs without a lease and may still be waiting.
+        let limit =
+            chrono::Duration::from_std(execution_grants::declared_time(&tc.name, &tc.input))
+                .map_err(|e| DomainError::internal(e.to_string()))?;
+        if self.deps.clock.now() - row.updated_at <= limit {
+            return Ok(false);
+        }
         let agent = self.get_agent_internal(tc.agent_id).await?;
         self.finish_tool(
             &agent,

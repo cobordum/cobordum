@@ -227,7 +227,7 @@ stateDiagram-v2
 ```
 
 - `ToolCallState::Completed` is **strictly absorbing** (`can_transition_to` returns `false` for every target state).
-- Maintenance marks a `Running` tool as failed when its row is more than 30 minutes old and the agent has no active runtime lock. It records `INTERRUPTED_TOOL_MESSAGE` to indicate that the external outcome is unknown. A stale tool never returns to the ready queue.
+- Maintenance marks a `Running` tool as failed when its row is more than 30 minutes old, the time limit that the call asked for has passed and the agent has no active runtime lock. It records `INTERRUPTED_TOOL_MESSAGE` to indicate that the external outcome is unknown. A stale tool never returns to the ready queue.
 - Maintenance closes an active agent's `Running` turn once no runtime lock covers it, usually within about 90 seconds of a worker crash. It takes the lease first, so it cannot race a live worker. Open calls and interactions are canceled, the agent becomes `Idle` and queued input can run. The cycle report counts these turns in `closed_abandoned_turns`.
 - [The execution model](./formal-verification-and-evidence.md) checks selection priorities and state transitions. [The grant model](../../review/formal/execution_grants.smt2) separately checks single claims and atomic publication under transactional assumptions. Neither model proves delivery of an external effect.
 

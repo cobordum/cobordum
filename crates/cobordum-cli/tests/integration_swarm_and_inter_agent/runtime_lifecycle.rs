@@ -1502,6 +1502,13 @@ async fn stale_running_tool_finishes_once_after_lease_release() {
     row.state = Some("running".to_owned());
     row.payload["state"] = json!("running");
     row.updated_at -= Duration::from_secs(31 * 60);
+    // An approved watch may take an hour and holds no lease.
+    let mut watch = row.clone();
+    watch.payload["name"] = json!("watch_process");
+    watch.payload["input"] = json!({"timeout_seconds":3600});
+    app.deps.resources.upsert(watch).await.unwrap();
+    app.platform.run_maintenance_cycle().await.unwrap();
+    assert_eq!(tool(&app, id).await.state, ToolCallState::Running);
     app.deps.resources.upsert(row).await.unwrap();
     let lease = app
         .deps

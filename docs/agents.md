@@ -320,7 +320,7 @@ curl -sS -X POST \
 
 The same resolution endpoint answers structured `ask_question` interactions (one `InteractionAnswer` per question in positional order). For a blueprint gate with `destination.open_factory_run_id`, use [Open Factory resume](./open-factory-spec.md) instead.
 
-The request returns after an approved platform tool finishes. Once accepted, the answer takes effect even if the client disconnects, and the tool keeps running in the API process. Sending the same answer again returns the saved resolution without running the tool twice. A graceful shutdown allows up to 20 seconds for approved tools to finish. If the process stops first, maintenance reports the call as interrupted after 30 minutes.
+The request returns after an approved platform tool finishes. Once accepted, the answer takes effect even if the client disconnects, and the tool keeps running in the API process. Sending the same answer again returns the saved resolution without running the tool twice. A graceful shutdown allows up to 20 seconds for approved tools to finish. If the process stops first, maintenance reports the call as interrupted after 30 minutes, or after the time that a `watch_process` call asked for if that is longer.
 
 The project lists contain open interactions and unfinished calls across active agents. Use the agent lists to inspect history, with `include_subagents=true` to include descendants at every depth. Read the rows in `data` and pass `next_cursor` back as `cursor` with the same filters until it is null.
 

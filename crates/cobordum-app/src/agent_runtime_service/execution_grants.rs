@@ -24,6 +24,22 @@ pub(super) struct ReceiptRecord {
     spill: Option<tool_outputs::PendingArtifact>,
 }
 
+/// The time limit a tool call asks for, plus a margin to publish.
+pub(super) fn declared_time(tool_name: &str, arguments: &serde_json::Value) -> Duration {
+    let seconds = |default| {
+        arguments
+            .get("timeout_seconds")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(default)
+    };
+    let declared = match tool_name {
+        "web_fetch" => seconds(30).min(120),
+        "watch_process" => seconds(0).min(3_600),
+        _ => 30,
+    };
+    Duration::from_secs(declared + 30)
+}
+
 /// How long Zone A waits for a receipt.
 struct ReceiptWait {
     deadline: Instant,
@@ -48,19 +64,7 @@ impl ReceiptWait {
         if std::mem::replace(&mut self.claimed, true) {
             return;
         }
-        let seconds = |default| {
-            intent
-                .arguments
-                .get("timeout_seconds")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(default)
-        };
-        let declared = match intent.tool_name.as_str() {
-            "web_fetch" => seconds(30).min(120),
-            "watch_process" => seconds(0).min(3_600),
-            _ => 30,
-        };
-        self.deadline = now + Duration::from_secs(declared + 30);
+        self.deadline = now + declared_time(&intent.tool_name, &intent.arguments);
     }
 
     /// A grant that could not be recalled was claimed or finished after the
