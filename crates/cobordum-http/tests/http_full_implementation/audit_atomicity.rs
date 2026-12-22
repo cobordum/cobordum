@@ -106,6 +106,10 @@ async fn account_and_access_changes_roll_back_without_their_audit_entry() {
         .await;
     let (org, project) = (org.id, project.id);
     let ctx = f.context(owner).await;
+    f.check("project.created", async || {
+        auth.create_project(&ctx, org, "Second").await
+    })
+    .await;
     f.check("project.renamed", async || {
         auth.rename_project(&ctx, org, project, "Renamed").await
     })
