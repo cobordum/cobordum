@@ -106,7 +106,9 @@ Unlike `cobordum`, these top-level `cobordum-daemon` CLI flags are **not** globa
 | `--state-dir <DIR>` | `COBORDUM_DAEMON_STATE_DIR` | `~/.cobordum-daemon` | `0o700` directory holding `config.json` (`0o600`), `daemon.lock`, PID file, IPC socket, and `skills/` cache. |
 | `--ipc-socket <PATH>` | `COBORDUM_DAEMON_IPC_SOCK` | `<state-dir>/daemon.sock` | Local Unix domain socket path for `cobordum-daemon call`. |
 | `--broker-pubkey-json <JSON\|@PATH>` | `COBORDUM_BROKER_PUBKEY_JSON` | *(fetched/optional)* | Control-plane PQC public key JSON string or `@/path/to/pubkeys.json`. |
-| `--require-pqc-grants` | `COBORDUM_REQUIRE_PQC_GRANTS` | `false` | Require cryptographically verified `Ed25519+ML-DSA-65` `ExecutionGrant` + `ExecutionIntent` on every `ProcessOffer`. |
+| `--require-pqc-grants[=<BOOL>]` | `COBORDUM_REQUIRE_PQC_GRANTS` | `false` | Require cryptographically verified `Ed25519+ML-DSA-65` `ExecutionGrant` + `ExecutionIntent` on every `ProcessOffer`. |
+
+`install` and `start` take omitted settings from an existing `config.json`. To turn off an installed grant requirement, pass `--require-pqc-grants=false`.
 
 ### All 7 `cobordum-daemon` Subcommands
 
@@ -254,7 +256,7 @@ For version `2026-07-28`, include the [request metadata](https://modelcontextpro
 
 Version `2025-11-25` uses the [legacy handshake](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle). Send `initialize`, then `notifications/initialized` without an ID. The notification receives HTTP 202 and an empty body. Existing management scripts may omit the MCP headers if they also omit the modern routing metadata. A partial set of modern headers is rejected.
 
-The outbound client handles a single completed result. It cannot answer multi-round input requests or forward optional `x-mcp-header` tool parameters. Discovery can probe the legacy protocol. A tool call only switches protocols after a matching method or supported-version rejection. A timeout or bare HTTP error leaves the remote outcome unknown. Check the target service before retrying.
+The outbound client handles a single completed result. It cannot answer multi-round input requests or forward optional `x-mcp-header` tool parameters. Discovery can probe the legacy protocol. The client remembers the version of each endpoint. If it is unknown, a tool call starts with the same read-only probe. After that, a call only switches protocols after a matching method or supported-version rejection. A timeout or bare HTTP error leaves the remote outcome unknown. Check the target service before retrying.
 
 ### Management tools
 
