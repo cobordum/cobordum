@@ -78,6 +78,7 @@ use cobordum_ports::storage::AuditLogPort as _;
 use cobordum_ports::web_access::{WebAccessPort, WebFetchResult, WebSearchHit};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -1574,31 +1575,46 @@ async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
 }
 
 async fn shutdown_signal() {
-    let (name, _) = stop_signal().await;
+    let (name, _) = stop_signal(false).await;
     tracing::info!("received {name}, draining gracefully");
 }
 
 /// The first stop signal and the exit code that shells use for it.
-async fn stop_signal() -> (&'static str, u8) {
+/// With `hangup`, closing the terminal counts too.
+async fn stop_signal(hangup: bool) -> (&'static str, u8) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
     #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
-        } else {
-            std::future::pending::<()>().await;
+    let received = |kind| async move {
+        match tokio::signal::unix::signal(kind) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending().await,
         }
     };
+    #[cfg(unix)]
+    let (terminate, closed) = {
+        use tokio::signal::unix::SignalKind;
+        let closed = async move {
+            if !hangup {
+                std::future::pending::<()>().await;
+            }
+            received(SignalKind::hangup()).await;
+        };
+        (received(SignalKind::terminate()), closed)
+    };
     #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+    let (terminate, closed) = {
+        let _ = hangup;
+        (std::future::pending::<()>(), std::future::pending::<()>())
+    };
 
     tokio::select! {
         _ = ctrl_c => ("SIGINT", 130),
         _ = terminate => ("SIGTERM", 143),
+        _ = closed => ("SIGHUP", 129),
     }
 }
 
@@ -1616,9 +1632,12 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         if !local_work {
             return run_command(&cli).await;
         }
+        // `nohup` leaves neither stream on the terminal. Its command must
+        // survive the end of the session.
+        let on_terminal = std::io::stdout().is_terminal() || std::io::stderr().is_terminal();
         tokio::select! {
             result = run_command(&cli) => result,
-            (_, code) = stop_signal() => Ok(ExitCode::from(code)),
+            (_, code) = stop_signal(on_terminal) => Ok(ExitCode::from(code)),
         }
     });
     // Commands on this host run in their own process groups, which a terminal
