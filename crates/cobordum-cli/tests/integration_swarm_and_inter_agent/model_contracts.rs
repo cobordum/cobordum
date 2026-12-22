@@ -1232,7 +1232,7 @@ async fn a_judge_gets_the_window_it_needs_and_metrics_separate_models_from_tools
     let run = run.unwrap();
     assert!(run.passed, "{run:?}");
     // A judge keeps the agent's window unless its request needs more.
-    let mut windows = windows.lock().unwrap().clone();
+    let mut windows = std::mem::take(&mut *windows.lock().unwrap());
     windows.sort();
     let expected = [(true, Some(8192)), (true, Some(100_000))];
     assert_eq!(windows[4..], expected);
@@ -1246,6 +1246,59 @@ async fn a_judge_gets_the_window_it_needs_and_metrics_separate_models_from_tools
         line.starts_with("cobordum_model_call_duration_seconds_bucket")
             && line.contains("le=\"600\"")
     }));
+}
+
+/// Without the agent's window, Ollama would choose one and cut the request.
+#[tokio::test]
+async fn a_judge_without_a_granted_window_never_drops_the_agents_own() {
+    let windows = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = windows.clone();
+    let (_, app) = build_app_with_mock(SandboxIsolationMode::Direct, move |req| {
+        let window = req.options.context_window_tokens;
+        seen.lock().unwrap().push(window);
+        if req.system_instruction != "test" {
+            text_resp(r#"{"score_pct":100,"reason":"fine"}"#)
+        } else if format!("{:?}", req.messages).contains("at length") {
+            text_resp(&"sunny ".repeat(5000))
+        } else {
+            text_resp("sunny")
+        }
+    })
+    .await;
+    let (ctx, _, org, project) = setup_user_org_project(&app).await;
+    let config = app
+        .agent_runtime
+        .create_agent_config(
+            &ctx,
+            org,
+            project,
+            "instruction: test\nmodel: {provider_config: local-ollama, name: mock-model, context_window_tokens: 8192}",
+            ConfigSourceFormat::Yaml,
+        )
+        .await
+        .unwrap();
+    let mut long = rubric_case();
+    long.case_id = "long".into();
+    long.input_message = "predict at length".into();
+    let evals = &app.eval_learning;
+    let suite = evals
+        .create_eval_suite(
+            &ctx,
+            org,
+            project,
+            "judged".into(),
+            String::new(),
+            config.id,
+            vec![rubric_case(), long],
+            100,
+        )
+        .await
+        .unwrap();
+    let run = evals.run_eval_suite(&ctx, suite.id, None, None).await;
+    assert!(run.unwrap().case_results[0].passed);
+    let windows = windows.lock().unwrap();
+    assert!(windows.len() >= 3);
+    assert!(windows.iter().all(|window| *window == Some(8192)));
 }
 
 async fn check_untrusted_lessons(reflection: &'static str) {

@@ -298,14 +298,16 @@ impl AgentRuntimeService {
         req.messages = vec![ModelChatMessage::User { content }];
         req.max_output_tokens = Some(limit);
         let granted = selected.limits.context_window_tokens;
-        selected.apply_options(&mut req, agent_id, None, granted);
+        selected.apply_options(&mut req, agent_id, None, granted.or(context));
         req.reasoning_effort
             .clone_from(&selected.limits.options.default_reasoning_effort);
         let input = estimate_request_tokens(&req)?;
         let output = selected.request_budget(&req, 0)?.fit(input)?;
         // Ollama reloads a model whose window changes. Keep the agent's own
         // unless this request needs more of what was granted.
-        if let Some(own) = context.filter(|own| granted.is_none_or(|most| *own < most)) {
+        if let (Some(own), Some(most)) = (context, granted)
+            && own < most
+        {
             req.options.context_window_tokens = Some(own);
             if selected.request_budget(&req, 0)?.fit(input).ok() != Some(output) {
                 req.options.context_window_tokens = granted;
