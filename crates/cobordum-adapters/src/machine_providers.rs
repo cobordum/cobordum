@@ -426,7 +426,7 @@ impl UnifiedMachinePoolProvider {
         candidate.map_or(ProviderRuntimeState::Unknown, map_runtime_state_str)
     }
 
-    fn build_provision_payload(req: &ProvisionRequest) -> serde_json::Value {
+    fn build_provision_payload(req: &ProvisionRequest) -> DomainResult<serde_json::Value> {
         let env_map = Self::build_env_map(req);
         let cfg = &req.provider_config;
         let image = cfg
@@ -434,7 +434,7 @@ impl UnifiedMachinePoolProvider {
             .and_then(serde_json::Value::as_str)
             .unwrap_or("ghcr.io/cobordum/sandbox:latest");
 
-        match req.provider {
+        Ok(match req.provider {
             SandboxProviderKind::Docker => serde_json::json!({
                 "Image": image,
                 "Env": Self::build_env_list(req),
@@ -529,13 +529,10 @@ impl UnifiedMachinePoolProvider {
                 "env": env_map,
             }),
             SandboxProviderKind::Agent37 => {
+                let (cpu, memory_gb) = agent37_shape(req.cpu, req.memory_mb)?;
                 let mut body = serde_json::json!({
                     "name": req.allocation_name,
-                    "resources": {
-                        "cpu": req.cpu,
-                        // In whole GB.
-                        "memory": req.memory_mb.div_ceil(1024),
-                    },
+                    "resources": { "cpu": cpu, "memory": memory_gb },
                     "env": env_map,
                     "metadata": { "machine_id": req.machine_id.to_string() },
                 });
@@ -548,10 +545,14 @@ impl UnifiedMachinePoolProvider {
             SandboxProviderKind::Superserve => {
                 let mut body = serde_json::json!({
                     "name": req.allocation_name,
-                    "vcpu": req.cpu,
-                    "memory_mib": req.memory_mb,
                     "env_vars": env_map,
-                    "metadata": { "machine_id": req.machine_id.to_string() },
+                    // The template sets the size. A request with a size fails
+                    // for every template that does not declare a range.
+                    "metadata": {
+                        "machine_id": req.machine_id.to_string(),
+                        "cpu": req.cpu.to_string(),
+                        "memory_mb": req.memory_mb.to_string(),
+                    },
                 });
                 if let Some(template) = cfg.get("image") {
                     body["from_template"] = template.clone();
@@ -573,7 +574,7 @@ impl UnifiedMachinePoolProvider {
                     "installation_id": req.installation_id.to_string(),
                 },
             }),
-        }
+        })
     }
 
     fn extract_provision_outcome(
@@ -639,6 +640,15 @@ impl UnifiedMachinePoolProvider {
             sandbox_url,
         })
     }
+}
+
+/// The smallest size on Agent37's list that fits, in cores and GB. It refuses
+/// every other size.
+fn agent37_shape(cpu: u32, memory_mb: u32) -> DomainResult<(u32, u32)> {
+    [(2, 4), (4, 8), (4, 16), (4, 32)]
+        .into_iter()
+        .find(|&(cores, gb)| cpu <= cores && memory_mb <= gb * 1024)
+        .ok_or_else(|| DomainError::validation("Agent37 offers at most 4 CPUs and 32 GB of memory"))
 }
 
 /// The longest lifetime that every E2B plan accepts.
@@ -716,7 +726,7 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
             .validate_endpoint_url(&create_url, "machine_pool_provider")?;
         let client = self.client_for_url(&parsed_create)?;
 
-        let payload = Self::build_provision_payload(&req);
+        let payload = Self::build_provision_payload(&req)?;
         let mut builder = client.post(parsed_create.as_str()).json(&payload);
         if req.provider == SandboxProviderKind::Docker {
             builder = builder.query(&[("name", req.allocation_name.as_str())]);
@@ -1404,7 +1414,7 @@ mod tests {
             let sent: serde_json::Value = sent[0].body_json().unwrap();
             let (env, size) = match kind {
                 SandboxProviderKind::Agent37 => {
-                    let size = serde_json::json!({"cpu": 2, "memory": 2});
+                    let size = serde_json::json!({"cpu": 2, "memory": 4});
                     assert_eq!(sent["template"], "alpine:latest");
                     (&sent["env"], sent["resources"] == size)
                 }
@@ -1414,13 +1424,28 @@ mod tests {
                 }
                 _ => {
                     assert_eq!(sent["from_template"], "alpine:latest");
-                    let size = sent["vcpu"] == 2 && sent["memory_mib"] == 1536;
+                    let size = sent.get("vcpu").is_none() && sent.get("memory_mib").is_none();
                     (&sent["env_vars"], size)
                 }
             };
             assert!(size, "{sent}");
             assert_eq!(env["COBORDUM_MACHINE_TOKEN"], "cbdm_test_token_123");
         }
+    }
+
+    #[test]
+    fn agent37_gets_the_smallest_listed_size_that_fits() {
+        for (cpu, memory_mb, shape) in [
+            (1, 512, (2, 4)),
+            (2, 4096, (2, 4)),
+            (2, 4097, (4, 8)),
+            (3, 1024, (4, 8)),
+            (4, 32_768, (4, 32)),
+        ] {
+            assert_eq!(agent37_shape(cpu, memory_mb).unwrap(), shape);
+        }
+        assert!(agent37_shape(5, 1024).is_err());
+        assert!(agent37_shape(2, 32_769).is_err());
     }
 
     #[tokio::test]
