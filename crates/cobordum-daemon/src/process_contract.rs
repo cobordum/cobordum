@@ -481,14 +481,16 @@ async fn worker_process_reaches_a_daemon_connected_to_another_process() {
             "{started:?}"
         );
         let id = worker.process("running").await["id"].clone();
+        // Larger than a sealed token may be, like every signed grant.
+        let word = "relayed".repeat(2_000);
         let write = worker
             .call(
                 "write_process",
-                json!({"process_id": id, "data": "relayed\n"}),
+                json!({"process_id": id, "data": format!("{word}\n")}),
             )
             .await;
         assert_eq!(write.outcome, Some(ToolCallOutcome::Succeeded), "{write:?}");
-        assert_eq!(worker.process("exited").await["output_buffer"], "relayed");
+        assert_eq!(worker.process("exited").await["output_buffer"], json!(word));
         worker.call("run_command", run).await;
         let id = worker.process("running").await["id"].clone();
         let stop = worker
@@ -1008,6 +1010,46 @@ async fn pool_quota_and_cleanup_apply_to_confirmed_resources_only() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn maintenance_leaves_a_deletion_in_progress_to_its_caller() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (f, _) = fixture(SandboxIsolationMode::Direct, tmp.path()).await;
+    let provider = MockServer::start().await;
+    let (pool, _) = pool_fixture(&f, &provider, SandboxProviderKind::E2b).await;
+    Mock::given(method("POST"))
+        .and(path("/sandboxes"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"sandboxID":"slow-1"})))
+        .mount(&provider)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(204).set_delay(Duration::from_millis(500)))
+        .expect(1)
+        .mount(&provider)
+        .await;
+    f.call("create_machine", json!({"machine_pool_id":pool}))
+        .await;
+    let rows = f
+        .app
+        .deps
+        .resources
+        .list(KIND_MACHINE, None, None, Some(&pool.encode()), false)
+        .await
+        .unwrap();
+    let machine = PublicId::parse(IdKind::Machine, &rows[0].id).unwrap();
+    let maintain = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        f.app.platform.run_maintenance_cycle().await.unwrap();
+    };
+    let (deleted, ()) = tokio::join!(
+        f.app
+            .platform
+            .delete_machine(&f.ctx, f.agent.org_id, machine),
+        maintain
+    );
+    deleted.unwrap();
+    provider.verify().await;
 }
 
 #[tokio::test]

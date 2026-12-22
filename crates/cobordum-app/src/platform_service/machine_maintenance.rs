@@ -92,6 +92,7 @@ impl PlatformService {
         let mut deleted = 0;
         while let Some(row) = rows.next().await? {
             if let Some(machine) = scoped_machine(&row)
+                && !deletion_in_flight(&machine, now)
                 && finish_machine_deletion(
                     &self.deps,
                     &self.secret_skill_memory,
@@ -333,6 +334,19 @@ async fn withdraw_machine_access(
     }
     daemon_runtime::live_processes(tx, machine, Some(now)).await?;
     Ok(())
+}
+
+/// Longer than a provider request may take.
+const DELETE_ATTEMPT_SECONDS: i64 = 60;
+
+/// A caller is still waiting for its own provider request. Competing with it
+/// would report a failed deletion to that caller although the resource is gone.
+fn deletion_in_flight(machine: &Machine, now: DateTime<Utc>) -> bool {
+    let lifecycle = &machine.lifecycle;
+    machine.status == MachineStatus::Deleting
+        && !lifecycle.delete_failed
+        && (lifecycle.delete_attempts > 0 || lifecycle.reason == "requested")
+        && now - machine.updated_at < chrono::Duration::seconds(DELETE_ATTEMPT_SECONDS)
 }
 
 async fn finish_machine_deletion(

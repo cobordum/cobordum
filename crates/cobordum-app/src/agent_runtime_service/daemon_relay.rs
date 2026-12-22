@@ -8,10 +8,12 @@
 use super::*;
 use crate::platform_service::{KIND_DAEMON_RUNTIME, active_runtime};
 use cobordum_domain::machine::DAEMON_MAX_MESSAGE_BYTES;
+use cobordum_domain::secret::{SecretEnvelopeAad, SecretKind};
 use serde_json::json;
 
 pub const KIND_DAEMON_DISPATCH: &str = "daemon_dispatch";
 
+const MESSAGE: &str = "message";
 const CLAIM_WAIT: Duration = Duration::from_secs(5);
 /// Repeat the wakeup, since a notification can be lost while a listener reconnects.
 const WAKE_INTERVAL: Duration = Duration::from_secs(1);
@@ -26,9 +28,18 @@ fn unavailable() -> DomainError {
     )
 }
 
-/// Offers can carry secret environment values and standard input.
-fn purpose(runtime: &str, id: &str) -> String {
-    format!("daemon-dispatch-v1:{runtime}:{id}")
+/// Offers can carry secret environment values and standard input. Bind the
+/// ciphertext to its row and session, so it cannot be replayed in another.
+fn sealing_context(runtime: &str, id: &str) -> SecretEnvelopeAad {
+    SecretEnvelopeAad {
+        schema_version: 1,
+        org_id: KIND_DAEMON_DISPATCH.into(),
+        secret_id: id.into(),
+        version_id: runtime.into(),
+        version_number: 1,
+        kind: SecretKind::Generic,
+        payload_keys: vec![MESSAGE.into()],
+    }
 }
 
 impl AgentRuntimeService {
@@ -74,17 +85,18 @@ impl AgentRuntimeService {
         let payload = if let DaemonWsMessage::ProcessTerminate { process_id } = &msg {
             json!({"stop": process_id})
         } else {
-            let raw = serde_json::to_vec(&msg).map_err(|e| DomainError::internal(e.to_string()))?;
+            let raw =
+                serde_json::to_string(&msg).map_err(|e| DomainError::internal(e.to_string()))?;
             if raw.len() > DAEMON_MAX_MESSAGE_BYTES {
                 return Err(DomainError::new(
                     ErrorCode::RequestTooLarge,
                     "daemon message exceeds 1 MiB",
                 ));
             }
-            let sealed = self
-                .deps
-                .secret_crypto
-                .seal_stateless_token(&purpose(&runtime.encode(), &id), &raw)?;
+            let sealed = self.deps.secret_crypto.encrypt_payload(
+                &sealing_context(&runtime.encode(), &id),
+                &BTreeMap::from([(MESSAGE.to_owned(), raw)]),
+            )?;
             json!({"sealed": sealed})
         };
         let now = self.deps.clock.now();
@@ -201,13 +213,18 @@ impl AgentRuntimeService {
                 let process_id = PublicId::parse(IdKind::Process, process)?;
                 return Ok(Some(DaemonWsMessage::ProcessTerminate { process_id }));
             }
-            let raw = self.deps.secret_crypto.unseal_stateless_token(
-                &purpose(&runtime, &row.id),
-                row.payload["sealed"].as_str().unwrap_or_default(),
-            )?;
-            return serde_json::from_slice(&raw)
+            let corrupt = || DomainError::internal("corrupt daemon message");
+            let sealed =
+                serde_json::from_value(row.payload["sealed"].clone()).map_err(|_| corrupt())?;
+            let opened = self
+                .deps
+                .secret_crypto
+                .decrypt_payload(&sealing_context(&runtime, &row.id), &sealed)?;
+            return opened
+                .get(MESSAGE)
+                .and_then(|raw| serde_json::from_str(raw).ok())
                 .map(Some)
-                .map_err(|_| DomainError::internal("corrupt daemon message"));
+                .ok_or_else(corrupt);
         }
         Ok(None)
     }
