@@ -1431,17 +1431,24 @@ agents:
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopping_a_local_run_stops_its_command() {
-    stop_local_run("-INT", 130).await;
+    stop_local_run("", "-INT", 130).await;
 }
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closing_the_terminal_stops_the_command_of_a_local_run() {
-    stop_local_run("-HUP", 129).await;
+    stop_local_run("", "-HUP", 129).await;
+}
+
+/// The hangup is ignored as by `nohup`, and the run continues.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_run_under_nohup_outlives_the_terminal() {
+    stop_local_run("trap '' HUP; ", "-HUP", 130).await;
 }
 
 #[cfg(unix)]
-async fn stop_local_run(stop: &str, code: i32) {
+async fn stop_local_run(setup: &str, stop: &str, code: i32) {
     let tmp = tempfile::tempdir().unwrap();
     let pid_file = tmp.path().join("pid");
     let command = format!("echo $$ > '{}'; sleep 60", pid_file.display());
@@ -1470,17 +1477,12 @@ tools:
 "#,
     )
     .unwrap();
-    // A hangup only counts for a process that writes to a terminal.
-    let terminal = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/ptmx")
-        .unwrap();
-    let mut run = Command::new(env!("CARGO_BIN_EXE_cobordum"))
+    let mut run = Command::new("/bin/sh")
+        .args(["-c", &format!("{setup}exec \"$0\" \"$@\"")])
+        .arg(env!("CARGO_BIN_EXE_cobordum"))
         .arg("run")
         .arg(&agent)
         .args(["-m", "go", "--ephemeral", "--allow-local-exec"])
-        .stdout(terminal)
         .args(["--provider-url", &mock_server.uri()])
         .env_remove("COBORDUM_URL")
         .env_remove("COBORDUM_SANDBOX_MODE")
@@ -1504,6 +1506,11 @@ tools:
     let started = || std::fs::read_to_string(&pid_file).is_ok_and(|pid| pid.ends_with('\n'));
     let ready = wait_until(&started).await;
     signal(stop, &run.id().to_string());
+    if !setup.is_empty() {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(run.try_wait().unwrap().is_none(), "the run must continue");
+        signal("-INT", &run.id().to_string());
+    }
     let status = run.wait().unwrap();
     assert!(ready, "the command must start");
     let pid = std::fs::read_to_string(&pid_file).unwrap();

@@ -78,7 +78,6 @@ use cobordum_ports::storage::AuditLogPort as _;
 use cobordum_ports::web_access::{WebAccessPort, WebFetchResult, WebSearchHit};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -1618,26 +1617,39 @@ async fn stop_signal(hangup: bool) -> (&'static str, u8) {
     }
 }
 
+/// `nohup` starts a command with SIGHUP ignored, and handling the signal would
+/// undo that. A child inherits an ignored signal, so ask a shell.
+#[cfg(unix)]
+fn survives_hangup() -> bool {
+    std::process::Command::new("/bin/sh")
+        .args(["-c", "kill -HUP $$"])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(not(unix))]
+fn survives_hangup() -> bool {
+    true
+}
+
 fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    let local_work = matches!(
+        cli.command,
+        Commands::Run { .. }
+            | Commands::Swarm { .. }
+            | Commands::Eval { .. }
+            | Commands::Factory { .. }
+    );
+    let hangup = local_work && !survives_hangup();
     let runtime = tokio::runtime::Runtime::new()?;
     let result = runtime.block_on(async {
-        let local_work = matches!(
-            cli.command,
-            Commands::Run { .. }
-                | Commands::Swarm { .. }
-                | Commands::Eval { .. }
-                | Commands::Factory { .. }
-        );
         if !local_work {
             return run_command(&cli).await;
         }
-        // `nohup` leaves neither stream on the terminal. Its command must
-        // survive the end of the session.
-        let on_terminal = std::io::stdout().is_terminal() || std::io::stderr().is_terminal();
         tokio::select! {
             result = run_command(&cli) => result,
-            (_, code) = stop_signal(on_terminal) => Ok(ExitCode::from(code)),
+            (_, code) = stop_signal(hangup) => Ok(ExitCode::from(code)),
         }
     });
     // Commands on this host run in their own process groups, which a terminal
