@@ -40,6 +40,14 @@ pub const MAX_OFS_BUNDLE_TOTAL_FILES: usize = 2_048;
 /// Cumulative maximum byte size across root bundle and all imported sources (16 MiB).
 pub const MAX_OFS_BUNDLE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum serialized size of the workers, stages, runners, automations and scorers in one
+/// compiled factory (64 MiB). Each of them gets its own copy of the skills, prompts and defaults
+/// it inherits, so the input limits alone do not bound the result.
+pub const MAX_OFS_COMPILED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Text that YAML aliases may add to one document beyond its own size (1 MiB).
+pub const MAX_YAML_ALIAS_BYTES: usize = 1024 * 1024;
+
 /// Hard upper bound on YAML AST nodes per document (Billion-Laughs alias-bomb guard).
 pub const MAX_YAML_NODES: usize = 50_000;
 
@@ -284,9 +292,10 @@ impl OrderedYaml {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct YamlParseBudget {
     nodes: usize,
+    text_bytes: usize,
 }
 
 impl YamlParseBudget {
@@ -297,6 +306,16 @@ impl YamlParseBudget {
                 "YAML document exceeds maximum node limit of {MAX_YAML_NODES} (possible alias bomb)"
             )));
         }
+        Ok(())
+    }
+
+    /// An alias to one long string costs a single node each time.
+    fn consume_text<E: de::Error>(&mut self, len: usize) -> Result<(), E> {
+        self.text_bytes = self.text_bytes.checked_sub(len).ok_or_else(|| {
+            de::Error::custom(format!(
+                "YAML aliases add more than {MAX_YAML_ALIAS_BYTES} bytes of text to the document"
+            ))
+        })?;
         Ok(())
     }
 }
@@ -362,11 +381,19 @@ impl<'de> Visitor<'de> for StrictOrderedYamlVisitor<'_> {
         Ok(OrderedYaml::Number(num))
     }
 
-    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.budget.consume_text(v.len())?;
         Ok(OrderedYaml::String(v.to_owned()))
     }
 
-    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.budget.consume_text(v.len())?;
         Ok(OrderedYaml::String(v))
     }
 
@@ -447,7 +474,10 @@ fn parse_yaml_ordered_doc(raw: &str) -> DomainResult<OrderedYaml> {
     let Some(first_doc) = docs.next() else {
         return Ok(OrderedYaml::Null);
     };
-    let mut budget = YamlParseBudget::default();
+    let mut budget = YamlParseBudget {
+        nodes: 0,
+        text_bytes: normalized.len() + MAX_YAML_ALIAS_BYTES,
+    };
     let parsed = BudgetedYamlSeed {
         budget: &mut budget,
         depth: 0,
@@ -6426,6 +6456,41 @@ fn validate_repo_ref_in_factory(
 // 13. Full Open Factory Compiler (`compile_open_factory`)
 // =============================================================================
 
+/// Measures each component as it is attached, so an oversized factory is rejected after at most
+/// one component too many.
+#[derive(Default)]
+struct CompiledContentBudget {
+    used: usize,
+}
+
+impl CompiledContentBudget {
+    fn charge(&mut self, component: &impl Serialize, ctx: &str) -> DomainResult<()> {
+        serde_json::to_writer(self, component).map_err(|e| {
+            if e.is_io() {
+                DomainError::validation(format!(
+                    "{ctx}: compiled factory content exceeds maximum of {MAX_OFS_COMPILED_BYTES} bytes (every worker, stage, runner, automation and scorer counts its own copy of shared skills, prompts and defaults)"
+                ))
+            } else {
+                DomainError::internal(format!("{ctx}: failed to measure component: {e}"))
+            }
+        })
+    }
+}
+
+impl std::io::Write for CompiledContentBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.used = self.used.saturating_add(bytes.len());
+        if self.used > MAX_OFS_COMPILED_BYTES {
+            return Err(std::io::ErrorKind::QuotaExceeded.into());
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Compiles, resolves shared components, validates all OFS v0.2.0 schema & cross-file
 /// invariants, and computes a deterministic SHA-256 `effective_hash` for an Open Factory bundle.
 pub fn compile_open_factory(bundle: &OpenFactoryBundle) -> DomainResult<CompiledOpenFactory> {
@@ -6616,11 +6681,19 @@ fn compile_factory(
     }
     factory_skills.extend(local_skills);
 
+    let mut content = CompiledContentBudget::default();
+
     // 5. Discover & compile Routers (selected shared + direct-import overrides)
     let routers = compile_all_routers(bundle, &loaded_sources)?;
 
     // 6. Discover & compile Runners (local + direct-import overrides + selected shared)
-    let runners = compile_all_runners(bundle, &imports, &loaded_sources, &direct_refs)?;
+    let runners = compile_all_runners(
+        bundle,
+        &imports,
+        &loaded_sources,
+        &direct_refs,
+        &mut content,
+    )?;
 
     if let FieldOverride::Value(rname) = &effective_worker_defaults.runner {
         let rkey = canonicalize_component_key(rname);
@@ -6655,6 +6728,7 @@ fn compile_factory(
         &imports,
         &loaded_sources,
         &direct_refs,
+        &mut content,
     )?;
 
     for worker in workers.values() {
@@ -6672,6 +6746,7 @@ fn compile_factory(
             &worker_extends_origins,
             &imports,
             &loaded_sources,
+            &mut content,
         )?),
     };
 
@@ -6685,6 +6760,7 @@ fn compile_factory(
         blueprint.as_ref(),
         &imports,
         &loaded_sources,
+        &mut content,
     )?;
 
     // 10. Discover & compile Webhooks
@@ -6708,6 +6784,7 @@ fn compile_factory(
         blueprint.as_ref(),
         &imports,
         &loaded_sources,
+        &mut content,
     )?;
 
     // 12. Discover & compile Benchmarks
@@ -6988,6 +7065,7 @@ fn compile_all_runners(
     imports: &BTreeMap<String, ImportManifest>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
     direct_refs: &DirectReferenceIndex,
+    content: &mut CompiledContentBudget,
 ) -> DomainResult<BTreeMap<String, CompiledRunner>> {
     let mut local_raw: BTreeMap<String, RawRunner> = BTreeMap::new();
     let mut direct_overrides: BTreeMap<String, RawRunner> = BTreeMap::new();
@@ -7029,6 +7107,7 @@ fn compile_all_runners(
             &mut transitive_ancestors,
         )?;
         extended_shared.extend(transitive_ancestors);
+        content.charge(&runner, &format!("runners/{name}.yaml"))?;
         compiled.insert(name.clone(), runner);
     }
 
@@ -7062,6 +7141,7 @@ fn compile_all_runners(
                     &mut ignored,
                 )?;
                 let merged = merge_runner_over_base(&key, &base, override_raw, true)?;
+                content.charge(&merged, &format!("runners/{key}.yaml"))?;
                 compiled.insert(key, merged);
             } else if !extended_shared.contains(&key) || direct_refs.runners.contains(&key) {
                 let base_raw = parse_raw_runner(
@@ -7081,6 +7161,7 @@ fn compile_all_runners(
                     &mut visiting,
                     &mut ignored,
                 )?;
+                content.charge(&runner, &format!("runners/{key}.yaml"))?;
                 compiled.insert(key, runner);
             }
         }
@@ -7284,6 +7365,7 @@ fn compile_all_workers(
     imports: &BTreeMap<String, ImportManifest>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
     direct_refs: &DirectReferenceIndex,
+    content: &mut CompiledContentBudget,
 ) -> DomainResult<CompiledWorkersOutput> {
     let mut local_raw: BTreeMap<String, RawWorker> = BTreeMap::new();
     let mut direct_overrides: BTreeMap<String, RawWorker> = BTreeMap::new();
@@ -7339,6 +7421,7 @@ fn compile_all_workers(
         if !origins.is_empty() {
             worker_extends_origins.insert(name.clone(), origins);
         }
+        content.charge(&worker, &format!("workers/{name}/worker.md"))?;
         compiled.insert(name.clone(), worker);
     }
 
@@ -7391,6 +7474,7 @@ fn compile_all_workers(
                     factory_skills,
                     runners,
                 )?;
+                content.charge(&merged, &format!("workers/{key}/worker.md"))?;
                 compiled.insert(key, merged);
             } else if !extended_shared.contains(&key) || direct_refs.workers.contains(&key) {
                 let base_raw = src.raw_worker(&spath, raw_md, &bundle.files)?;
@@ -7415,6 +7499,7 @@ fn compile_all_workers(
                     &mut ignored_anc,
                     &mut ignored_orig,
                 )?;
+                content.charge(&worker, &format!("workers/{key}/worker.md"))?;
                 compiled.insert(key, worker);
             }
         }
@@ -7554,7 +7639,8 @@ fn resolve_worker(
             network_policy: factory_network_policy.clone(),
             prompt: String::new(),
             params: BTreeMap::new(),
-            effective_skills: factory_skills.clone(),
+            // The overlay adds factory skills. A copy here would be held at every level of `extends`.
+            effective_skills: BTreeMap::new(),
             materialized_from_import: from_import,
             extensions: BTreeMap::new(),
         }
@@ -7861,8 +7947,8 @@ fn overlay_worker_on_compiled(
 }
 
 /// State shared by every scope of one blueprint while its imports are expanded.
-#[derive(Default)]
-struct BlueprintExpansion {
+struct BlueprintExpansion<'a> {
+    content: &'a mut CompiledContentBudget,
     visiting: BTreeSet<String>,
     /// Stage names are unique across the whole tree. Checking each one before its scope is
     /// expanded also means that a shared blueprint is expanded at most once.
@@ -7878,8 +7964,13 @@ fn compile_blueprint(
     worker_extends_origins: &BTreeMap<String, BTreeSet<String>>,
     imports: &BTreeMap<String, ImportManifest>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
+    content: &mut CompiledContentBudget,
 ) -> DomainResult<CompiledBlueprint> {
-    let mut expansion = BlueprintExpansion::default();
+    let mut expansion = BlueprintExpansion {
+        content,
+        visiting: BTreeSet::new(),
+        stage_names: BTreeSet::new(),
+    };
     let root = expand_blueprint_root(
         bp_ordered,
         0,
@@ -7955,7 +8046,7 @@ fn expand_blueprint_root(
     worker_extends_origins: &BTreeMap<String, BTreeSet<String>>,
     imports: &BTreeMap<String, ImportManifest>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
-    expansion: &mut BlueprintExpansion,
+    expansion: &mut BlueprintExpansion<'_>,
     ctx: &str,
 ) -> DomainResult<CompiledScope> {
     if depth > MAX_BLUEPRINT_SCOPE_DEPTH {
@@ -8081,7 +8172,7 @@ fn expand_inline_scope(
     worker_extends_origins: &BTreeMap<String, BTreeSet<String>>,
     imports: &BTreeMap<String, ImportManifest>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
-    expansion: &mut BlueprintExpansion,
+    expansion: &mut BlueprintExpansion<'_>,
     extensions: BTreeMap<String, serde_json::Value>,
     ctx: &str,
 ) -> DomainResult<CompiledScope> {
@@ -8268,6 +8359,7 @@ fn expand_inline_scope(
                 {
                     src.record_input(path);
                 }
+                expansion.content.charge(&prompt_text, &sctx)?;
                 (
                     sw,
                     CompiledStageBody::Leaf {
@@ -8378,7 +8470,7 @@ fn resolve_shared_blueprint_scope(
     worker_extends_origins: &BTreeMap<String, BTreeSet<String>>,
     imports: &BTreeMap<String, ImportManifest>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
-    expansion: &mut BlueprintExpansion,
+    expansion: &mut BlueprintExpansion<'_>,
     ctx: &str,
 ) -> DomainResult<CompiledScope> {
     match sref {
@@ -8657,6 +8749,7 @@ fn compile_all_automations(
     blueprint: Option<&CompiledBlueprint>,
     imports: &BTreeMap<String, ImportManifest>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
+    content: &mut CompiledContentBudget,
 ) -> DomainResult<BTreeMap<String, CompiledAutomation>> {
     let mut local_raw: BTreeMap<String, RawAutomation> = BTreeMap::new();
     let mut direct_overrides: BTreeMap<String, RawAutomation> = BTreeMap::new();
@@ -8707,6 +8800,7 @@ fn compile_all_automations(
             &mut ancestors,
         )?;
         extended_shared.extend(ancestors);
+        content.charge(&auto, &format!("automations/{name}/automation.md"))?;
         compiled.insert(name.clone(), auto);
     }
 
@@ -8742,6 +8836,7 @@ fn compile_all_automations(
                     &mut visiting,
                     &mut ignored,
                 )?;
+                content.charge(&auto, &format!("automations/{key}/automation.md"))?;
                 compiled.insert(key, auto);
             } else if !extended_shared.contains(&key) {
                 let base_raw = src.raw_automation(&spath, raw_md, &bundle.files)?;
@@ -8763,6 +8858,7 @@ fn compile_all_automations(
                     &mut visiting,
                     &mut ignored,
                 )?;
+                content.charge(&auto, &format!("automations/{key}/automation.md"))?;
                 compiled.insert(key, auto);
             }
         }
@@ -9078,6 +9174,7 @@ fn compile_all_scorers(
     blueprint: Option<&CompiledBlueprint>,
     imports: &BTreeMap<String, ImportManifest>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
+    content: &mut CompiledContentBudget,
 ) -> DomainResult<BTreeMap<String, CompiledScorer>> {
     let mut local_raw: BTreeMap<String, RawScorer> = BTreeMap::new();
     let mut direct_overrides: BTreeMap<String, RawScorer> = BTreeMap::new();
@@ -9127,6 +9224,7 @@ fn compile_all_scorers(
             &mut ancestors,
         )?;
         extended_shared.extend(ancestors);
+        content.charge(&scorer, &format!("scorers/{slug}/scorer.md"))?;
         compiled.insert(slug.clone(), scorer);
     }
 
@@ -9161,6 +9259,7 @@ fn compile_all_scorers(
                     &mut visiting,
                     &mut ignored,
                 )?;
+                content.charge(&scorer, &format!("scorers/{key}/scorer.md"))?;
                 compiled.insert(key, scorer);
             } else if !extended_shared.contains(&key) {
                 let base_raw = src.raw_scorer(&spath, raw_md, &bundle.files)?;
@@ -9181,6 +9280,7 @@ fn compile_all_scorers(
                     &mut visiting,
                     &mut ignored,
                 )?;
+                content.charge(&scorer, &format!("scorers/{key}/scorer.md"))?;
                 compiled.insert(key, scorer);
             }
         }
@@ -9969,6 +10069,127 @@ blueprint:
                 ["top", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"].map(String::from)
             )
         );
+    }
+
+    #[test]
+    fn copies_of_shared_content_count_toward_the_compiled_size() {
+        const MIB: usize = 1024 * 1024;
+        let big = "x".repeat(MIB);
+        let many = |bundle: OpenFactoryBundle, dir: &str, file: &str, text: &str| {
+            (0..70).fold(bundle, |b, i| {
+                b.with_file(
+                    format!("{dir}/c{i}/{file}"),
+                    text.replace("{i}", &i.to_string()),
+                )
+            })
+        };
+        let worker = "---\nworkerRole: custom\n---\nWork.\n";
+        let push = "triggers: [{provider: github, event: push}]";
+        let with_blueprint = |prompt: &str| {
+            let stages: String = (0..200)
+                .map(|i| {
+                    format!("    s{i}: {{worker: foreman, prompt: {{file: brief.md}}, to: end}}\n")
+                })
+                .collect();
+            minimal_bundle()
+                .with_file(
+                    "factory.yaml",
+                    format!(
+                        "{}blueprint:\n  worker: foreman\n  start: {{to: s0}}\n  stages:\n{stages}",
+                        minimal_factory_yaml()
+                    ),
+                )
+                .with_file("brief.md", prompt)
+        };
+        let shared = |select: &str, path: &str, frontmatter: &str| {
+            minimal_bundle()
+                .with_file(
+                    "imports/corp.yaml",
+                    format!("source: acme/shared\n{select}: {{include: [base]}}\n"),
+                )
+                .with_imported_source(
+                    "corp",
+                    OpenFactoryBundle::new()
+                        .with_file(path, format!("---\n{frontmatter}\n---\n{big}\n")),
+                )
+        };
+        let scorer = "name: Base\nscopeMode: task\nlabels: [{value: pass, score: 1.0}, {value: fail, score: 0.0}]\npassingScore: 0.5";
+        let secret = "K".repeat(MIB);
+        for (ctx, bundle) in [
+            ("factory.yaml.blueprint.stages.s", with_blueprint(&big)),
+            (
+                "workers/c",
+                many(
+                    minimal_bundle().with_file("skills/big/SKILL.md", format!("---\n---\n{big}")),
+                    "workers",
+                    "worker.md",
+                    worker,
+                ),
+            ),
+            (
+                "workers/c",
+                many(
+                    shared("workers", "workers/base/worker.md", "workerRole: custom"),
+                    "workers",
+                    "worker.md",
+                    "---\nextends: corp/base\n---\n",
+                ),
+            ),
+            (
+                "automations/c",
+                many(
+                    shared("automations", "automations/base/automation.md", push),
+                    "automations",
+                    "automation.md",
+                    "---\nextends: corp/base\n---\n",
+                ),
+            ),
+            (
+                "automations/c",
+                many(
+                    minimal_bundle().with_file(
+                        "workers/foreman/worker.md",
+                        format!("---\nworkerRole: foreman\nsecrets: [{secret}]\n---\nLead.\n"),
+                    ),
+                    "automations",
+                    "automation.md",
+                    &format!("---\n{push}\n---\nRun.\n"),
+                ),
+            ),
+            (
+                "scorers/c",
+                many(
+                    shared("scorers", "scorers/base/scorer.md", scorer),
+                    "scorers",
+                    "scorer.md",
+                    "---\nextends: corp/base\nname: S{i}\n---\n",
+                ),
+            ),
+        ] {
+            let message = compile_open_factory(&bundle).unwrap_err().message;
+            assert!(message.starts_with(ctx), "{message}");
+            assert!(
+                message.contains("compiled factory content exceeds maximum of 67108864 bytes"),
+                "{message}"
+            );
+        }
+
+        let small = compile_open_factory(&with_blueprint("Do the work.")).unwrap();
+        assert_eq!(small.blueprint.unwrap().all_stage_names.len(), 200);
+    }
+
+    #[test]
+    fn yaml_aliases_cannot_multiply_long_text() {
+        let document = |len: usize, uses: usize| {
+            let text = "x".repeat(len);
+            format!("a: &a {text}\nb: [{}]\n", vec!["*a"; uses].join(", "))
+        };
+        let message = parse_yaml_mapping_strict(&document(10_000, 200))
+            .unwrap_err()
+            .message;
+        assert!(message.contains("add more than 1048576 bytes"), "{message}");
+        let map = parse_yaml_mapping_strict(&document(10_000, 100)).unwrap();
+        assert_eq!(map["b"].as_array().unwrap().len(), 100);
     }
 
     #[test]
