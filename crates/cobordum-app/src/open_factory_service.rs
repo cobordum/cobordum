@@ -1925,24 +1925,33 @@ fn last_verdict(text: &str) -> Option<String> {
 fn last_verdict_value(text: &str) -> Option<&str> {
     let readable = |text: &&str| text.contains(char::is_alphanumeric);
     let mut below = "";
+    // "Final Verdict:" counts, but so would "Reasons for this verdict:".
+    // Such a heading must not replace a plain one.
+    let mut wordy = None;
     // Skips code fences and rules too.
     for line in text.lines().rev().filter(readable) {
         if let Some(value) = last_directive(line, "verdict").filter(readable) {
             return Some(value);
         }
-        // Also "Final Verdict:", like on one line.
         let label = line.trim_end_matches(|c: char| !c.is_alphanumeric());
-        let word = label
-            .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
-            .next();
-        let heading =
-            word.is_some_and(|word| word.trim_matches('_').eq_ignore_ascii_case("verdict"));
-        if heading && line[label.len()..].contains(':') {
-            return Some(below);
+        if line[label.len()..].contains(':') {
+            let mut words = label
+                .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+                .map(|word| word.trim_matches('_'))
+                .filter(|word| !word.is_empty());
+            if words
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("verdict"))
+            {
+                if words.next().is_none() {
+                    return Some(below);
+                }
+                wordy.get_or_insert(below);
+            }
         }
         below = line;
     }
-    None
+    wordy
 }
 
 /// Match the entire stage name before tolerating Markdown and case changes.

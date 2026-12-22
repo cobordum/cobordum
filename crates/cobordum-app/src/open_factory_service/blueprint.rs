@@ -720,6 +720,14 @@ mod routing_tests {
             ("Tests pass.\n**Review Verdict:**\nfail", "fail"),
             ("Tests pass.\n### Final Verdict:\n\nFAIL", "fail"),
             ("Tests pass.\n__VERDICT:__\nfail", "fail"),
+            (
+                "VERDICT: changes_requested\n\nWhat would change this verdict:\nPass the ID.",
+                "changes_requested",
+            ),
+            (
+                "## Verdict:\npass\n\nReasons for this verdict:\n- Direct fix: ruled out",
+                "pass",
+            ),
             ("Tests pass.\n**VERDICT:**\n\n`fail`", "fail"),
             ("__VERDICT: pass__ - all tests green", "pass"),
             (
