@@ -1953,8 +1953,18 @@ fn last_verdict_value(text: &str) -> Option<&str> {
     unclear
 }
 
-/// Whether a line is a verdict and not a sentence or a labeled list entry.
+/// Whether a line is a verdict and not a sentence, a label or a list item.
 fn is_verdict(line: &str) -> bool {
+    let line = line.trim_start();
+    let item = line
+        .strip_prefix(['-', '*', '+', '\u{2022}', '\u{2013}', '\u{2014}'])
+        .or_else(|| {
+            line.trim_start_matches(|c: char| c.is_ascii_digit())
+                .strip_prefix(['.', ')'])
+        });
+    if item.is_some_and(|rest| rest.starts_with(char::is_whitespace)) {
+        return false;
+    }
     let line = line
         .trim_start_matches(|c: char| !c.is_alphanumeric())
         .to_ascii_lowercase();

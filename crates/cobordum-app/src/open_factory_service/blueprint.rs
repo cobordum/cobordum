@@ -765,4 +765,56 @@ mod routing_tests {
         }
         assert!(!deterministic_verdict_matches("verdict is pass", "", ""));
     }
+
+    /// Every form of a verdict must survive every explanation after it.
+    #[test]
+    fn explanations_never_replace_a_verdict() {
+        let words = [
+            ("pass", "pass"),
+            ("Changes requested", "changes_requested"),
+            ("needs_spec", "needs_spec"),
+            ("fail", "fail"),
+        ];
+        let forms = [
+            "VERDICT: {}",
+            "**VERDICT: {}**",
+            "**Verdict:** {} - see above",
+            "Verdict:\n{}",
+            "### Final Verdict:\n\n**{}**",
+            "**Overall Verdict:**\n```\n{}\n```",
+            "Security verdict: ok\n\nReview Verdict:\n{}.",
+        ];
+        let headings = [
+            "Reasons for this verdict:",
+            "**What would change this verdict:**",
+            "### Evidence for the verdict:",
+        ];
+        let explanations = [
+            "Pass the tenant ID to the query.",
+            "- Pass the tenant ID.",
+            "- Direct fix: ruled out",
+            "- Direct fix \u{2014} ruled out",
+            "- **Direct fix** - ruled out",
+            "* Changes requested (two tests) are in place",
+            "+ pass",
+            "\u{2022} pass",
+            "1. Tests cover every case\n2. No secrets",
+            "2) pass",
+            "All tests pass, nothing fails.",
+            "Changes requested earlier are resolved.",
+            "",
+        ];
+        for (word, verdict) in words {
+            for form in forms {
+                let answer = form.replace("{}", word);
+                assert_eq!(last_verdict(&answer).as_deref(), Some(verdict), "{answer}");
+                for heading in headings {
+                    for explanation in explanations {
+                        let text = format!("{answer}\n\n{heading}\n{explanation}");
+                        assert_eq!(last_verdict(&text).as_deref(), Some(verdict), "{text}");
+                    }
+                }
+            }
+        }
+    }
 }
