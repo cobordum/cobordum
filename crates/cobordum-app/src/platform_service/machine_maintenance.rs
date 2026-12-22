@@ -281,13 +281,23 @@ impl PlatformService {
             .auth_org
             .org_write(ctx, org, Action::MachineManage)
             .await?;
+        let entry = self.audit.succeeded(
+            Some(org),
+            None,
+            Some(ctx.principal_id),
+            AuditCategory::MachineDaemon,
+            "machine.deleted",
+            Some(machine.encode()),
+            serde_json::json!({}),
+        );
         request_machine_deletion(
-            &self.deps,
+            &self.audit,
             &self.secret_skill_memory,
             tx,
             org,
             None,
             machine,
+            entry,
         )
         .await
     }
@@ -344,14 +354,17 @@ impl PlatformService {
 
 /// Fence sessions and revoke access before contacting a provider. All three
 /// entry points use the same retryable deletion state as maintenance.
+/// The audit entry commits with the revoked access and lists it.
 pub(crate) async fn request_machine_deletion(
-    deps: &AppDeps,
+    audit: &AuditService,
     secrets: &SecretSkillMemoryService,
     mut tx: Box<dyn ResourceWritePort>,
     org: PublicId,
     project: Option<PublicId>,
     id: PublicId,
+    mut entry: AuditRecordInput,
 ) -> DomainResult<()> {
+    let deps = &audit.deps;
     let mid = id.encode();
     tx.lock(KIND_DAEMON_RUNTIME, &mid).await?;
     let row = tx
@@ -394,10 +407,11 @@ pub(crate) async fn request_machine_deletion(
             "pool machine has no confirmed provider resource yet",
         ));
     }
-    withdraw_machine_access(&mut *tx, &machine, now).await?;
+    let revoked = withdraw_machine_access(&mut *tx, &machine, now).await?;
+    entry.details["revoked"] = serde_json::json!(revoked);
     if machine.kind == MachineKind::Byo {
         tx.remove(&row, now).await?;
-        return tx.commit().await;
+        return audit.commit_with_audit(tx, vec![entry]).await;
     }
     machine.lifecycle.reason = "requested".into();
     machine.status = MachineStatus::Deleting;
@@ -409,7 +423,7 @@ pub(crate) async fn request_machine_deletion(
         ..row.clone()
     };
     tx.replace(&row, &pending).await?;
-    tx.commit().await?;
+    audit.commit_with_audit(tx, vec![entry]).await?;
     if !finish_machine_deletion(deps, secrets, &pending, &machine, now).await? {
         return Err(DomainError::new(
             ErrorCode::UpstreamUnavailable,
@@ -480,19 +494,22 @@ pub(crate) async fn retire_agent_machines(
     Ok(())
 }
 
+/// Returns the IDs of the revoked daemon tokens and grants.
 async fn withdraw_machine_access(
     tx: &mut dyn ResourceWritePort,
     machine: &Machine,
     now: DateTime<Utc>,
-) -> DomainResult<()> {
+) -> DomainResult<Vec<String>> {
     let mid = machine.id.encode();
     let filter = ResourceFilter {
         parent_id: Some(&mid),
         ..Default::default()
     };
+    let mut revoked = Vec::new();
     for kind in [KIND_DAEMON_TOKEN, KIND_MACHINE_GRANT] {
         for row in tx.list(kind, filter).await? {
             tx.remove(&row, now).await?;
+            revoked.push(row.id);
         }
     }
     for row in tx.list(KIND_DAEMON_RUNTIME, filter).await? {
@@ -507,7 +524,7 @@ async fn withdraw_machine_access(
         }
     }
     daemon_runtime::live_processes(tx, machine, Some(now)).await?;
-    Ok(())
+    Ok(revoked)
 }
 
 /// Longer than a provider request may take.

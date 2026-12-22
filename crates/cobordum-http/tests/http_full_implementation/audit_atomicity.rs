@@ -381,6 +381,25 @@ async fn secret_grant_and_deletion_changes_roll_back_without_their_audit_entry()
             .await
     })
     .await;
+    let (byo, token, _) = platform
+        .create_machine_and_daemon_token(&ctx, org, "deleted")
+        .await
+        .unwrap();
+    let (direct, _) = platform
+        .grant_machine_access(&ctx, org, project, byo.id, json!({}))
+        .await
+        .unwrap();
+    f.check("machine.deleted", async || {
+        platform.delete_machine(&ctx, org, byo.id).await
+    })
+    .await;
+    let details: String =
+        sqlx::query_scalar("SELECT details FROM audit_entries ORDER BY sequence DESC LIMIT 1")
+            .fetch_one(&f.db)
+            .await
+            .unwrap();
+    let details: serde_json::Value = serde_json::from_str(&details).unwrap();
+    assert_eq!(details["revoked"], json!([token, direct.id]));
 
     let store = secrets
         .create_memory_store(

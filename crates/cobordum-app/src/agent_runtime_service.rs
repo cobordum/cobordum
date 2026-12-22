@@ -3126,29 +3126,26 @@ impl AgentRuntimeService {
                 }
                 let mut tx = self.deps.resources.begin_resource_write().await?;
                 processes::lock_project(&mut *tx, agent).await?;
+                let mut entry = self.audit.succeeded(
+                    Some(agent.org_id),
+                    Some(agent.project_id),
+                    None,
+                    AuditCategory::MachineDaemon,
+                    "machine.deleted_by_agent",
+                    Some(mid.encode()),
+                    serde_json::json!({"agent_id": agent.id.encode()}),
+                );
+                entry.sandbox_zone = Some("agent_runtime".to_owned());
                 crate::platform_service::request_machine_deletion(
-                    &self.deps,
+                    &self.audit,
                     &self.secret_skill_memory,
                     tx,
                     agent.org_id,
                     Some(agent.project_id),
                     mid,
+                    entry,
                 )
                 .await?;
-                let _ = self
-                    .audit
-                    .record(
-                        Some(agent.org_id),
-                        Some(agent.project_id),
-                        None,
-                        AuditCategory::MachineDaemon,
-                        "machine.deleted_by_agent",
-                        Some(mid.encode()),
-                        AuditOutcome::Succeeded,
-                        Some("agent_runtime"),
-                        serde_json::json!({"agent_id": agent.id.encode()}),
-                    )
-                    .await;
                 let val = serde_json::json!({"machine_id": mid.encode(), "deleted": true});
                 Ok((val.to_string(), Some(val), TaintLevel::Trusted))
             }

@@ -11,7 +11,7 @@ use std::sync::Arc;
 /// Tamper-evident audit logging service backed by SHA3-256 hash chaining + ML-DSA-65 signed checkpoints.
 #[derive(Clone)]
 pub struct AuditService {
-    deps: Arc<AppDeps>,
+    pub(crate) deps: Arc<AppDeps>,
 }
 
 impl std::fmt::Debug for AuditService {
