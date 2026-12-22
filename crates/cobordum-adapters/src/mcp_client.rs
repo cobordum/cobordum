@@ -11,7 +11,8 @@ use cobordum_ports::mcp::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 const MAX_MCP_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
@@ -66,10 +67,16 @@ impl From<RpcFailure> for DomainError {
     }
 }
 
+/// Bounds the versions remembered below. Endpoints come from agent configs.
+const MAX_KNOWN_ENDPOINTS: usize = 1024;
+
 #[derive(Debug, Clone)]
 pub struct StreamableHttpMcpClient {
     client: reqwest::Client,
     ssrf: SsrfPolicy,
+    /// The version each endpoint accepted last. A tool call is sent only
+    /// once, so it has to start with the right one.
+    versions: Arc<Mutex<HashMap<String, &'static str>>>,
 }
 
 /// One operation, including fallback and all pages, shares its client, byte
@@ -91,7 +98,31 @@ impl StreamableHttpMcpClient {
             MCP_TIMEOUT,
             "cobordum-mcp-client/1.0",
         )?;
-        Ok(Self { client, ssrf })
+        Ok(Self {
+            client,
+            ssrf,
+            versions: Arc::default(),
+        })
+    }
+
+    fn known_version(&self, url: &str) -> Option<&'static str> {
+        self.versions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(url)
+            .copied()
+    }
+
+    fn remember_version(&self, url: &str, version: Option<&'static str>) {
+        let mut versions = self.versions.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(version) = version else {
+            versions.remove(url);
+            return;
+        };
+        if versions.len() >= MAX_KNOWN_ENDPOINTS && !versions.contains_key(url) {
+            versions.clear();
+        }
+        versions.insert(url.to_owned(), version);
     }
 
     fn operation<'a>(&self, url: &str, auth: Option<&'a str>) -> DomainResult<Operation<'a>> {
@@ -195,7 +226,9 @@ impl Operation<'_> {
         Ok(result)
     }
 
-    async fn discover(mut self) -> DomainResult<McpDiscovery> {
+    /// Settle the version with a read-only probe. A legacy session is ready
+    /// for requests afterwards.
+    async fn negotiate(&mut self) -> DomainResult<Value> {
         let metadata = match self.post("server/discover", &json!({})).await {
             Ok(value) => value,
             Err(RpcFailure::Unsupported(_)) => self.initialize_legacy().await?,
@@ -210,6 +243,11 @@ impl Operation<'_> {
         {
             return Err(upstream("unexpected MCP protocol version"));
         }
+        Ok(metadata)
+    }
+
+    async fn discover(&mut self) -> DomainResult<McpDiscovery> {
+        let metadata = self.negotiate().await?;
         let server_info = metadata["_meta"]
             .get("io.modelcontextprotocol/serverInfo")
             .or_else(|| metadata.get("serverInfo"))
@@ -262,14 +300,28 @@ impl Operation<'_> {
         Err(upstream("MCP pagination limit exceeded"))
     }
 
-    async fn call(mut self, params: Value) -> DomainResult<McpCallResult> {
+    async fn call(
+        &mut self,
+        known: Option<&'static str>,
+        params: Value,
+    ) -> DomainResult<McpCallResult> {
+        match known {
+            Some(MCP_PROTOCOL_LEGACY) => {
+                self.initialize_legacy().await?;
+            }
+            Some(_) => {}
+            None => {
+                self.negotiate().await?;
+            }
+        }
         let value = match self.post("tools/call", &params).await {
             Ok(value) => value,
             Err(RpcFailure::Fatal(error)) => return Err(error),
-            Err(RpcFailure::Unsupported(_)) => {
+            Err(RpcFailure::Unsupported(_)) if self.protocol == MCP_PROTOCOL_LATEST => {
                 self.initialize_legacy().await?;
                 self.post("tools/call", &params).await?
             }
+            Err(RpcFailure::Unsupported(error)) => return Err(error),
         };
         let result: ToolResult =
             serde_json::from_value(value).map_err(|_| upstream("invalid MCP tool result"))?;
@@ -352,10 +404,12 @@ impl McpClientPort for StreamableHttpMcpClient {
         endpoint_url: &str,
         auth_header: Option<&str>,
     ) -> DomainResult<McpDiscovery> {
-        let op = self.operation(endpoint_url, auth_header)?;
-        tokio::time::timeout(MCP_TIMEOUT, op.discover())
+        let mut op = self.operation(endpoint_url, auth_header)?;
+        let discovery = tokio::time::timeout(MCP_TIMEOUT, op.discover())
             .await
-            .map_err(|_| upstream("MCP discovery timed out"))?
+            .map_err(|_| upstream("MCP discovery timed out"))??;
+        self.remember_version(endpoint_url, Some(op.protocol));
+        Ok(discovery)
     }
 
     async fn call_tool(
@@ -370,11 +424,16 @@ impl McpClientPort for StreamableHttpMcpClient {
                 "MCP tool requires a name and object arguments",
             ));
         }
-        let op = self.operation(endpoint_url, auth_header)?;
+        let mut op = self.operation(endpoint_url, auth_header)?;
         let params = json!({"name":tool_name, "arguments":arguments});
-        tokio::time::timeout(MCP_TIMEOUT, op.call(params))
+        let known = self.known_version(endpoint_url);
+        let result = tokio::time::timeout(MCP_TIMEOUT, op.call(known, params))
             .await
-            .map_err(|_| upstream("MCP tool call timed out"))?
+            .map_err(|_| upstream("MCP tool call timed out"))
+            .flatten();
+        // The server may have been upgraded. Ask again before the next call.
+        self.remember_version(endpoint_url, result.is_ok().then_some(op.protocol));
+        result
     }
 }
 

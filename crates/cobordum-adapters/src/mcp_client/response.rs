@@ -25,6 +25,9 @@ pub(super) async fn read_reply(
             *remaining -= bytes.len();
             if let Ok(frame) = serde_json::from_slice::<Value>(&bytes)
                 && frame.get("jsonrpc").is_some()
+                // Servers built with the TypeScript SDK reject the probe with
+                // a null ID. Repeating a read-only request is harmless.
+                && (method != "server/discover" || frame["id"] == id)
             {
                 validate_reply(frame, id)?;
             } else if method == "server/discover" {
