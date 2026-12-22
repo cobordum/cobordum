@@ -2743,11 +2743,11 @@ impl AgentRuntimeService {
                         .await?;
                 }
 
-                // M3: Paginate through all events so agents with >500 events never return stale tails.
+                // Read backwards. Only the tail and the latest turn affect the result.
                 let events = if let Some(tid) = turn_id {
                     self.deps.events.list_turn_events(target.id, tid).await?
                 } else {
-                    self.list_all_agent_events(target.id).await?
+                    self.recent_events(target.id, limit).await?
                 };
                 let start_idx = events.len().saturating_sub(limit);
                 let slice = &events[start_idx..];
@@ -3714,10 +3714,6 @@ impl AgentRuntimeService {
         }
     }
 
-    async fn list_all_agent_events(&self, agent_id: PublicId) -> DomainResult<Vec<AgentEvent>> {
-        self.list_agent_events_after(agent_id, 0).await
-    }
-
     async fn list_agent_events_after(
         &self,
         agent_id: PublicId,
@@ -3766,16 +3762,27 @@ impl AgentRuntimeService {
         &self,
         agent: &AgentRecord,
     ) -> DomainResult<(String, Option<ModelOutputStopReason>)> {
-        // Nothing before the last opening event affects the result.
+        let events = self.recent_events(agent.id, 0).await?;
+        Ok(turn_output(&events, agent.turn_counter))
+    }
+
+    /// At least this many of the newest events, in order, reaching back to the
+    /// last opening event. Nothing before it affects the latest turn's output.
+    async fn recent_events(
+        &self,
+        agent: PublicId,
+        at_least: usize,
+    ) -> DomainResult<Vec<AgentEvent>> {
         let mut events = Vec::new();
-        self.reverse_event_search(agent.id, |event| {
-            let opening = event.is_opening_event;
+        let mut opened = false;
+        self.reverse_event_search(agent, |event| {
+            opened |= event.is_opening_event;
             events.push(event);
-            opening.then_some(())
+            (opened && events.len() >= at_least).then_some(())
         })
         .await?;
         events.reverse();
-        Ok(turn_output(&events, agent.turn_counter))
+        Ok(events)
     }
 
     /// Loads a target agent while preventing cross-tenant & nonexistent existence oracles (H7):

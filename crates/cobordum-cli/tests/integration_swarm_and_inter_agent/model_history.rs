@@ -745,3 +745,81 @@ async fn history_and_latest_output_do_not_read_the_summarized_log() {
         assert_eq!(text, expected);
     }
 }
+
+#[tokio::test]
+async fn reading_another_agent_loads_only_its_recent_events() {
+    let mut observed = None;
+    let app = build_app_with_async_mock_configured(
+        SandboxIsolationMode::Direct,
+        |req| {
+            let reply = match req.messages.last() {
+                Some(ModelChatMessage::Tool { content, .. }) => text_resp(content),
+                Some(ModelChatMessage::User { content }) => {
+                    tool_call_resp("read", "read_agent", json!({"agent_id":content,"limit":30}))
+                }
+                other => panic!("{other:?}"),
+            };
+            std::future::ready(Ok(reply))
+        },
+        |deps| {
+            let store = Arc::new(ObservedEvents {
+                inner: deps.events.clone(),
+                rows: AtomicUsize::new(0),
+            });
+            deps.events = store.clone();
+            observed = Some(store);
+        },
+    )
+    .await;
+    let observed = observed.unwrap();
+    let (ctx, _, org, project) = setup_user_org_project(&app).await;
+    let (reader, _) = configured_agent(&app, &ctx, org, project).await;
+    let (target, _) = app
+        .agent_runtime
+        .launch_agent(
+            &ctx,
+            org,
+            project,
+            reader.current_config_id,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    let end = ModelOutputStopReason::EndTurn;
+    for turn in 1..=600 {
+        let text = format!("answer {turn}");
+        for mut event in seeded_turn(&target, turn, &[(&text, end)]) {
+            app.deps
+                .events
+                .append_sequenced_event(&mut event)
+                .await
+                .unwrap();
+        }
+    }
+    let mut row = app
+        .deps
+        .resources
+        .get("agent", &target.id.encode())
+        .await
+        .unwrap()
+        .unwrap();
+    row.payload["turn_counter"] = json!(600);
+    app.deps.resources.upsert(row).await.unwrap();
+    let source = "instruction: test\nmodel: {provider_config: scripted, name: display-model}\nagents: {all_project_agents: true}";
+    replace_config(&app, &ctx, &reader, source).await;
+    observed.rows.store(0, Ordering::SeqCst);
+    let answer = request(&app, &ctx, &reader, &target.id.encode())
+        .await
+        .unwrap();
+    let read = observed.rows.load(Ordering::SeqCst);
+    assert!(read < 200, "read {read} events");
+    let answer: serde_json::Value = serde_json::from_str(&answer).expect(&answer);
+    let recent: Vec<_> = (586..=600).map(|turn| format!("answer {turn}")).collect();
+    assert_eq!(answer["messages"], json!(recent));
+    assert_eq!(answer["latest_response"], "answer 600");
+    assert_eq!(answer["events_count"], 30);
+}

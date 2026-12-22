@@ -1,5 +1,6 @@
 //! A sensitive change and its audit entry must commit together.
 use super::*;
+use cobordum_app::platform_service::{KIND_MACHINE_GRANT, KIND_MACHINE_POOL, KIND_POOL_GRANT};
 use cobordum_domain::agent_config::MemoryStoreAccess;
 use cobordum_domain::error::{DomainResult, ErrorCode};
 use cobordum_domain::rbac::{AuthContext, OrgRole, ProjectRole};
@@ -271,11 +272,66 @@ async fn secret_grant_and_deletion_changes_roll_back_without_their_audit_entry()
             .await
     })
     .await;
-    f.check("grant.created", async || {
+    let direct = f
+        .check("grant.created", async || {
+            platform
+                .grant_machine_access(&ctx, org, project, machine, json!({}))
+                .await
+                .map(|(row, _)| row.id)
+        })
+        .await;
+    f.check("grant.revoked", async || {
         platform
-            .grant_machine_access(&ctx, org, project, machine, json!({}))
+            .revoke_machine_grant(&ctx, org, project, KIND_MACHINE_GRANT, &direct)
             .await
-            .map(|(row, _)| row.id)
+    })
+    .await;
+    let mut pool_row = f
+        .app
+        .deps
+        .resources
+        .get(KIND_MACHINE, &machine.encode())
+        .await
+        .unwrap()
+        .unwrap();
+    let pool = PublicId::new(IdKind::MachinePool);
+    pool_row.id = pool.encode();
+    pool_row.kind = KIND_MACHINE_POOL.to_owned();
+    pool_row.payload = json!({
+        "id":pool,"org_id":org,"name":"fixture","provider":"e2b","provider_config":{},
+        "created_at":pool_row.created_at,"updated_at":pool_row.updated_at
+    });
+    f.app.deps.resources.upsert(pool_row).await.unwrap();
+    let (pool_grant, _) = platform
+        .grant_machine_access(&ctx, org, project, pool, json!({}))
+        .await
+        .unwrap();
+    f.check("grant.updated", async || {
+        platform
+            .edit_pool_grant(
+                &ctx,
+                org,
+                project,
+                &pool_grant.id,
+                &json!({"enabled":false}),
+            )
+            .await
+    })
+    .await;
+    f.check("grant.revoked", async || {
+        platform
+            .revoke_machine_grant(&ctx, org, project, KIND_POOL_GRANT, &pool_grant.id)
+            .await
+    })
+    .await;
+    let (byo, token, _) = platform
+        .create_machine_and_daemon_token(&ctx, org, "revoked")
+        .await
+        .unwrap();
+    f.check("daemon.token_revoked", async || {
+        platform
+            .revoke_daemon_token(&ctx, org, byo.id, &token.encode())
+            .await
     })
     .await;
 

@@ -267,7 +267,16 @@ impl PlatformService {
             machine.status = MachineStatus::Offline;
             save_machine(&mut *tx, &row, machine, now).await?;
         }
-        tx.commit().await?;
+        let entry = self.audit.succeeded(
+            Some(org),
+            None,
+            Some(ctx.principal_id),
+            AuditCategory::MachineDaemon,
+            "daemon.token_revoked",
+            Some(token_id.to_owned()),
+            json!({"machine_id":machine_id}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok((closed, daemon_token_view(&revoked)))
     }
 

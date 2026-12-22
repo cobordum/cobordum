@@ -353,7 +353,16 @@ impl PlatformService {
             vec![]
         };
         tx.replace(&prior, &next).await?;
-        tx.commit().await?;
+        let entry = self.audit.succeeded(
+            Some(org),
+            Some(project),
+            Some(ctx.principal_id),
+            AuditCategory::Rbac,
+            "grant.updated",
+            Some(next.id.clone()),
+            json!({"grant_kind":KIND_POOL_GRANT,"resource_id":parent,"state":next.state}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         self.runtime.stop_revoked_processes(stops).await;
         Ok(next.payload)
     }
@@ -372,7 +381,16 @@ impl PlatformService {
         let now = self.deps.clock.now();
         let stops = machine_maintenance::withdraw_grant(&mut *tx, &row, now).await?;
         tx.remove(&row, now).await?;
-        tx.commit().await?;
+        let entry = self.audit.succeeded(
+            Some(org),
+            Some(project),
+            Some(ctx.principal_id),
+            AuditCategory::Rbac,
+            "grant.revoked",
+            Some(row.id.clone()),
+            json!({"grant_kind":kind,"resource_id":row.parent_id}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         self.runtime.stop_revoked_processes(stops).await;
         Ok(())
     }
