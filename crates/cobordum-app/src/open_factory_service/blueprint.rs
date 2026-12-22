@@ -497,7 +497,8 @@ impl OpenFactoryService {
         // 3. Explicit `VERDICT: <token>` line (case-insensitive, LAST `VERDICT:` line wins so
         //    rubric prose earlier in the message never causes false branch matches!).
         let mut matches: Vec<&CompiledBlueprintEdge> = Vec::new();
-        if let Some(verdict_token) = last_verdict(stage_output) {
+        let verdict = last_verdict(stage_output);
+        if let Some(verdict_token) = verdict {
             let lower_verdict = verdict_token.to_ascii_lowercase();
             matches = eligible_edges
                 .iter()
@@ -510,8 +511,10 @@ impl OpenFactoryService {
                 .collect();
         }
 
-        // 4. Deterministic keyword match in exact declared edge order
-        if matches.is_empty() {
+        // 4. Deterministic keyword match in exact declared edge order. A verdict
+        // that no condition names must not turn into a match on the prose
+        // around it, such as "the tests pass" before "VERDICT: fail".
+        if matches.is_empty() && verdict.is_none() {
             let lower_out = stage_output.to_ascii_lowercase();
             for edge in &eligible_edges {
                 match edge.when.as_deref() {

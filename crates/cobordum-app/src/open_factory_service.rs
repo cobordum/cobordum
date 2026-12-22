@@ -1927,7 +1927,9 @@ fn next_stage_directive<'a>(
 
 fn deterministic_verdict_matches(when_expr: &str, target_stage: &str, lower_verdict: &str) -> bool {
     let lower_when = when_expr.to_ascii_lowercase();
-    if lower_verdict == "changes_requested" {
+    // Models also write these words with hyphens.
+    let known = lower_verdict.replace('-', "_");
+    if known == "changes_requested" {
         return lower_when.contains("changes_requested")
             || lower_when.contains("changes requested");
     }
@@ -1935,15 +1937,15 @@ fn deterministic_verdict_matches(when_expr: &str, target_stage: &str, lower_verd
         return !lower_when.contains("changes_requested")
             && (lower_when.contains("verdict is pass") || contains_word(&lower_when, "pass"));
     }
-    if lower_verdict == "needs_spec" {
+    if known == "needs_spec" {
         return lower_when.contains("needs_spec")
             || lower_when.contains("specification")
             || target_stage.eq_ignore_ascii_case("spec");
     }
-    if lower_verdict == "direct_fix" {
+    if known == "direct_fix" {
         return lower_when.contains("direct_fix") || lower_when.contains("direct fix");
     }
-    if lower_verdict == "out_of_scope" {
+    if known == "out_of_scope" {
         return lower_when.contains("out_of_scope") || lower_when.contains("out of scope");
     }
     contains_word(&lower_when, lower_verdict)

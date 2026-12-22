@@ -519,7 +519,7 @@ async fn router_scope_scorer_and_judge_are_all_metered() {
 #[tokio::test]
 async fn a_verdict_only_selects_an_edge_that_it_matches_alone() {
     // The router always answers with the index of the last listed edge.
-    async fn route(edges: &str) -> (Vec<String>, Vec<String>) {
+    async fn route(output: &'static str, edges: &str) -> (Vec<String>, Vec<String>) {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/chat"))
@@ -532,7 +532,7 @@ async fn a_verdict_only_selects_an_edge_that_it_matches_alone() {
                         text.matches("target='").count() - 1
                     )
                 } else {
-                    "Looks fine.\nVERDICT: approved".to_owned()
+                    output.to_owned()
                 };
                 ollama_chat_response("worker", &answer, 1, 1)
             })
@@ -581,7 +581,9 @@ blueprint:
     }
 
     // Both conditions contain the word. Only a router can tell them apart.
+    const APPROVED: &str = "Looks fine.\nVERDICT: approved";
     let (stages, routers) = route(
+        APPROVED,
         r#"{stage: revise, when: "changes are not approved"}, {stage: end, when: "work is rejected"}, {stage: ship, when: "approved"}"#,
     )
     .await;
@@ -595,10 +597,22 @@ blueprint:
         r#"{stage: revise, when: "work is rejected"}, {stage: ship, when: "approved"}"#,
         r#"{stage: ship, when: "approved"}, {stage: ship, when: "approved with remarks"}, {stage: revise, when: "rejected"}"#,
     ] {
-        let (stages, routers) = route(edges).await;
+        let (stages, routers) = route(APPROVED, edges).await;
         assert_eq!(stages, ["review", "ship"], "{edges}");
         assert!(routers.is_empty(), "{edges}");
     }
+
+    // The word "pass" in the prose must not outweigh the verdict.
+    const FAILED: &str = "The tests pass, but a check is missing.\nVERDICT: fail";
+    let pass = r#"{stage: ship, when: "review verdict is pass"}"#;
+    let changes = r#"{stage: revise, when: "review verdict is changes_requested"}"#;
+    let (stages, routers) = route(FAILED, &format!("{pass}, {changes}")).await;
+    assert_eq!(stages, ["review", "revise"]);
+    assert_eq!(routers.len(), 1);
+    let hyphen = "The tests pass.\nVERDICT: changes-requested";
+    let (stages, routers) = route(hyphen, &format!("{changes}, {pass}")).await;
+    assert_eq!(stages, ["review", "revise"]);
+    assert!(routers.is_empty());
 }
 
 fn triggered(prompts: &[(&str, &str)]) -> OpenFactoryBundle {
