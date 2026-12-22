@@ -229,6 +229,7 @@ GET /api/v1/orgs/{orgID}/projects/{projectID}/agents/{agentID}/events/stream
   - `stream_deltas=true|false` — include token-by-token `model_output_delta` streaming events (default `false`).
 - Save the SSE `id` for each stream. A root stream assigns one increasing position across all descendants. A direct subagent stream uses the subagent's sequence. The JSON `sequence` always belongs to the event's owner.
 - When upgrading a mixed root and descendant stream from per-agent IDs, replay from zero once and deduplicate by the event's JSON `id`. Root-only and direct subagent streams retain their existing positions.
+- The server rechecks the credential, account and project role every 10 seconds. After a revocation, a stream can deliver events for up to about 10 seconds more before it closes. Reconnecting then returns 401 or 403. If the database cannot confirm access for 30 seconds, the stream sends an `error` event and closes. Reconnect from the last event ID.
 
 ```bash
 curl -N \

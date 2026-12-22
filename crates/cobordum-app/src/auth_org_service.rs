@@ -32,7 +32,7 @@ mod deletion;
 mod invitations;
 mod membership;
 mod oauth;
-pub use authentication::OAuthScope;
+pub use authentication::{CredentialRef, OAuthScope};
 pub use creation::OrganizationSetup;
 pub(crate) use membership::current_project_grant;
 pub use membership::{CurrentMembership, MemberAssistant};

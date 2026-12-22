@@ -6399,6 +6399,9 @@ paths:
       operationId: streamEvents
       tags: [Events]
       summary: Stream events
+      description: >-
+        Rechecks the caller's credential and project access every 10 seconds,
+        and closes the stream when either is withdrawn.
       parameters:
         - name: after_sequence
           in: query

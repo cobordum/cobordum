@@ -538,6 +538,7 @@ curl -N -H "Authorization: Bearer $COBORDUM_TOKEN" \
 
 - **Replay and resume** with `?after_sequence=<id>` or the `Last-Event-ID: <id>` header. Save the last durable SSE `id` for each stream. A root stream numbers all events from the root and its descendants together. A direct subagent stream uses its own sequence. A durable event's JSON `sequence` is local to the agent that emitted it.
 - **Named SSE event frames (7 total)**: `agent_input`, `model_output`, `tool_result`, `context_checkpoint`, `tool_call_update`, `model_output_delta` (when `stream_deltas=true`), and `error`, plus `:heartbeat` keep-alives every 10 seconds.
+- **Access changes**: the server rechecks the caller every 10 seconds and closes the stream when the credential or project access is gone.
 
 ---
 

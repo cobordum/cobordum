@@ -433,14 +433,7 @@ fn stream_event(
         },
     }
 }
-async fn root_channel(
-    app: &Application,
-    ctx: &AuthContext,
-    oid: PublicId,
-    pid: PublicId,
-    aid: PublicId,
-    header: Option<&str>,
-) -> axum::body::BodyDataStream {
+async fn root_channel(f: &Fixture, header: Option<&str>) -> axum::body::BodyDataStream {
     use axum::extract::{Path as AxumPath, Query, State};
     use cobordum_http::{
         auth_extract::AuthPrincipal,
@@ -450,10 +443,17 @@ async fn root_channel(
     if let Some(h) = header {
         headers.insert("last-event-id", h.parse().unwrap());
     }
+    let (ctx, _, credential) = f
+        .app
+        .auth_org
+        .authenticate_bearer_scoped(&f.pat, "/api/v1/orgs")
+        .await
+        .unwrap();
     stream_agent_events(
-        State(app.clone()),
-        AuthPrincipal(ctx.clone()),
-        AxumPath((oid.encode(), pid.encode(), aid.encode())),
+        State(f.app.clone()),
+        AuthPrincipal(ctx),
+        axum::Extension(credential),
+        AxumPath((f.org.encode(), f.project.encode(), f.root.encode())),
         headers,
         Query(StreamEventsQuery {
             after_sequence: Some(0),
@@ -498,7 +498,7 @@ async fn read_durable(stream: &mut axum::body::BodyDataStream) -> (i64, PublicId
 async fn root_reconnect_uses_tree_order_even_with_a_stale_query_cursor() {
     let f = Fixture::new().await;
     let child = PublicId::new(IdKind::Agent);
-    let mut stream = root_channel(&f.app, &f.ctx, f.org, f.project, f.root, None).await;
+    let mut stream = root_channel(&f, None).await;
     for (pos, owner, seq) in [(1, f.root, 1), (2, child, 1), (3, child, 2), (4, child, 3)] {
         let event = stream_event(&f.app, f.org, f.project, f.root, owner, seq);
         f.app.deps.events.append_event(&event).await.unwrap();
@@ -515,7 +515,7 @@ async fn root_reconnect_uses_tree_order_even_with_a_stale_query_cursor() {
         let event = stream_event(&f.app, f.org, f.project, f.root, owner, seq);
         f.app.deps.events.append_event(&event).await.unwrap();
     }
-    let mut resumed = root_channel(&f.app, &f.ctx, f.org, f.project, f.root, Some("4")).await;
+    let mut resumed = root_channel(&f, Some("4")).await;
     for expected in [
         (5, f.root, 2),
         (6, f.root, 3),
@@ -527,9 +527,116 @@ async fn root_reconnect_uses_tree_order_even_with_a_stale_query_cursor() {
 }
 
 #[tokio::test]
+async fn open_streams_end_after_access_is_withdrawn_but_survive_a_database_error() {
+    use cobordum_domain::rbac::{OrgRole, ProjectRole};
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("streams.db").display());
+    let store = Arc::new(UnifiedSqlStore::connect(&url).await.unwrap());
+    let f = Fixture::at(spawn_server_with_store(true, store).await).await;
+    let auth = &f.app.auth_org;
+    let (reader, reader_pat, _, _, _) = setup_user_org_project(&f.app, "reader@example.org").await;
+    let reader_ctx = auth
+        .build_auth_context(PrincipalKind::User, reader, true)
+        .await
+        .unwrap();
+    let invitation = auth
+        .create_invitation(&f.ctx, f.org, "reader@example.org", OrgRole::Member)
+        .await
+        .unwrap();
+    auth.respond_invitation(&reader_ctx, invitation.id, true)
+        .await
+        .unwrap();
+    auth.set_project_role(&f.ctx, f.org, f.project, reader, ProjectRole::Viewer)
+        .await
+        .unwrap();
+    let (org_key, org_key_token) = auth
+        .create_org_api_key(&f.ctx, f.org, "stream", OrgRole::Admin)
+        .await
+        .unwrap();
+    let (pat, pat_token) = auth.create_pat(&f.ctx, "stream").await.unwrap();
+
+    let open = async |token: &str| {
+        f.client
+            .get(f.url.replace("/inputs", "/events/stream"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+    };
+    let mut kept = open(&f.pat).await;
+    let mut withdrawn = Vec::new();
+    for token in [&reader_pat, &org_key_token, &pat_token] {
+        withdrawn.push(open(token).await);
+    }
+
+    // The first check fails in the database, which says nothing about access.
+    let db = sqlx::SqlitePool::connect(&url).await.unwrap();
+    sqlx::query("ALTER TABLE resources RENAME TO unavailable")
+        .execute(&db)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(11_000)).await;
+    sqlx::query("ALTER TABLE unavailable RENAME TO resources")
+        .execute(&db)
+        .await
+        .unwrap();
+    let publish = async |sequence| {
+        let event = stream_event(&f.app, f.org, f.project, f.root, f.root, sequence);
+        f.app.deps.events.append_event(&event).await.unwrap();
+        f.app
+            .deps
+            .event_bus
+            .publish_agent_stream(f.root, SseStreamEvent::AgentEvent(event))
+            .await
+            .unwrap();
+    };
+    publish(1).await;
+    read_until(&mut kept, "id: 1\n").await;
+    for stream in &mut withdrawn {
+        read_until(stream, "id: 1\n").await;
+    }
+
+    auth.remove_project_role(&f.ctx, f.org, f.project, reader)
+        .await
+        .unwrap();
+    auth.revoke_org_api_key(&f.ctx, f.org, org_key.id)
+        .await
+        .unwrap();
+    auth.revoke_pat(&f.ctx, pat.id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(11_000)).await;
+    publish(2).await;
+    read_until(&mut kept, "id: 2\n").await;
+    for stream in &mut withdrawn {
+        while let Some(frame) = tokio::time::timeout(Duration::from_secs(2), stream.chunk())
+            .await
+            .expect("a withdrawn stream must close")
+            .unwrap()
+        {
+            let frame = String::from_utf8_lossy(&frame);
+            assert!(!frame.contains("data:"), "{frame}");
+        }
+    }
+}
+
+/// Skip the heartbeats and events before `text`.
+async fn read_until(stream: &mut reqwest::Response, text: &str) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut read = String::new();
+        while !read.contains(text) {
+            let chunk = stream.chunk().await.unwrap().expect("the stream closed");
+            read.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn lagged_stream_recovers_multiple_pages_before_the_closing_error() {
     let f = Fixture::new().await;
-    let mut stream = root_channel(&f.app, &f.ctx, f.org, f.project, f.root, None).await;
+    let mut stream = root_channel(&f, None).await;
     for sequence in 1..=513 {
         let event = stream_event(&f.app, f.org, f.project, f.root, f.root, sequence);
         f.app.deps.events.append_event(&event).await.unwrap();
