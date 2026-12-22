@@ -1891,9 +1891,13 @@ fn directive_label(value: &str) -> &str {
 /// unlike in "changes requested earlier are resolved".
 fn last_verdict(text: &str) -> Option<String> {
     let value = last_directive(text, "verdict")?;
-    let token = directive_label(value.split_whitespace().next()?);
-    let token = token
-        .trim_end_matches(['.', ',', ';', ':'])
+    // The emphasis may enclose the whole directive and leave one marker here.
+    let token = value
+        .split_whitespace()
+        .next()?
+        .trim_matches(['.', ',', ';', ':', '*', '`', '\'', '"'])
+        .trim_start_matches("__")
+        .trim_end_matches("__")
         .to_ascii_lowercase();
     let line = value.to_ascii_lowercase();
     let line = line.trim_start_matches(|c: char| !c.is_alphanumeric());

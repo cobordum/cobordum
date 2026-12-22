@@ -703,6 +703,12 @@ mod routing_tests {
                 "changes_requested",
             ),
             ("VERDICT: needs-spec.", "needs_spec"),
+            ("**VERDICT: pass**.", "pass"),
+            ("__VERDICT: pass__ - all tests green", "pass"),
+            (
+                "**VERDICT: changes_requested** - two blockers",
+                "changes_requested",
+            ),
             ("VERDICT: out of scope", "out_of_scope"),
             (
                 "VERDICT: Changes requested earlier are resolved. PASS",
