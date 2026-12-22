@@ -242,6 +242,26 @@ impl AgentRuntimeService {
         Ok(true)
     }
 
+    /// Close a turn whose worker died. An agent row can stay unchanged during a
+    /// long healthy turn, so only holding the lease proves it has no owner.
+    pub(crate) async fn close_abandoned_turn(&self, agent_id: PublicId) -> DomainResult<bool> {
+        let Some((lease, _)) = TurnLease::acquire(self, agent_id, "maintenance").await? else {
+            return Ok(false);
+        };
+        let agent = self.get_agent_internal(agent_id).await?;
+        let abandoned = agent.state == AgentState::Active
+            && agent.activity_state == AgentActivityState::Running;
+        if abandoned {
+            self.close_failed_turn(&agent, lease.lock_id).await?;
+        }
+        lease.release().await;
+        // Input queued behind the dead turn needs no further message to run.
+        if abandoned && let Some(input) = self.next_runnable_input(agent_id).await? {
+            self.dispatch_async(input).await;
+        }
+        Ok(abandoned)
+    }
+
     /// Synchronous execution and background workers share admission and drainage.
     /// Boxing breaks the recursion through asynchronous tool dispatch.
     pub fn run_agent_turn(

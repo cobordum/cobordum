@@ -624,6 +624,7 @@ impl PlatformService {
         let expired_daemons = self.maint_expire_daemon_runtimes(now).await?;
         let expired_processes = self.maint_expire_process_tools(now).await?;
         let reaped_program_calls = self.maint_reap_program_tool_calls(now).await?;
+        let closed_abandoned_turns = self.maint_close_abandoned_turns().await?;
         let expired_custom_tools = self.maint_expire_custom_tools(now).await?;
         let resources = &*self.deps.resources;
         let observed_profiles = resources.count_live(KIND_AGENT_PROFILE, None).await?;
@@ -711,6 +712,7 @@ impl PlatformService {
             "jobs": jobs,
             "runtime_protection_deletions": protected_machines,
             "reaped_runtime_locks": reaped_locks,
+            "closed_abandoned_turns": closed_abandoned_turns,
             "audit_chain_valid": verification.valid,
             "audit_tip_sequence": verification.tip_sequence,
             "fired_cron_triggers": fired_crons,
@@ -978,6 +980,30 @@ impl PlatformService {
             }
         }
         Ok(reaped)
+    }
+
+    async fn maint_close_abandoned_turns(&self) -> DomainResult<usize> {
+        let mut rows = StateRows::new(self.deps.resources.as_ref(), KIND_AGENT, "active");
+        let mut closed = 0usize;
+        while let Some(row) = rows.next().await? {
+            let Ok(id) = PublicId::parse(IdKind::Agent, &row.id) else {
+                continue;
+            };
+            if row.payload["activity_state"] != "running"
+                || self.deps.events.has_runtime_lock(id).await?
+            {
+                continue;
+            }
+            // Another worker can win the lease, and one bad row must not
+            // block the jobs after this one.
+            match self.runtime.close_abandoned_turn(id).await {
+                Ok(done) => closed += usize::from(done),
+                Err(error) => {
+                    tracing::warn!(agent_id = %id, %error, "could not close abandoned turn");
+                }
+            }
+        }
+        Ok(closed)
     }
 
     async fn maint_service_deliveries(

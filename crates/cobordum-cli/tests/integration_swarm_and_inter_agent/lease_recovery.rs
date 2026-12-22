@@ -203,3 +203,91 @@ async fn synchronous_send_to_a_busy_agent_is_queued_without_an_error() {
         .unwrap();
     assert_eq!(run_next(&app, agent.id).await.final_response, "done");
 }
+
+#[tokio::test]
+async fn maintenance_closes_a_turn_whose_worker_died() {
+    let app = scripted_app(|req| {
+        if req.messages.len() == 1 {
+            tool_call_resp("ticket", "lookup_ticket", json!({"ticket": "a"}))
+        } else {
+            text_resp("follow-up done")
+        }
+    })
+    .await;
+    let (ctx, _, org, project) = setup_user_org_project(&app).await;
+    let (agent, run) = launch(&app, &ctx, org, project, CUSTOM, Some("lookup")).await;
+    let form = run.unwrap().paused_on_interaction.unwrap();
+    // A worker that dies here leaves Running, an open call and no lease.
+    let mut row = app
+        .deps
+        .resources
+        .get("agent", &agent.id.encode())
+        .await
+        .unwrap()
+        .unwrap();
+    row.payload["activity_state"] = json!("running");
+    app.deps.resources.upsert(row).await.unwrap();
+    app.agent_runtime
+        .send_input(
+            &ctx,
+            org,
+            project,
+            agent.id,
+            new_msg("follow-up"),
+            AgentInputDeliveryMode::Queued,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let activity = async || {
+        app.agent_runtime
+            .get_agent_internal(agent.id)
+            .await
+            .unwrap()
+            .activity_state
+    };
+    let lease = app
+        .deps
+        .events
+        .try_acquire_runtime_lock(agent.id, "live", 90)
+        .await
+        .unwrap()
+        .unwrap();
+    let report = app.platform.run_maintenance_cycle().await.unwrap();
+    assert_eq!(report["closed_abandoned_turns"], 0);
+    assert_eq!(activity().await, AgentActivityState::Running);
+    app.deps
+        .events
+        .release_runtime_lock(agent.id, lease)
+        .await
+        .unwrap();
+    for closed in [1, 0] {
+        let report = app.platform.run_maintenance_cycle().await.unwrap();
+        assert_eq!(report["closed_abandoned_turns"], closed);
+        assert_eq!(activity().await, AgentActivityState::Idle);
+    }
+    let row = app
+        .deps
+        .resources
+        .get(KIND_INTERACTION, &form.encode())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(row.state.as_deref(), Some("open"));
+    let events = app.deps.events.list_events(agent.id, 0, 100).await.unwrap();
+    let results = events
+        .iter()
+        .filter(|e| matches!(e.payload, AgentEventPayload::ToolResult { .. }))
+        .count();
+    assert_eq!(results, 1);
+    assert!(!app.deps.events.has_runtime_lock(agent.id).await.unwrap());
+    assert_eq!(
+        run_next(&app, agent.id).await.final_response,
+        "follow-up done"
+    );
+    app.agent_runtime
+        .wait_for_agents_settled(&[agent.id], None, org, project, Duration::from_secs(2))
+        .await
+        .unwrap();
+}
