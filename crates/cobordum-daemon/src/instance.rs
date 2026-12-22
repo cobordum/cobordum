@@ -98,13 +98,14 @@ fn read_pid_file(state_dir: &Path) -> Option<u32> {
     std::fs::read_to_string(pid_path(state_dir))
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
-        .filter(|&pid| pid > 1 && pid != std::process::id())
+        .filter(|&pid| pid > 0 && pid != std::process::id())
 }
 
 /// A daemon from before the lock existed has only a PID file. Require proof
 /// of identity, because that PID can belong to another process by now.
 async fn unlocked_daemon(state_dir: &Path, ipc_socket: &Path) -> Option<u32> {
-    let pid = read_pid_file(state_dir).filter(|&pid| is_pid_running(pid))?;
+    // PID 1 always runs. Only the lock can show that it is a daemon.
+    let pid = read_pid_file(state_dir).filter(|&pid| pid > 1 && is_pid_running(pid))?;
     if is_daemon(pid, ipc_socket).await {
         return Some(pid);
     }

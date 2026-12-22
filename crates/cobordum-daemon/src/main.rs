@@ -1114,9 +1114,17 @@ fn save_config_file(
     write_res
 }
 
+/// Keep `@path` valid for a daemon that starts in another directory.
+fn absolute_key_file(raw: String) -> std::io::Result<String> {
+    match raw.strip_prefix('@') {
+        Some(path) => Ok(format!("@{}", std::path::absolute(path)?.display())),
+        None => Ok(raw),
+    }
+}
+
 fn load_inline_or_file_json(raw: &str) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let content = if let Some(path) = raw.strip_prefix('@') {
-        std::fs::read_to_string(path)?
+        std::fs::read_to_string(path).map_err(|e| format!("cannot read '{path}': {e}"))?
     } else {
         raw.to_owned()
     };
@@ -1834,7 +1842,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let state_dir = resolve_state_dir(&cli)?;
     let saved_cfg = load_config_file(&state_dir);
-    let ipc_socket = resolve_ipc_socket(&cli, &state_dir, saved_cfg.as_ref());
+    // `install` saves this path, which must work from any directory.
+    let ipc_socket = std::path::absolute(resolve_ipc_socket(&cli, &state_dir, saved_cfg.as_ref()))?;
 
     match command {
         DaemonCommand::Start { .. } => {
@@ -1872,6 +1881,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or("COBORDUM_MACHINE_TOKEN is required for install")?;
             let (api_url, require_pqc_grants, broker_pubkey_json) =
                 connection_settings(&cli, saved_cfg.as_ref());
+            let broker_pubkey_json = match broker_pubkey_json {
+                Some(raw) => Some(absolute_key_file(raw)?),
+                None => None,
+            };
             let cfg = DaemonConfigFile {
                 api_url,
                 machine_token: token,
@@ -1916,9 +1929,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         DaemonCommand::Restart => {
-            let running = running_socket(&state_dir, saved_cfg.as_ref(), &ipc_socket).await?;
-            instance::stop(&state_dir, &running).await?;
-            let installed = load_config_file(&state_dir).is_some();
+            // Check this first: a failed restart must not stop the daemon.
+            let installed = saved_cfg.is_some();
             if !installed && cli.machine_token.is_none() {
                 return Err(format!(
                     "no daemon config found at '{}'; run `cobordum-daemon install` first",
@@ -1926,6 +1938,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .into());
             }
+            let running = running_socket(&state_dir, saved_cfg.as_ref(), &ipc_socket).await?;
+            instance::stop(&state_dir, &running).await?;
             let flags = instance::given_flags(&args);
             let pid = if installed {
                 instance::spawn_installed(&state_dir, flags).await?

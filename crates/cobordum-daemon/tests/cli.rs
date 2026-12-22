@@ -307,3 +307,66 @@ fn help_does_not_show_the_machine_token() {
     assert!(text.contains("COBORDUM_MACHINE_TOKEN"), "{text}");
     assert!(!text.contains("cbdm_private"), "{text}");
 }
+
+#[test]
+fn an_installed_daemon_restarts_from_another_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let state = home.join("state");
+    let _cleanup = Installed(&state);
+    std::fs::write(
+        home.join("keys.json"),
+        r#"{"key_id": "broker", "public_key_bundle_b64": "AAAA"}"#,
+    )
+    .unwrap();
+    let install = daemon(Path::new("state"))
+        .current_dir(&home)
+        .args(["--broker-pubkey-json", "@keys.json", "install"])
+        .output()
+        .unwrap();
+    assert!(install.status.success(), "{install:?}");
+    let restart = daemon(&state)
+        .current_dir("/")
+        .arg("restart")
+        .output()
+        .unwrap();
+    assert_eq!(json(&restart)["status"], "restarted");
+    let status = json(&run(&state, &["status"]));
+    assert_eq!(status["status"], "running");
+    assert_eq!(
+        status["ipc_socket"],
+        state.join("daemon.sock").to_str().unwrap()
+    );
+}
+
+#[test]
+fn a_restart_that_cannot_succeed_leaves_the_daemon_running() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut running = Reaped(daemon(dir).arg("start").spawn().unwrap());
+    eventually("the daemon must start", || dir.join("daemon.pid").exists());
+    let restart = Command::new(env!("CARGO_BIN_EXE_cobordum-daemon"))
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .arg("--state-dir")
+        .arg(dir)
+        .arg("restart")
+        .output()
+        .unwrap();
+    assert!(!restart.status.success());
+    assert!(String::from_utf8_lossy(&restart.stderr).contains("install"));
+    assert!(running.0.try_wait().unwrap().is_none());
+    assert_eq!(json(&run(dir, &["status"]))["pid"], running.0.id());
+}
+
+/// PID 1 is the daemon itself in a container that runs nothing else.
+#[test]
+fn status_finds_a_daemon_that_is_the_first_process_of_its_container() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pid_file = tmp.path().join("daemon.pid");
+    std::fs::write(&pid_file, "1").unwrap();
+    assert_eq!(json(&run(tmp.path(), &["status"]))["pid"], Value::Null);
+    let lock = std::fs::File::create(tmp.path().join("daemon.lock")).unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(json(&run(tmp.path(), &["status"]))["pid"], 1);
+}
