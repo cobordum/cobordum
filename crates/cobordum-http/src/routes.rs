@@ -120,6 +120,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
@@ -1471,6 +1472,9 @@ async fn list_org_audit_logs(
     Ok(Json(serde_json::json!({"entries": entries})))
 }
 
+/// A verification rehashes the installation's log from its first entry.
+static AUDIT_VERIFICATION: Semaphore = Semaphore::const_new(1);
+
 async fn verify_org_audit_logs(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
@@ -1478,6 +1482,18 @@ async fn verify_org_audit_logs(
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::OrgManage)?;
+    limit_attempts(
+        &app,
+        &format!("audit:verify:{oid}"),
+        6,
+        "too many audit verifications; try again later",
+    )
+    .await?;
+    // One user can manage many organizations, so also run one at a time.
+    let _permit = AUDIT_VERIFICATION
+        .acquire()
+        .await
+        .map_err(|e| DomainError::internal(e.to_string()))?;
     let (verification, checkpoint) = app.audit.verify_and_checkpoint(true).await?;
     Ok(Json(serde_json::json!({
         "verification": verification,

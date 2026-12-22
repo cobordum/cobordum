@@ -1128,3 +1128,24 @@ async fn actor_and_input_share_one_admission_and_replay_cannot_mutate_an_actor()
 
 #[path = "cron_contracts.rs"]
 mod cron_contracts;
+
+#[tokio::test]
+async fn on_demand_audit_verification_is_limited_per_organization() {
+    let f = Fixture::new().await;
+    let base = f.url.split("/projects/").next().unwrap();
+    let verify = || {
+        f.client
+            .post(format!("{base}/audit-logs/verify"))
+            .bearer_auth(&f.pat)
+            .send()
+    };
+    for _ in 0..6 {
+        assert_eq!(verify().await.unwrap().status(), 200);
+    }
+    let limited = verify().await.unwrap();
+    assert_eq!(limited.status(), 429);
+    assert!(limited.headers().contains_key("retry-after"));
+    // Scheduled maintenance does not share the limit.
+    let (report, _) = f.app.audit.verify_and_checkpoint(true).await.unwrap();
+    assert!(report.valid);
+}

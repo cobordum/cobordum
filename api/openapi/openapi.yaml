@@ -11119,7 +11119,8 @@ paths:
       tags: [Audit]
       summary: Verify the deployment audit log
       description: Requires OrgManage. Checks a fixed prefix of the shared log, including other organizations. Only the aggregate
-        verification result and checkpoint are returned.
+        verification result and checkpoint are returned. Limited to 6 requests per minute for each organization. Returns
+        429 with Retry-After above that rate.
       security:
         - bearerAuth: []
         - browserSessionCookie: []
