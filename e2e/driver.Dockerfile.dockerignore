@@ -1,0 +1,5 @@
+*
+!/review/**
+!/e2e/suite/**
+!/api/openapi/openapi.yaml
+**/__pycache__

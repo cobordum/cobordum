@@ -128,10 +128,11 @@ class Provider(BaseHTTPRequestHandler):
 
 
 class Client:
-    def __init__(self, port, spec):
+    def __init__(self, port, spec, host=HOST):
+        self.host = host
         self.port = port
         self.spec = spec
-        self.headers = {"Content-Type": "application/json", "Origin": f"http://{HOST}:{port}"}
+        self.headers = {"Content-Type": "application/json", "Origin": f"http://{host}:{port}"}
         self.paths = {}
         self.checked = set()
         self.rejections = set()
@@ -143,7 +144,7 @@ class Client:
                     self.paths[name] = (method.upper(), path, operation)
 
     def send(self, method, url, data=None, *, headers=None, binary=False):
-        with contextlib.closing(http.client.HTTPConnection(HOST, self.port, timeout=30)) as conn:
+        with contextlib.closing(http.client.HTTPConnection(self.host, self.port, timeout=30)) as conn:
             headers = {**self.headers, **(headers or {})}
             if isinstance(data, Upload):
                 headers["Content-Type"] = data.content_type

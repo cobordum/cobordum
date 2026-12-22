@@ -1,4 +1,4 @@
-.PHONY: dev postgres-test api-contracts verify fmt-check test clippy proofs review k8s-check e2e-ollama docker evidence-test evidence
+.PHONY: dev e2e postgres-test api-contracts verify fmt-check test clippy proofs review k8s-check e2e-ollama docker evidence-test evidence
 
 # Zero-infrastructure local run (embedded SQLite, zero Redis/S3/Nginx)
 dev:
@@ -25,6 +25,10 @@ api-contracts:
 	cargo build --locked -p cobordum-cli
 	@dir=$$(cargo metadata --locked --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])') && \
 	python3 review/http_contracts.py --binary "$$dir/debug/cobordum"
+
+# Run the end-to-end suite on a disposable Docker Compose stack (Rauthy, OpenObserve, Forgejo, PostgreSQL, Docker Engine)
+e2e:
+	python3 e2e/run.py
 
 # Run live end-to-end tests against local Ollama (http://127.0.0.1:11434)
 e2e-ollama:
