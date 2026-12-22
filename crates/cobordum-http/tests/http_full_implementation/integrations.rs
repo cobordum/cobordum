@@ -3,8 +3,11 @@
 use super::*;
 use cobordum_app::platform_service::{KIND_INTEGRATION, KIND_INTEGRATION_SUB};
 use cobordum_domain::agent_config::ConfigSourceFormat;
+use cobordum_domain::error::DomainResult;
 use cobordum_domain::sandbox_contract::TaintLevel;
+use cobordum_domain::secret::{EncryptedSecretEnvelope, SecretEnvelopeAad};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use tokio::time::{Duration, sleep, timeout};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -91,7 +94,11 @@ impl Fixture {
     }
     async fn integration(&self, kind: &str, settings: Value) -> String {
         let created = self
-            .post("integrations", json!({"name":"fixture","kind":kind}), 201)
+            .post(
+                "integrations",
+                json!({"name":format!("f{:.24}", Uuid::new_v4().simple().to_string()),"kind":kind}),
+                201,
+            )
             .await;
         let id = created["integration"]["id"].as_str().unwrap();
         self.post(
@@ -1514,3 +1521,120 @@ mod durable_webhook;
 
 #[path = "trace_context.rs"]
 mod trace_context;
+
+/// Count the credential decryptions that a request causes.
+struct CountingCrypto(Aes256GcmEnvelopeCrypto, std::sync::atomic::AtomicUsize);
+
+impl CountingCrypto {
+    fn take(&self) -> usize {
+        self.1.swap(0, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl cobordum_ports::crypto::SecretEnvelopePort for CountingCrypto {
+    fn active_key_id(&self) -> &str {
+        self.0.active_key_id()
+    }
+    fn encrypt_payload(
+        &self,
+        aad: &SecretEnvelopeAad,
+        payload: &BTreeMap<String, String>,
+    ) -> DomainResult<EncryptedSecretEnvelope> {
+        self.0.encrypt_payload(aad, payload)
+    }
+    fn decrypt_payload(
+        &self,
+        aad: &SecretEnvelopeAad,
+        envelope: &EncryptedSecretEnvelope,
+    ) -> DomainResult<BTreeMap<String, String>> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.decrypt_payload(aad, envelope)
+    }
+    fn rewrap_envelope(
+        &self,
+        aad: &SecretEnvelopeAad,
+        envelope: &EncryptedSecretEnvelope,
+    ) -> DomainResult<EncryptedSecretEnvelope> {
+        self.0.rewrap_envelope(aad, envelope)
+    }
+    fn seal_stateless_token(&self, purpose: &str, plaintext: &[u8]) -> DomainResult<String> {
+        self.0.seal_stateless_token(purpose, plaintext)
+    }
+    fn unseal_stateless_token(&self, purpose: &str, token: &str) -> DomainResult<Vec<u8>> {
+        self.0.unseal_stateless_token(purpose, token)
+    }
+}
+
+#[tokio::test]
+async fn unauthenticated_callbacks_cannot_decrypt_every_tenant_credential() {
+    let store = Arc::new(UnifiedSqlStore::connect("sqlite::memory:").await.unwrap());
+    let crypto = Arc::new(CountingCrypto(
+        Aes256GcmEnvelopeCrypto::dev_default().unwrap(),
+        Default::default(),
+    ));
+    let (addr, app) =
+        spawn_server_with(false, store, |deps| deps.secret_crypto = crypto.clone()).await;
+    let f = Fixture::at(addr, app).await;
+    let first = f.integration("slack_thread", json!({"team_id":"T1"})).await;
+    for team in ["T2", "T3", "T4"] {
+        f.integration("slack_thread", json!({"team_id":team})).await;
+    }
+    f.integration("github_pr", json!({"installation_id":"7"}))
+        .await;
+    f.attach(&first, &f.agent, 201).await;
+    crypto.take();
+
+    let now = f.app.deps.clock.now().timestamp();
+    let forged = format!("v0={}", "ab".repeat(32));
+    let send = async |path: &str, headers: &[(&str, String)]| {
+        let mut request = f
+            .client
+            .post(format!("{}/api/integrations/{path}", f.base))
+            .header("content-type", "application/json")
+            .body(json!({"team_id":"T1"}).to_string());
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        request.send().await.unwrap().status().as_u16()
+    };
+    let slack = |ts: i64, signature: &str| {
+        [
+            ("x-slack-request-timestamp", ts.to_string()),
+            ("x-slack-signature", signature.to_owned()),
+        ]
+    };
+    for headers in [
+        &[][..],
+        &slack(now, &forged)[..1],
+        &slack(now, "v0=ab"),
+        &slack(now - 301, &forged),
+        &slack(now + 400, &forged),
+        &slack(i64::MIN, &forged),
+    ] {
+        assert_eq!(send("slack/events", headers).await, 401, "{headers:?}");
+    }
+    assert_eq!(send("github/events", &[]).await, 401);
+    let short = [("x-hub-signature-256", "sha256=ab".to_owned())];
+    assert_eq!(send("github/events", &short).await, 401);
+    assert_eq!(crypto.take(), 0, "a malformed callback must not decrypt");
+
+    // The claimed team selects its own key, and other tenants stay untouched.
+    assert_eq!(f.slack("signed", "T1").await, 1);
+    assert_eq!(crypto.take(), 1);
+    // A signed callback for an unknown team is still acknowledged.
+    assert_eq!(f.slack("other", "T9").await, 0);
+    crypto.take();
+    // Forgeries exhaust the scan, but not the callbacks of a known team.
+    let mut limited = false;
+    for _ in 0..70 {
+        limited = send("slack/events", &slack(now, &forged)).await == 429;
+        if limited {
+            break;
+        }
+    }
+    assert!(limited, "the scan of other tenants must be limited");
+    crypto.take();
+    assert_eq!(send("slack/events", &slack(now, &forged)).await, 429);
+    assert_eq!(crypto.take(), 1);
+    assert_eq!(f.slack("later", "T1").await, 1);
+}

@@ -4,100 +4,88 @@ use super::*;
 use cobordum_domain::interaction::AgentInteractionKind;
 use serde_json::Value;
 
-fn verify_slack_hmac(
-    headers: &HeaderMap,
-    body: &[u8],
-    secret: &str,
-    now_unix: i64,
-) -> DomainResult<()> {
-    let ts_str = headers
-        .get("x-slack-request-timestamp")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| DomainError::unauthorized("missing X-Slack-Request-Timestamp"))?;
-    let ts: i64 = ts_str
-        .parse()
-        .map_err(|_| DomainError::unauthorized("invalid X-Slack-Request-Timestamp"))?;
-    if now_unix.abs_diff(ts) > 300 {
-        return Err(DomainError::unauthorized(
-            "Slack webhook timestamp skew exceeded 5 minutes",
-        ));
-    }
-    let sig_hdr = headers
-        .get("x-slack-signature")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("v0="))
-        .ok_or_else(|| DomainError::unauthorized("missing or malformed X-Slack-Signature"))?;
-    let provided = hex::decode(sig_hdr)
-        .map_err(|_| DomainError::unauthorized("invalid hex in X-Slack-Signature"))?;
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
-        .map_err(|_| DomainError::internal("invalid HMAC key"))?;
-    mac.update(format!("v0:{ts_str}:").as_bytes());
-    mac.update(body);
-    let expected = mac.finalize().into_bytes();
-    if !bool::from(expected.as_slice().ct_eq(&provided)) {
-        return Err(DomainError::unauthorized("invalid Slack webhook signature"));
-    }
-    Ok(())
+/// The parts of a callback that can be rejected without any stored key.
+/// Parse them before reading integrations or decrypting a credential.
+struct Signed<'a> {
+    signature: Vec<u8>,
+    timestamp: &'a str,
 }
 
-fn verify_github_hmac(headers: &HeaderMap, body: &[u8], secret: &str) -> DomainResult<()> {
-    let sig_hdr = headers
-        .get("x-hub-signature-256")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("sha256="))
-        .ok_or_else(|| DomainError::unauthorized("missing or malformed X-Hub-Signature-256"))?;
-    let provided = hex::decode(sig_hdr)
-        .map_err(|_| DomainError::unauthorized("invalid hex in X-Hub-Signature-256"))?;
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
-        .map_err(|_| DomainError::internal("invalid HMAC key"))?;
-    mac.update(body);
-    let expected = mac.finalize().into_bytes();
-    if !bool::from(expected.as_slice().ct_eq(&provided)) {
-        return Err(DomainError::unauthorized(
-            "invalid GitHub webhook signature",
-        ));
-    }
-    Ok(())
+fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-fn verify_discord_ed25519(
-    headers: &HeaderMap,
-    body: &[u8],
-    pub_hex: &str,
-    now_unix: i64,
-) -> DomainResult<()> {
-    let sig_hex = headers
-        .get("x-signature-ed25519")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| DomainError::unauthorized("missing X-Signature-Ed25519"))?;
-    let ts = headers
-        .get("x-signature-timestamp")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| DomainError::unauthorized("missing X-Signature-Timestamp"))?;
-    let ts_secs: i64 = ts
+fn fresh_timestamp<'a>(headers: &'a HeaderMap, name: &str, now: i64) -> DomainResult<&'a str> {
+    let raw = header(headers, name)
+        .ok_or_else(|| DomainError::unauthorized(format!("missing {name}")))?;
+    let sent: i64 = raw
         .parse()
-        .map_err(|_| DomainError::unauthorized("invalid X-Signature-Timestamp"))?;
-    if now_unix.abs_diff(ts_secs) > 300 {
+        .map_err(|_| DomainError::unauthorized(format!("invalid {name}")))?;
+    if now.abs_diff(sent) > 300 {
         return Err(DomainError::unauthorized(
-            "Discord webhook timestamp skew exceeded 5 minutes",
+            "webhook timestamp skew exceeded 5 minutes",
         ));
     }
-    let pk_bytes: [u8; 32] = hex::decode(pub_hex.trim())
-        .ok()
-        .and_then(|b| b.try_into().ok())
-        .ok_or_else(|| DomainError::internal("invalid Discord Ed25519 public key hex"))?;
-    let sig_bytes: [u8; 64] = hex::decode(sig_hex.trim())
-        .ok()
-        .and_then(|b| b.try_into().ok())
-        .ok_or_else(|| DomainError::unauthorized("invalid Discord Ed25519 signature hex"))?;
-    let vk = ed25519_dalek::VerifyingKey::from_bytes(&pk_bytes)
-        .map_err(|_| DomainError::internal("invalid Discord Ed25519 public key"))?;
-    let sig = ed25519_dalek::Signature::from_bytes(&sig_bytes);
-    let mut msg = Vec::with_capacity(ts.len() + body.len());
-    msg.extend_from_slice(ts.as_bytes());
-    msg.extend_from_slice(body);
-    vk.verify_strict(&msg, &sig)
-        .map_err(|_| DomainError::unauthorized("invalid Discord interaction signature"))
+    Ok(raw)
+}
+
+fn signature<const N: usize>(
+    headers: &HeaderMap,
+    name: &str,
+    prefix: &str,
+) -> DomainResult<Vec<u8>> {
+    header(headers, name)
+        .and_then(|s| s.trim().strip_prefix(prefix))
+        .and_then(|s| hex::decode(s).ok())
+        .filter(|bytes| bytes.len() == N)
+        .ok_or_else(|| DomainError::unauthorized(format!("missing or malformed {name}")))
+}
+
+impl<'a> Signed<'a> {
+    fn slack(headers: &'a HeaderMap, now: i64) -> DomainResult<Self> {
+        Ok(Self {
+            timestamp: fresh_timestamp(headers, "x-slack-request-timestamp", now)?,
+            signature: signature::<32>(headers, "x-slack-signature", "v0=")?,
+        })
+    }
+
+    fn github(headers: &'a HeaderMap) -> DomainResult<Self> {
+        Ok(Self {
+            timestamp: "",
+            signature: signature::<32>(headers, "x-hub-signature-256", "sha256=")?,
+        })
+    }
+
+    fn discord(headers: &'a HeaderMap, now: i64) -> DomainResult<Self> {
+        Ok(Self {
+            timestamp: fresh_timestamp(headers, "x-signature-timestamp", now)?,
+            signature: signature::<64>(headers, "x-signature-ed25519", "")?,
+        })
+    }
+
+    fn verify_hmac(&self, signed: &[&[u8]], secret: &str) -> bool {
+        let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes()) else {
+            return false;
+        };
+        for part in signed {
+            mac.update(part);
+        }
+        mac.finalize()
+            .into_bytes()
+            .as_slice()
+            .ct_eq(&self.signature)
+            .into()
+    }
+
+    fn verify_ed25519(&self, body: &[u8], public_key: &str) -> bool {
+        let key = hex::decode(public_key.trim())
+            .ok()
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            .and_then(|b| ed25519_dalek::VerifyingKey::from_bytes(&b).ok());
+        let signature = ed25519_dalek::Signature::from_slice(&self.signature);
+        let message = [self.timestamp.as_bytes(), body].concat();
+        matches!((key, signature), (Some(k), Ok(s)) if k.verify_strict(&message, &s).is_ok())
+    }
 }
 
 async fn load_connected_integrations(
@@ -315,64 +303,138 @@ async fn try_resolve_interaction_from_webhook(
     Ok(Some(approved))
 }
 
-/// A global key authorizes only integrations that have no dedicated key.
-/// An unavailable credential must not enable an unsigned fallback.
+/// How to authenticate one provider's callbacks.
+struct Provider<'a> {
+    name: &'a str,
+    /// Integration fields that hold a dedicated key.
+    fields: &'a [&'a str],
+    /// Environment variable with the installation's shared key.
+    env_key: &'a str,
+    /// Accept unsigned callbacks if the installation allows insecure defaults.
+    unsigned_dev: bool,
+}
+
+/// Return the integrations that both match the callback and verify its
+/// signature. A shared key authorizes only integrations without a dedicated
+/// key. An unavailable credential must not enable an unsigned fallback.
+///
+/// The identifiers behind `relevant` are not authenticated yet. They only
+/// select which keys to try first. A callback signed by any other installed
+/// integration is still acknowledged, because providers disable endpoints
+/// that keep rejecting their events. Limit that scan, since each attempt can
+/// decrypt a credential for every integration of every tenant.
 async fn authenticate_provider(
     app: &Application,
     connected: Vec<Integration>,
-    keys: &[&str],
-    env_key: &str,
-    allow_unsigned_dev: bool,
-    verify: impl Fn(&str) -> DomainResult<()>,
+    provider: &Provider<'_>,
+    relevant: impl Fn(&Integration) -> bool,
+    verify: impl Fn(&str) -> bool,
 ) -> DomainResult<Vec<Integration>> {
+    let verified = async |itg: &Integration| {
+        resolve_integration_secret_field(app, itg, provider.fields)
+            .await
+            .is_some_and(|key| verify(&key))
+    };
+    let (dedicated, shared): (Vec<_>, Vec<_>) = connected
+        .into_iter()
+        .partition(|itg| has_per_integration_secret(itg, provider.fields));
+    let has_dedicated = !dedicated.is_empty();
+    let (candidates, others): (Vec<_>, Vec<_>) = dedicated.into_iter().partition(&relevant);
     let mut matched = Vec::new();
-    let mut shared = Vec::new();
-    let mut dedicated = false;
-    for itg in connected {
-        if has_per_integration_secret(&itg, keys) {
-            dedicated = true;
-            if let Some(key) = resolve_integration_secret_field(app, &itg, keys).await
-                && verify(&key).is_ok()
-            {
-                matched.push(itg);
+    for itg in candidates {
+        if verified(&itg).await {
+            matched.push(itg);
+        }
+    }
+    let shared = shared.into_iter().filter(&relevant);
+    let global = std::env::var(provider.env_key)
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    match &global {
+        Some(key) if verify(key) => {
+            matched.extend(shared);
+            return Ok(matched);
+        }
+        _ if !matched.is_empty() => return Ok(matched),
+        None if !has_dedicated
+            && provider.unsigned_dev
+            && app.deps.config.allow_insecure_dev_defaults =>
+        {
+            return Ok(shared.collect());
+        }
+        _ => {}
+    }
+    if !others.is_empty() {
+        let bucket = format!("webhook:scan:{}", provider.name);
+        limit_attempts(app, &bucket, 60, "too many unrecognized webhook callbacks").await?;
+        for itg in others {
+            if verified(&itg).await {
+                return Ok(matched);
             }
-        } else {
-            shared.push(itg);
         }
     }
-    let global = std::env::var(env_key).ok().filter(|v| !v.trim().is_empty());
-    if let Some(key) = global {
-        match verify(&key) {
-            Ok(()) => matched.extend(shared),
-            Err(err) if matched.is_empty() => return Err(err),
-            Err(_) => {}
-        }
-    } else if matched.is_empty() {
-        if dedicated || !allow_unsigned_dev || !app.deps.config.allow_insecure_dev_defaults {
-            return Err(DomainError::unauthorized("no matching provider signature"));
-        }
-        return Ok(shared);
+    Err(DomainError::unauthorized("no matching provider signature"))
+}
+
+/// Without a usable signature only the insecure development path can still
+/// accept the callback.
+fn require_signed<'a>(
+    app: &Application,
+    provider: &Provider<'_>,
+    signed: DomainResult<Signed<'a>>,
+) -> DomainResult<Option<Signed<'a>>> {
+    match signed {
+        Ok(signed) => Ok(Some(signed)),
+        Err(_) if provider.unsigned_dev && app.deps.config.allow_insecure_dev_defaults => Ok(None),
+        Err(err) => Err(err),
     }
-    Ok(matched)
 }
 
 async fn authenticate_slack_webhook(
     app: &Application,
     headers: &HeaderMap,
     raw_body: &[u8],
-    allow_unsigned_dev: bool,
+    body: &Value,
+    unsigned_dev: bool,
 ) -> DomainResult<Vec<Integration>> {
+    let provider = Provider {
+        name: "slack",
+        fields: &["signing_secret"],
+        env_key: "SLACK_SIGNING_SECRET",
+        unsigned_dev,
+    };
     let now = app.deps.clock.now().timestamp();
+    let signed = require_signed(app, &provider, Signed::slack(headers, now))?;
     let integrations = load_connected_integrations(app, IntegrationKind::SlackThread).await?;
     authenticate_provider(
         app,
         integrations,
-        &["signing_secret"],
-        "SLACK_SIGNING_SECRET",
-        allow_unsigned_dev,
-        |secret| verify_slack_hmac(headers, raw_body, secret, now),
+        &provider,
+        |itg| matches_slack_team(itg, body),
+        |secret| {
+            signed.as_ref().is_some_and(|s| {
+                let prefix = format!("v0:{}:", s.timestamp);
+                s.verify_hmac(&[prefix.as_bytes(), raw_body], secret)
+            })
+        },
     )
     .await
+}
+
+/// Parse a body for routing before it is authenticated. Report a malformed
+/// one only to a caller with a valid signature.
+fn json_body(raw: &[u8]) -> DomainResult<Value> {
+    serde_json::from_slice(raw)
+        .map_err(|e| DomainError::validation(format!("invalid JSON body: {e}")))
+}
+
+fn slack_action_body(headers: &HeaderMap, raw: &Bytes) -> DomainResult<Value> {
+    let parsed = parse_json_or_form_body(headers, raw)?;
+    match parsed.get("payload").and_then(Value::as_str) {
+        Some(payload) => serde_json::from_str(payload)
+            .map_err(|e| DomainError::validation(format!("invalid Slack payload JSON: {e}"))),
+        None => Ok(parsed),
+    }
 }
 
 pub(super) async fn slack_events_webhook(
@@ -380,17 +442,17 @@ pub(super) async fn slack_events_webhook(
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let mut matched_integrations =
-        authenticate_slack_webhook(&app, &headers, &raw_body, true).await?;
-    let body: serde_json::Value = serde_json::from_slice(&raw_body)
-        .map_err(|e| DomainError::validation(format!("invalid JSON body: {e}")))?;
+    let body = json_body(&raw_body);
+    let routing = body.as_ref().unwrap_or(&Value::Null);
+    let matched_integrations =
+        authenticate_slack_webhook(&app, &headers, &raw_body, routing, true).await?;
+    let body = body?;
     if body.get("type").and_then(serde_json::Value::as_str) == Some("url_verification")
         && let Some(challenge) = body.get("challenge").and_then(serde_json::Value::as_str)
     {
         return Ok(Json(serde_json::json!({"challenge": challenge})));
     }
 
-    matched_integrations.retain(|i| matches_slack_team(i, &body));
     let mut dispatched = 0usize;
     if let Some(ev) = body.get("event") {
         let ev_type = ev
@@ -461,20 +523,12 @@ pub(super) async fn slack_actions_webhook(
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let mut matched_integrations =
-        authenticate_slack_webhook(&app, &headers, &raw_body, false).await?;
-    let parsed_raw = parse_json_or_form_body(&headers, &raw_body)?;
-    let body = if let Some(payload_str) = parsed_raw
-        .get("payload")
-        .and_then(serde_json::Value::as_str)
-    {
-        serde_json::from_str::<serde_json::Value>(payload_str)
-            .map_err(|e| DomainError::validation(format!("invalid Slack payload JSON: {e}")))?
-    } else {
-        parsed_raw
-    };
+    let body = slack_action_body(&headers, &raw_body);
+    let routing = body.as_ref().unwrap_or(&Value::Null);
+    let matched_integrations =
+        authenticate_slack_webhook(&app, &headers, &raw_body, routing, false).await?;
+    let body = body?;
 
-    matched_integrations.retain(|i| matches_slack_team(i, &body));
     // Check for interactive approval action referencing an AgentInteraction (`int_...`)
     let first_action = body
         .get("actions")
@@ -588,7 +642,13 @@ pub(super) async fn discord_interactions_webhook(
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let now_unix = app.deps.clock.now().timestamp();
+    let provider = Provider {
+        name: "discord",
+        fields: &["public_key", "discord_public_key"],
+        env_key: "DISCORD_PUBLIC_KEY",
+        unsigned_dev: false,
+    };
+    let signed = Signed::discord(&headers, app.deps.clock.now().timestamp())?;
     let connected: Vec<Integration> =
         load_connected_integrations(&app, IntegrationKind::DiscordThread)
             .await?
@@ -604,14 +664,12 @@ pub(super) async fn discord_interactions_webhook(
     let matched = authenticate_provider(
         &app,
         connected,
-        &["public_key", "discord_public_key"],
-        "DISCORD_PUBLIC_KEY",
-        false,
-        |key| verify_discord_ed25519(&headers, &raw_body, key, now_unix),
+        &provider,
+        |_| true,
+        |key| signed.verify_ed25519(&raw_body, key),
     )
     .await?;
-    let body: serde_json::Value = serde_json::from_slice(&raw_body)
-        .map_err(|e| DomainError::validation(format!("invalid JSON body: {e}")))?;
+    let body = json_body(&raw_body)?;
     if body["application_id"].as_str() != Some(&app_id) {
         return Err(DomainError::unauthorized("Discord application mismatch").into());
     }
@@ -706,25 +764,29 @@ pub(super) async fn github_events_webhook(
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let provider = Provider {
+        name: "github",
+        fields: &["webhook_secret", "signing_secret"],
+        env_key: "GITHUB_WEBHOOK_SECRET",
+        unsigned_dev: true,
+    };
+    let signed = require_signed(&app, &provider, Signed::github(&headers))?;
+    let body = json_body(&raw_body);
+    let routing = body.as_ref().unwrap_or(&Value::Null);
     let connected = load_connected_integrations(&app, IntegrationKind::GithubPr).await?;
-    let mut matched = authenticate_provider(
+    let matched = authenticate_provider(
         &app,
         connected,
-        &["webhook_secret", "signing_secret"],
-        "GITHUB_WEBHOOK_SECRET",
-        true,
-        |key| verify_github_hmac(&headers, &raw_body, key),
+        &provider,
+        |itg| matches_github_source(itg, routing),
+        |key| {
+            signed
+                .as_ref()
+                .is_some_and(|s| s.verify_hmac(&[&raw_body], key))
+        },
     )
     .await?;
-    let body: serde_json::Value = serde_json::from_slice(&raw_body)
-        .map_err(|e| DomainError::validation(format!("invalid JSON body: {e}")))?;
-    matched.retain(|i| {
-        matches_configured_id(
-            &i.settings,
-            "installation_id",
-            body.pointer("/installation/id"),
-        ) && matches_configured_id(&i.settings, "repository_id", body.pointer("/repository/id"))
-    });
+    let body = body?;
     let gh_event = headers
         .get("x-github-event")
         .and_then(|v| v.to_str().ok())
@@ -808,6 +870,15 @@ fn matches_configured_id(settings: &Value, key: &str, received: Option<&Value>) 
     settings.get(key).is_none_or(|expected| {
         identifier(expected).is_some_and(|s| received.and_then(identifier) == Some(s))
     })
+}
+
+fn matches_github_source(itg: &Integration, body: &Value) -> bool {
+    [
+        ("installation_id", "/installation/id"),
+        ("repository_id", "/repository/id"),
+    ]
+    .iter()
+    .all(|(key, pointer)| matches_configured_id(&itg.settings, key, body.pointer(pointer)))
 }
 
 fn matches_slack_team(itg: &Integration, body: &Value) -> bool {

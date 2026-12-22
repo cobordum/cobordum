@@ -283,6 +283,8 @@ Configure webhook endpoints in your provider consoles:
 - **Slack Interactive Actions:** `POST ${COBORDUM_URL}/api/integrations/slack/actions` (resolves `int_...` interactions when `action_id` or `value` encodes the `interaction_id` and `decision`)
 - **Discord Interactions Endpoint:** `POST ${COBORDUM_URL}/api/integrations/discord/<APPLICATION_ID>/interactions` (Ed25519 signature verified against the integration's `public_key` or `DISCORD_PUBLIC_KEY` fallback)
 
+Set `team_id` on Slack integrations, and `installation_id` or `repository_id` on GitHub integrations. Callbacks are then checked against the keys of the integrations they name. All other callbacks share a limit of 60 per minute for each provider, and get 429 above it.
+
 ### 2C. Scheduled Nightly Audits (`cron-triggers`)
 
 Create a standard **5-field cron expression** (`minute hour dom month dow`) with an explicit **IANA timezone** (rejects `TZ=`, `CRON_TZ=`, and `Local`). Message templates support sandboxed interpolation of `{{.trigger.name}}`, `{{.trigger.fired_at}}`, `{{.trigger.last_fired_at}}`, and `{{.trigger.local_date}}` (max 64 KiB):
