@@ -728,6 +728,23 @@ mod routing_tests {
                 "## Verdict:\npass\n\nReasons for this verdict:\n- Direct fix: ruled out",
                 "pass",
             ),
+            (
+                "Security verdict: pass\n\n**Overall Verdict:**\n\nchanges_requested",
+                "changes_requested",
+            ),
+            (
+                "Previous verdict: changes_requested (fixed)\n**Final Verdict:**\n**Pass** - all green",
+                "pass",
+            ),
+            (
+                "**Final Verdict:**\nchanges_requested\n\nWhat would change this verdict:\nPass the ID.",
+                "changes_requested",
+            ),
+            (
+                "Final Verdict:\nOut of scope.\n\nReasons for this verdict:\n- Pass the ID.",
+                "out_of_scope",
+            ),
+            ("Tests pass.\nMy verdict:\nThis needs more work.", ""),
             ("Tests pass.\n**VERDICT:**\n\n`fail`", "fail"),
             ("__VERDICT: pass__ - all tests green", "pass"),
             (

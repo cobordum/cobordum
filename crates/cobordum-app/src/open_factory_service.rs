@@ -1920,14 +1920,12 @@ fn last_verdict(text: &str) -> Option<String> {
     Some(token)
 }
 
-/// The last verdict, on the line of its heading or below it. Empty if the
-/// heading has no word: then the text around it must not decide either.
+/// The last verdict, on the line of its heading or below it. Empty if no
+/// heading has a clear one: then the text around it must not decide either.
 fn last_verdict_value(text: &str) -> Option<&str> {
     let readable = |text: &&str| text.contains(char::is_alphanumeric);
     let mut below = "";
-    // "Final Verdict:" counts, but so would "Reasons for this verdict:".
-    // Such a heading must not replace a plain one.
-    let mut wordy = None;
+    let mut unclear = None;
     // Skips code fences and rules too.
     for line in text.lines().rev().filter(readable) {
         if let Some(value) = last_directive(line, "verdict").filter(readable) {
@@ -1943,15 +1941,36 @@ fn last_verdict_value(text: &str) -> Option<&str> {
                 .next()
                 .is_some_and(|word| word.eq_ignore_ascii_case("verdict"))
             {
-                if words.next().is_none() {
+                // "Final Verdict:" counts, "Reasons for this verdict:" does not.
+                if words.next().is_none() || is_verdict(below) {
                     return Some(below);
                 }
-                wordy.get_or_insert(below);
+                unclear = Some("");
             }
         }
         below = line;
     }
-    wordy
+    unclear
+}
+
+/// Whether a line is a verdict and not a sentence or a labeled list entry.
+fn is_verdict(line: &str) -> bool {
+    let line = line
+        .trim_start_matches(|c: char| !c.is_alphanumeric())
+        .to_ascii_lowercase();
+    let known = [
+        "changes requested",
+        "needs spec",
+        "direct fix",
+        "out of scope",
+    ];
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+    let rest = known
+        .iter()
+        .find_map(|known| line.strip_prefix(known))
+        .unwrap_or_else(|| line.trim_start_matches(word));
+    let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || "*`_'\"".contains(c));
+    !line.is_empty() && !rest.starts_with(|c: char| c.is_alphanumeric() || c == ':')
 }
 
 /// Match the entire stage name before tolerating Markdown and case changes.
