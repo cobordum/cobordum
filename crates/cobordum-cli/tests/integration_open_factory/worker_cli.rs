@@ -142,8 +142,16 @@ async fn changing_the_shared_provider_cannot_redirect_a_saved_worker_or_gate() {
 async fn with_key(db: &str, args: &[&str], key: &str, stdin: &'static str) -> std::process::Output {
     use std::{io::Write, process::Stdio};
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_cobordum"));
+    command.env_clear();
+    // Winsock needs SystemRoot to load its providers. Keep Windows paths
+    // available without inheriting any application or provider settings.
+    #[cfg(windows)]
+    for name in ["SYSTEMROOT", "WINDIR", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
     command
-        .env_clear()
         .env(
             "COBORDUM_SECRET_ENCRYPTION_KEYS",
             json!({"worker":key}).to_string(),
