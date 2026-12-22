@@ -6449,8 +6449,9 @@ paths:
             On a direct subagent stream the `id` is that agent's sequence.
             The JSON `sequence` always belongs to the event's owning agent.
             Reconnect with the last SSE `id` in `Last-Event-ID`.
-            Best-effort tool lifecycle updates use `tool_call_update` and
-            cover this agent and every subagent beneath it, model previews
+            Best-effort tool lifecycle updates use `tool_call_update`. A root
+            agent's stream covers its whole tree and a direct subagent stream
+            covers only that agent. Model previews
             use `model_output_delta`, and stream-closing errors use `error`;
             none carries an SSE `id`, so reconnects resume from the last
             durable event. The response closes after every `error` frame.
@@ -18774,10 +18775,11 @@ components:
     ToolCallUpdate:
       description: >-
         A notification that a tool call entered a lifecycle state.
-        On the event stream, this is ephemeral and sent for the streamed agent and every subagent beneath it, so
-        questions, permission requests, and custom tool calls anywhere in the
-        tree surface here; query the list endpoints with `include_subagents`
-        for the current rows.
+        On the event stream, this is ephemeral. The stream of a root agent
+        carries it for the whole tree, so questions, permission requests, and
+        custom tool calls of every subagent surface there. The stream of a
+        subagent carries it only for that agent. Query the list endpoints with
+        `include_subagents` for the current rows.
       type: object
       additionalProperties: false
       required: [org_id, project_id, agent_id, agent_profile_id, parent_agent_id, root_agent_id, tool_call_id, state]
