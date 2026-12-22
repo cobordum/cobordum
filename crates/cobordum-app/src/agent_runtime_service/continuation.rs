@@ -5,20 +5,48 @@
 use super::*;
 use cobordum_ports::storage::ResourceWritePort;
 
-/// The end of a pause: the input that resumes the agent, and the trace exports
-/// of the paused turn, which is complete now that its tools have results.
+/// The end of a pause: the input that resumes the agent, and the paused turn,
+/// whose trace is complete now that its tools have results.
 pub(super) struct Continuation {
     input: AgentInputRecord,
-    exports: Vec<StoredResource>,
+    paused_turn: PublicId,
 }
 
 impl AgentRuntimeService {
     /// Call this once the transaction that staged the continuation commits.
     pub(super) async fn resume(&self, continuation: Continuation) {
-        for job in continuation.exports {
-            self.try_start_delivery(job);
+        let Continuation { input, paused_turn } = continuation;
+        let (org, project, agent) = (input.org_id, input.project_id, input.agent_id);
+        self.dispatch_async(input).await;
+        self.export_ended_pause(org, project, agent, paused_turn)
+            .await;
+    }
+
+    /// An export is optional. It has its own transaction, so that its failure
+    /// cannot undo an answer or a cancellation.
+    pub(super) async fn export_ended_pause(
+        &self,
+        org: PublicId,
+        project: PublicId,
+        agent: PublicId,
+        turn: PublicId,
+    ) {
+        let staged = async {
+            let mut tx = self.deps.resources.begin_resource_write().await?;
+            let jobs = self
+                .stage_trace_exports(&mut *tx, org, project, agent, turn)
+                .await?;
+            tx.commit().await?;
+            DomainResult::Ok(jobs)
+        };
+        match staged.await {
+            Ok(jobs) => {
+                for job in jobs {
+                    self.try_start_delivery(job);
+                }
+            }
+            Err(_) => tracing::warn!(turn_id = %turn, "could not stage trace export"),
         }
-        self.dispatch_async(continuation.input).await;
     }
 
     /// A steering submission or promotion can close the final pending
@@ -134,7 +162,7 @@ impl AgentRuntimeService {
         }
         Ok(Some(Continuation {
             input: configuration::decode(&saved)?,
-            exports: self.stage_trace_exports(tx, agent, turn_id).await?,
+            paused_turn: turn_id,
         }))
     }
 }

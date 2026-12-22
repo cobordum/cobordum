@@ -361,22 +361,17 @@ impl AgentRuntimeService {
             tx.append_sequenced_event(event).await?;
         }
         // Nothing resumes a pause that is canceled here, so its turn ends now.
-        let exports = match events.first() {
-            Some(event) if paused => {
-                self.stage_trace_exports(&mut *tx, agent, event.turn_id)
-                    .await?
-            }
-            _ => Vec::new(),
-        };
+        let ended_pause = events.first().filter(|_| paused).map(|e| e.turn_id);
         if let Some(event) = &control {
             // The control was sequenced before the cancellation results.
             events.insert(0, event.clone());
         }
         self.commit_tool_changes(tx, &events, &updates).await?;
-        for job in exports {
-            self.try_start_delivery(job);
-        }
         self.stop_processes(stops).await;
+        if let Some(turn) = ended_pause {
+            self.export_ended_pause(agent.org_id, agent.project_id, agent.id, turn)
+                .await;
+        }
         Ok(Some(control))
     }
 

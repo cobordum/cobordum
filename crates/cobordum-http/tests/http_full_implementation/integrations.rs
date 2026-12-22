@@ -1575,9 +1575,16 @@ async fn lost_mcp_callback_claim_rolls_back_both_secret_rows() {
 }
 
 async fn trace_fixture(turns: u64, exports: u64) -> (Fixture, MockServer, MockServer, Value) {
+    trace_fixture_in(Fixture::new().await, turns, exports).await
+}
+
+async fn trace_fixture_in(
+    f: Fixture,
+    turns: u64,
+    exports: u64,
+) -> (Fixture, MockServer, MockServer, Value) {
     use cobordum_app::platform_service::KIND_MODEL_GRANT;
     use cobordum_ports::model_provider::{ModelApiFormat, ModelApiVariant};
-    let f = Fixture::new().await;
     let model = MockServer::start().await;
     let collector = MockServer::start().await;
     let chunk = json!({

@@ -202,8 +202,12 @@ async fn trace_context_ignores_invalid_and_duplicate_headers() {
 }
 
 /// The model first asks the user something, so the first turn pauses.
-async fn paused_turn(resumed: u64) -> (Fixture, [MockServer; 2], String, String, String) {
-    let (f, model, collector, exporter) = trace_fixture(resumed, resumed + 1).await;
+async fn paused_turn(
+    f: Fixture,
+    resumed: u64,
+    exports: u64,
+) -> (Fixture, [MockServer; 2], String, String, String) {
+    let (f, model, collector, exporter) = trace_fixture_in(f, resumed, exports).await;
     let input =
         json!({"questions":[{"prompt":"Continue?","options":[{"label":"Yes"}]}]}).to_string();
     let chunk = json!({
@@ -256,7 +260,7 @@ fn exported(trace: &Value) {
 
 #[tokio::test]
 async fn a_paused_turn_is_exported_once_its_question_is_answered() {
-    let (f, [_model, collector], agent, form, job) = paused_turn(1).await;
+    let (f, [_model, collector], agent, form, job) = paused_turn(Fixture::new().await, 1, 2).await;
     let answer = json!({"answers":[{"option_indices":[0]}]});
     let path = format!("agents/{agent}/interactions/{form}/resolve");
     f.post(&path, answer, 200).await;
@@ -278,10 +282,50 @@ async fn a_paused_turn_is_exported_once_its_question_is_answered() {
 
 #[tokio::test]
 async fn a_paused_turn_is_exported_when_it_is_canceled() {
-    let (f, [_model, collector], agent, _, job) = paused_turn(0).await;
+    let (f, [_model, collector], agent, _, job) = paused_turn(Fixture::new().await, 0, 1).await;
     f.post(&format!("agents/{agent}/cancel"), json!({}), 200)
         .await;
     f.await_job(TRACE_JOB, &job, "delivered", 1).await;
     let sent = collector.received_requests().await.unwrap();
     exported(&sent[0].body_json().unwrap());
+}
+
+#[tokio::test]
+async fn a_failed_export_does_not_undo_an_answer_or_a_cancellation() {
+    for answered in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("trace.db").display());
+        let store = Arc::new(UnifiedSqlStore::connect(&url).await.unwrap());
+        let (addr, app) = spawn_server_with_store(true, store).await;
+        let f = Fixture::at(addr, app).await;
+        let (f, _servers, agent, form, job) = paused_turn(f, u64::from(answered), 0).await;
+        let db = sqlx::SqlitePool::connect(&url).await.unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_export BEFORE INSERT ON resources
+             WHEN NEW.kind = 'otel_export_delivery'
+             BEGIN SELECT RAISE(ABORT, 'export unavailable'); END",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        if answered {
+            let path = format!("agents/{agent}/interactions/{form}/resolve");
+            f.post(&path, json!({"answers":[{"option_indices":[0]}]}), 200)
+                .await;
+        } else {
+            f.post(&format!("agents/{agent}/cancel"), json!({}), 200)
+                .await;
+        }
+        let resources = &f.app.deps.resources;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let row = resources.get("agent", &agent).await.unwrap().unwrap();
+            if row.payload["activity_state"] == "idle" {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{}", row.payload);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(resources.get(TRACE_JOB, &job).await.unwrap().is_none());
+    }
 }

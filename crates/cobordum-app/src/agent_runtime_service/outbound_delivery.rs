@@ -221,14 +221,13 @@ impl AgentRuntimeService {
     pub(super) async fn stage_trace_exports(
         &self,
         tx: &mut dyn ResourceWritePort,
-        agent: &AgentRecord,
+        org: PublicId,
+        project: PublicId,
+        agent_id: PublicId,
         turn_id: PublicId,
     ) -> DomainResult<Vec<StoredResource>> {
-        let configs = destinations(tx, KIND_OTEL_EXPORTER, agent.org_id, agent.project_id).await?;
-        let source = Source::Trace {
-            agent_id: agent.id,
-            turn_id,
-        };
+        let configs = destinations(tx, KIND_OTEL_EXPORTER, org, project).await?;
+        let source = Source::Trace { agent_id, turn_id };
         let now = self.deps.clock.now();
         let jobs: Vec<_> = configs
             .iter()

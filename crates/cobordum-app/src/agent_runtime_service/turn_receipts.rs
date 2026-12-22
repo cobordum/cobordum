@@ -57,7 +57,13 @@ impl AgentRuntimeService {
             }
             let exports = if with_export {
                 match self
-                    .stage_trace_exports(&mut *tx, &current, summary.turn_id)
+                    .stage_trace_exports(
+                        &mut *tx,
+                        current.org_id,
+                        current.project_id,
+                        current.id,
+                        summary.turn_id,
+                    )
                     .await
                 {
                     Ok(jobs) => jobs,
