@@ -568,8 +568,9 @@ impl UnifiedSqlStore {
                     // writers of the table. A starting replica could then
                     // deadlock with a running turn.
                     let exists: bool = sqlx::query_scalar(
-                        "SELECT EXISTS (SELECT 1 FROM pg_class WHERE relname = $1
-                            AND relnamespace = current_schema()::regnamespace)",
+                        "SELECT EXISTS (SELECT 1 FROM pg_class c
+                            JOIN pg_namespace n ON n.oid = c.relnamespace
+                            WHERE c.relname = $1 AND n.nspname = current_schema())",
                     )
                     .bind(created_object(sql)?)
                     .fetch_one(&mut **t)
@@ -2181,7 +2182,7 @@ mod tests {
         .unwrap();
         writer.rollback().await.unwrap();
         // Tables of another schema in the search path belong to someone else.
-        let second = format!("{schema}_second");
+        let second = format!("\"{schema}.Second\"");
         sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {second}")))
             .execute(&admin)
             .await
