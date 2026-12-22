@@ -61,7 +61,7 @@ jobs:
         shell: bash
         run: |
           cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo test --workspace --locked -- --skip e2e_ollama_
+          cargo test --workspace --locked --no-fail-fast -- --skip e2e_ollama_
           cargo build --locked --bin cobordum --bin cobordum-daemon
 
       - name: Run binary smoke & digest evidence suite
