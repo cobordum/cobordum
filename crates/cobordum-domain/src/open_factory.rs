@@ -5738,6 +5738,9 @@ struct LoadedImportSource {
     workers: ParsedFiles<RawWorker>,
     automations: ParsedFiles<RawAutomation>,
     scorers: ParsedFiles<RawScorer>,
+    runners: ParsedFiles<RawRunner>,
+    // Matching every include pattern is slow. Do it once per kind.
+    selections: std::cell::RefCell<BTreeMap<SharedKind, Rc<BTreeSet<String>>>>,
 }
 
 type ParsedFiles<T> = std::cell::RefCell<BTreeMap<String, Rc<T>>>;
@@ -5757,7 +5760,7 @@ fn parse_once<T>(
     Ok(parsed)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum SharedKind {
     Blueprints,
     Workers,
@@ -5769,6 +5772,22 @@ enum SharedKind {
 }
 
 impl LoadedImportSource {
+    fn selection(&self, kind: SharedKind) -> Rc<BTreeSet<String>> {
+        let known = self.selections.borrow().get(&kind).cloned();
+        known.unwrap_or_else(|| {
+            let names = Rc::new(self.selected_names(kind, &self.discover_kind_names(kind)));
+            self.selections.borrow_mut().insert(kind, Rc::clone(&names));
+            names
+        })
+    }
+
+    fn raw_runner(&self, path: &str, content: &str) -> DomainResult<Rc<RawRunner>> {
+        parse_once(&self.runners, path, || {
+            let ctx = format!("@{}/{path}", self.alias);
+            parse_raw_runner(content, &ctx, false, Some(&self.alias))
+        })
+    }
+
     fn selected_names(&self, kind: SharedKind, available: &BTreeSet<String>) -> BTreeSet<String> {
         let mut included = BTreeSet::new();
         if let Some(exports) = &self.exports {
@@ -5973,15 +5992,11 @@ impl LoadedImportSource {
     }
 
     fn check_selected(&self, kind: SharedKind, name: &str, ctx: &str) -> DomainResult<()> {
-        if self.has_any_selection_filters(kind) {
-            let avail = self.discover_kind_names(kind);
-            let selected = self.selected_names(kind, &avail);
-            if !selected.contains(name) {
-                return Err(DomainError::validation(format!(
-                    "{ctx}: shared component '{}/{name}' is not selected by imports/{}",
-                    self.alias, self.alias
-                )));
-            }
+        if self.has_any_selection_filters(kind) && !self.selection(kind).contains(name) {
+            return Err(DomainError::validation(format!(
+                "{ctx}: shared component '{}/{name}' is not selected by imports/{}",
+                self.alias, self.alias
+            )));
         }
         Ok(())
     }
@@ -6391,8 +6406,7 @@ fn collect_shared_references(
         let mut extended = BTreeSet::new();
         let mut selected = BTreeSet::new();
         for src in loaded_sources.values() {
-            let available = src.discover_kind_names(kind);
-            let names = src.selected_names(kind, &available);
+            let names = src.selection(kind);
             selected.extend(names.iter().map(|name| format!("@{}/{name}", src.alias)));
         }
         for (path, content) in files {
@@ -6811,6 +6825,8 @@ fn compile_factory(
                         workers: ParsedFiles::default(),
                         automations: ParsedFiles::default(),
                         scorers: ParsedFiles::default(),
+                        runners: ParsedFiles::default(),
+                        selections: Default::default(),
                     },
                 );
             }
@@ -7259,9 +7275,7 @@ fn compile_all_routers(
     let mut compiled = BTreeMap::new();
     let mut matched_overrides = BTreeSet::new();
     for src in loaded_sources.values() {
-        let avail = src.discover_kind_names(SharedKind::Routers);
-        let selected = src.selected_names(SharedKind::Routers, &avail);
-        for rname in selected {
+        for rname in src.selection(SharedKind::Routers).iter() {
             let key = format!("@{}/{rname}", src.alias);
             let spath = format!("routers/{rname}.yaml");
             let Some(raw_yaml) = src.input(&spath) else {
@@ -7355,9 +7369,7 @@ fn compile_all_runners(
 
     let mut matched_overrides = BTreeSet::new();
     for src in loaded_sources.values() {
-        let avail = src.discover_kind_names(SharedKind::Runners);
-        let selected = src.selected_names(SharedKind::Runners, &avail);
-        for sname in selected {
+        for sname in src.selection(SharedKind::Runners).iter() {
             let key = format!("@{}/{sname}", src.alias);
             let path = format!("runners/{sname}.yaml");
             let Some(raw_yaml) = src.input(&path) else {
@@ -7365,12 +7377,7 @@ fn compile_all_runners(
             };
             if let Some(override_raw) = direct_overrides.get(&key) {
                 matched_overrides.insert(key.clone());
-                let base_raw = parse_raw_runner(
-                    raw_yaml,
-                    &format!("@{}/{path}", src.alias),
-                    false,
-                    Some(&src.alias),
-                )?;
+                let base_raw = src.raw_runner(&path, raw_yaml)?;
                 let mut visiting = BTreeSet::new();
                 let mut ignored = BTreeSet::new();
                 let base = resolve_runner(
@@ -7386,12 +7393,7 @@ fn compile_all_runners(
                 content.charge(&merged, &format!("runners/{key}.yaml"))?;
                 compiled.insert(key, merged);
             } else if !extended_shared.contains(&key) || direct_refs.runners.contains(&key) {
-                let base_raw = parse_raw_runner(
-                    raw_yaml,
-                    &format!("@{}/{path}", src.alias),
-                    false,
-                    Some(&src.alias),
-                )?;
+                let base_raw = src.raw_runner(&path, raw_yaml)?;
                 let mut visiting = BTreeSet::new();
                 let mut ignored = BTreeSet::new();
                 let runner = resolve_runner(
@@ -7497,8 +7499,7 @@ fn resolve_runner(
             })?;
             let base_key = format!("@{alias}/{base_name}");
             ancestors.insert(base_key.clone());
-            let base_raw =
-                parse_raw_runner(base_yaml, &format!("@{alias}/{spath}"), false, Some(alias))?;
+            let base_raw = src.raw_runner(&spath, base_yaml)?;
             let base = resolve_runner(
                 &base_key,
                 &base_raw,
@@ -7669,9 +7670,7 @@ fn compile_all_workers(
 
     let mut matched_overrides = BTreeSet::new();
     for src in loaded_sources.values() {
-        let avail = src.discover_kind_names(SharedKind::Workers);
-        let selected = src.selected_names(SharedKind::Workers, &avail);
-        for sname in selected {
+        for sname in src.selection(SharedKind::Workers).iter() {
             let key = format!("@{}/{sname}", src.alias);
             let spath = format!("workers/{sname}/worker.md");
             let Some(raw_md) = src.input(&spath) else {
@@ -7687,7 +7686,7 @@ fn compile_all_workers(
                     &key,
                     &base_raw,
                     true,
-                    Some((&src.alias, &sname)),
+                    Some((&src.alias, sname)),
                     bundle,
                     manifest,
                     worker_defaults,
@@ -7727,7 +7726,7 @@ fn compile_all_workers(
                     &key,
                     &base_raw,
                     true,
-                    Some((&src.alias, &sname)),
+                    Some((&src.alias, sname)),
                     bundle,
                     manifest,
                     worker_defaults,
@@ -9048,9 +9047,7 @@ fn compile_all_automations(
 
     let mut matched_overrides = BTreeSet::new();
     for src in loaded_sources.values() {
-        let avail = src.discover_kind_names(SharedKind::Automations);
-        let selected = src.selected_names(SharedKind::Automations, &avail);
-        for sname in selected {
+        for sname in src.selection(SharedKind::Automations).iter() {
             let key = format!("@{}/{sname}", src.alias);
             let spath = format!("automations/{sname}/automation.md");
             let Some(raw_md) = src.input(&spath) else {
@@ -9472,9 +9469,7 @@ fn compile_all_scorers(
 
     let mut matched_overrides = BTreeSet::new();
     for src in loaded_sources.values() {
-        let avail = src.discover_kind_names(SharedKind::Scorers);
-        let selected = src.selected_names(SharedKind::Scorers, &avail);
-        for sname in selected {
+        for sname in src.selection(SharedKind::Scorers).iter() {
             let key = format!("@{}/{sname}", src.alias);
             let spath = format!("scorers/{sname}/scorer.md");
             let Some(raw_md) = src.input(&spath) else {
@@ -11681,6 +11676,33 @@ blueprint:
         let compiled = compile_open_factory(&b_direct_ref).unwrap();
         assert!(compiled.workers.contains_key("@corp/allowed"));
         assert!(compiled.skills.contains_key("crash-v1"));
+    }
+
+    #[test]
+    fn many_components_on_one_shared_base_compile_quickly() {
+        let mut shared = OpenFactoryBundle::new();
+        for i in 0..300 {
+            shared = shared.with_file(
+                format!("runners/r{i}.yaml"),
+                "platform: {os: linux, linux: {dockerImage: ubuntu}}\n",
+            );
+        }
+        let patterns = (0..5000).map(|i| format!("  - \"r*x{i}\"\n"));
+        let import = format!(
+            "source: acme/shared\nrunners:\n  include:\n  - r0\n{}",
+            patterns.collect::<String>()
+        );
+        let mut bundle = minimal_bundle()
+            .with_file("imports/corp.yaml", import)
+            .with_imported_source("corp", shared);
+        for i in 0..100 {
+            bundle = bundle.with_file(format!("runners/l{i}.yaml"), "extends: corp/r0\n");
+        }
+        let started = std::time::Instant::now();
+        let compiled = compile_open_factory(&bundle).unwrap();
+        assert!(compiled.runners.contains_key("l99"));
+        // Matching the patterns for each runner takes about half a minute.
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
     }
 
     #[test]
