@@ -712,16 +712,16 @@ impl EvalLearningService {
             Err(err) if err.code==ErrorCode::UpstreamUnavailable => None,
             Err(err) => return Err(err),
         };
+        let mut untrusted = false;
+        for id in failed_cases.iter().filter_map(|case| case.agent_id) {
+            let agent = self.runtime.get_agent_internal(id).await?;
+            untrusted |= agent.taint_level == TaintLevel::Untrusted;
+        }
         if let Some(proposal) = proposal
             && !proposal.corrective_instruction.trim().is_empty()
             && !proposal.failure_pattern.trim().is_empty()
             && !proposal.root_cause.trim().is_empty()
         {
-            let mut untrusted = false;
-            for id in failed_cases.iter().filter_map(|case| case.agent_id) {
-                let agent = self.runtime.get_agent_internal(id).await?;
-                untrusted |= agent.taint_level == TaintLevel::Untrusted;
-            }
             let lesson = DistilledLesson {
                 id: self.deps.ids.next_uuid(),
                 generation,
@@ -734,7 +734,8 @@ impl EvalLearningService {
             return Ok((vec![lesson], untrusted));
         }
 
-        // Deterministic fallback distillation directly from failed assertion specifications
+        // Fallback distillation from the failed assertions. The detail of a
+        // rubric quotes the judge, who read the agent's answer.
         let lessons = failed_cases
             .iter()
             .flat_map(|c| {
@@ -763,7 +764,7 @@ impl EvalLearningService {
                 })
             })
             .collect();
-        Ok((lessons, false))
+        Ok((lessons, untrusted))
     }
 }
 
