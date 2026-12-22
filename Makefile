@@ -1,4 +1,4 @@
-.PHONY: dev e2e postgres-test api-contracts verify fmt-check test clippy proofs review k8s-check e2e-ollama docker evidence-test evidence
+.PHONY: dev e2e e2e-kubernetes postgres-test api-contracts verify fmt-check test clippy proofs review k8s-check e2e-ollama docker evidence-test evidence
 
 # Zero-infrastructure local run (embedded SQLite, zero Redis/S3/Nginx)
 dev:
@@ -30,6 +30,10 @@ api-contracts:
 e2e:
 	python3 e2e/run.py
 
+# Run the same suite with the shipped manifests on a disposable kind cluster
+e2e-kubernetes:
+	python3 e2e/run.py --kubernetes
+
 # Run live end-to-end tests against local Ollama (http://127.0.0.1:11434)
 e2e-ollama:
 	cargo test --locked -p cobordum-cli --test e2e_ollama_live -- --include-ignored --nocapture --test-threads=1
@@ -48,6 +52,8 @@ k8s-check:
 	kubectl kustomize deploy/k8s/overlays/local-kind > /dev/null
 	kubectl kustomize deploy/k8s/overlays/production > /dev/null
 	kubectl kustomize deploy/k8s/overlays/gateway-api > /dev/null
+	kubectl kustomize e2e/k8s/direct > /dev/null
+	kubectl kustomize e2e/k8s/dual > /dev/null
 	! kubectl kustomize deploy/k8s/base | grep -qi 'nginx\.ingress\.kubernetes\.io'
 	! kubectl kustomize deploy/k8s/overlays/gateway-api | grep -q 'kind: Ingress'
 	kubectl kustomize deploy/k8s/overlays/gateway-api | grep -q 'kind: HTTPRoute'

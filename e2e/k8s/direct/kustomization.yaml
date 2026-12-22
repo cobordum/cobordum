@@ -1,0 +1,24 @@
+# The shipped manifests plus the real services that the end-to-end cases use.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../deploy/k8s/overlays/local-kind
+  - ../../services
+images:
+  - {name: ghcr.io/cobordum/cobordum, newName: cobordum, newTag: e2e}
+patches:
+  - target: {kind: ConfigMap, name: cobordum-config}
+    patch: |-
+      - {op: replace, path: /data/COBORDUM_ALLOW_INSECURE_DEV_DEFAULTS, value: "0"}
+      - {op: replace, path: /data/COBORDUM_PUBLIC_URL, value: "http://172.30.77.2:8000"}
+      - {op: replace, path: /data/COBORDUM_MAINTENANCE_INTERVAL_SECS, value: "1"}
+      - {op: replace, path: /data/COBORDUM_LOG_LEVEL, value: "info,sqlx=warn"}
+      - {op: add, path: /data/COBORDUM_DOCKER_POOLS_ENABLED, value: "1"}
+      - {op: add, path: /data/COBORDUM_PRIVATE_ENDPOINT_CIDRS, value: "172.30.77.0/24"}
+      - {op: add, path: /data/COBORDUM_EMAIL_WEBHOOK_URL, value: "http://172.30.77.20:9000/emails"}
+      - {op: add, path: /data/OLLAMA_BASE_URL, value: "http://172.30.77.20:9000"}
+  # Cobordum permits plain HTTP to an allowlisted private address, not to a name.
+  - target: {kind: Service, name: cobordum-api$}
+    patch: |-
+      - {op: add, path: /spec/clusterIP, value: 172.30.77.2}
+      - {op: add, path: /spec/ports/-, value: {name: e2e, port: 8000, targetPort: http, protocol: TCP}}

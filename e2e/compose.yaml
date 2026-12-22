@@ -65,8 +65,8 @@ services:
   rauthy:
     image: ghcr.io/sebadob/rauthy:0.38.4@sha256:59681c630b6665947a28561fd25267741c6163663eb5ec7acd048bb2846fe51c
     volumes:
-      - ./rauthy/config.toml:/app/config.toml:ro
-      - ./rauthy/bootstrap:/app/bootstrap:ro
+      - ./services/rauthy/config.toml:/app/config.toml:ro
+      - ./services/rauthy/bootstrap:/app/bootstrap:ro
     networks: {e2e: {ipv4_address: 172.30.77.10}}
 
   openobserve:

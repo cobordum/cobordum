@@ -55,7 +55,8 @@ def run(spec):
     check(len(guests) == 1 and guests[0]["State"] == "running", f"Engine containers: {guests}")
 
     # The API owns the daemon socket. The turn runs in the separate worker.
-    Harness.scripts["machines"] = [("run_command", {"command": f"echo {marker}; cat /etc/hostname", "wait_ms": 10_000})]
+    Harness.scripts["machines"] = [("run_command", {
+        "machine_id": machine["id"], "command": f"echo {marker}; cat /etc/hostname", "wait_ms": 10_000})]
     api.call("createAgentInput", text("Run it"), **scope)
     eventually("the command turn to finish",
                lambda: (a := api.call("getAgent", **scope)["agent"])["turn_counter"] and a["activity_state"] == "idle")

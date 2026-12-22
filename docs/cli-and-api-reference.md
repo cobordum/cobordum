@@ -82,7 +82,7 @@ When `--url` (or `COBORDUM_URL`) is omitted, `cobordum run`, `cobordum swarm run
 | `COBORDUM_ALLOW_SIMULATED_PROVIDERS` | Dev only (`0`) | Requires `COBORDUM_ALLOW_INSECURE_DEV_DEFAULTS=1`; enables `mode: local_simulated` machine pools. |
 | `COBORDUM_PRIVATE_ENDPOINT_CIDRS` | Optional | Comma-separated CIDR allowlist for internal/private endpoints under SSRF protection. |
 | `COBORDUM_OAUTH_ALLOWED_REDIRECT_ORIGINS` | Optional | Comma-separated `https://` allowlist origins for OAuth 2.0 PKCE `redirect_uri`. |
-| `COBORDUM_OIDC_ISSUER` / `COBORDUM_OIDC_NAME` | Optional | Advertise an external OIDC SSO connector via `GET /api/auth/connectors`. |
+| `COBORDUM_OIDC_ISSUER` / `COBORDUM_OIDC_NAME` | Optional | Advertise an external OIDC SSO connector via `GET /api/auth/connectors`. This only publishes the issuer for a client or proxy that handles SSO itself. Cobordum has no sign-in exchange for it. |
 | `COBORDUM_EMAIL_WEBHOOK_URL` / `_FROM` / `_API_KEY` | Optional | HTTP email delivery adapter (defaults to console logger if unset). |
 | `COBORDUM_LOG_EMAIL_BODIES` | Local development only | Set `1` to log the full console email body, including verification and reset links. Tokens are redacted by default. |
 | `OLLAMA_BASE_URL` | Optional | Default Ollama base URL (`http://127.0.0.1:11434`). |
