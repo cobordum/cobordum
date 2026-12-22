@@ -168,6 +168,14 @@ fn parse_explicit_approval_decision(raw: &str) -> Option<bool> {
     }
 }
 
+/// A message outside a thread is the first of its own thread.
+fn slack_action_thread(body: &Value) -> Option<&str> {
+    body.pointer("/message/thread_ts")
+        .or_else(|| body.pointer("/container/thread_ts"))
+        .or_else(|| body.pointer("/message/ts"))
+        .and_then(Value::as_str)
+}
+
 /// A stored presentation can authorize a callback only in that conversation.
 /// Legacy dashboard-created interactions have no captured destination.
 fn matches_destination(itg: &Integration, dest: &Value, body: &Value) -> bool {
@@ -185,10 +193,7 @@ fn matches_destination(itg: &Integration, dest: &Value, body: &Value) -> bool {
                 return false;
             };
             if kind == "thread" {
-                body.pointer("/message/thread_ts")
-                    .or_else(|| body.pointer("/message/ts"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|ts| format!("{channel}:{ts}") == key)
+                slack_action_thread(body).is_some_and(|ts| format!("{channel}:{ts}") == key)
             } else {
                 channel == key
             }
@@ -635,11 +640,11 @@ pub(super) async fn slack_actions_webhook(
                 hex::encode(Sha256::digest(&raw_body))
             )
         });
-    let conv_keys = if channel.is_empty() {
-        Vec::new()
-    } else {
-        vec![channel.to_owned()]
-    };
+    let mut conv_keys = Vec::new();
+    if !channel.is_empty() {
+        conv_keys.push(channel.to_owned());
+        conv_keys.extend(slack_action_thread(&body).map(|ts| format!("{channel}:{ts}")));
+    }
     let text = if !action_value.is_empty() {
         format!("[Slack action {action_id}]: {action_value}")
     } else if !action_id.is_empty() {
@@ -786,6 +791,50 @@ pub(super) async fn discord_interactions_webhook(
     })))
 }
 
+/// Edits, deletions and labels repeat or only describe earlier content. Forgejo writes
+/// `synchronized`.
+fn is_new_github_content(event: &str, body: &Value) -> bool {
+    let action = body.get("action").and_then(Value::as_str);
+    match event {
+        "issue_comment" | "pull_request_review_comment" => action == Some("created"),
+        "pull_request" => matches!(
+            action,
+            Some("opened" | "reopened" | "synchronize" | "synchronized" | "ready_for_review")
+        ),
+        "push" => body.get("deleted") != Some(&Value::Bool(true)),
+        _ => true,
+    }
+}
+
+/// An agent must not answer the comments of its own app.
+async fn without_own_github_app(
+    app: &Application,
+    integrations: Vec<Integration>,
+    body: &Value,
+) -> Vec<Integration> {
+    let Some(author) = body
+        .pointer("/comment/performed_via_github_app/id")
+        .and_then(Value::as_u64)
+        .map(|id| id.to_string())
+    else {
+        return integrations;
+    };
+    let mut others = Vec::new();
+    for itg in integrations {
+        let configured = matches!(&itg.settings["app_id"], Value::String(id) if *id == author)
+            || itg.settings["app_id"].as_u64().map(|id| id.to_string()) == Some(author.clone());
+        let own = configured
+            || resolve_integration_secret_field(app, &itg, &["app_id"])
+                .await
+                .as_ref()
+                == Some(&author);
+        if !own {
+            others.push(itg);
+        }
+    }
+    others
+}
+
 pub(super) async fn github_events_webhook(
     State(app): State<Application>,
     headers: HeaderMap,
@@ -824,6 +873,12 @@ pub(super) async fn github_events_webhook(
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("gh:{}", hex::encode(&Sha256::digest(&raw_body)[..8])));
+
+    let matched = if is_new_github_content(gh_event, &body) {
+        without_own_github_app(&app, matched, &body).await
+    } else {
+        Vec::new()
+    };
 
     let mapped_kind = match gh_event {
         "issue_comment" => "discussion_comment",

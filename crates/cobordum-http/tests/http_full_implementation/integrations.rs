@@ -197,6 +197,121 @@ async fn one_slack_message_starts_one_turn() {
 }
 
 #[tokio::test]
+async fn only_new_github_content_starts_a_turn() {
+    let f = Fixture::new().await;
+    let created = f
+        .post(
+            "integrations",
+            json!({"name":"hub","kind":"github_pr"}),
+            201,
+        )
+        .await;
+    let prefix = format!("integrations/{}", created["id"].as_str().unwrap());
+    let credentials = json!({"app_id":"98765","private_key":"unused","webhook_secret":"test-key"});
+    f.post(
+        &format!("{prefix}/setup"),
+        json!({"credentials":credentials}),
+        200,
+    )
+    .await;
+    let subscription = json!({
+        "agent_id":f.agent,"event_kinds":["discussion_comment","review_comment","commit"],
+        "conversation_kind":"repository","conversation_key":"acme/pay"
+    });
+    f.post(&format!("{prefix}/subscriptions"), subscription, 201)
+        .await;
+    let comment = |action: &str, app: Value| {
+        json!({"action":action,"issue":{"number":7},
+            "comment":{"body":"please check","performed_via_github_app":app}})
+    };
+    let pull = |action: &str| json!({"action":action,"pull_request":{"number":7,"title":"Pay"}});
+    for (index, (event, mut body, expected)) in [
+        ("issue_comment", comment("created", Value::Null), 1),
+        ("issue_comment", comment("edited", Value::Null), 0),
+        ("issue_comment", comment("deleted", Value::Null), 0),
+        ("issue_comment", comment("created", json!({"id":98765})), 0),
+        ("issue_comment", comment("created", json!({"id":5})), 1),
+        (
+            "pull_request_review_comment",
+            comment("deleted", Value::Null),
+            0,
+        ),
+        ("pull_request", pull("opened"), 1),
+        ("pull_request", pull("synchronize"), 1),
+        ("pull_request", pull("labeled"), 0),
+        ("push", json!({"head_commit":{"message":"fix"}}), 1),
+        ("push", json!({"deleted":true,"head_commit":null}), 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        body["repository"] = json!({"id":42,"full_name":"acme/pay"});
+        let raw = body.to_string();
+        let mut mac = HmacSha256::new_from_slice(b"test-key").unwrap();
+        mac.update(raw.as_bytes());
+        let signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+        let request = f
+            .client
+            .post(format!("{}/api/integrations/github/events", f.base))
+            .header("x-github-delivery", format!("delivery-{index}"))
+            .header("x-github-event", event)
+            .header("x-hub-signature-256", signature)
+            .body(raw);
+        let response = request.send().await.unwrap().error_for_status().unwrap();
+        let result: Value = response.json().await.unwrap();
+        assert_eq!(result["dispatched"], expected, "{event} {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_button_in_a_slack_thread_reaches_the_agent_of_that_thread() {
+    let f = Fixture::new().await;
+    let itg = f.integration("slack_thread", json!({})).await;
+    let thread = json!({"channel_id":"C1","thread_ts":"1700000000.000100"});
+    f.post(
+        &format!("integrations/{itg}/subscriptions"),
+        json!({"agent_id":f.agent,"conversation":thread}),
+        201,
+    )
+    .await;
+    for (index, (place, expected)) in [
+        (
+            json!({"message":{"ts":"1700000001.1","thread_ts":"1700000000.000100"}}),
+            1,
+        ),
+        (json!({"container":{"thread_ts":"1700000000.000100"}}), 1),
+        (json!({"message":{"ts":"1700000000.000100"}}), 1),
+        (json!({"message":{"ts":"1700000002.1"}}), 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut body = json!({"channel":{"id":"C1"},"trigger_id":format!("T{index}"),
+            "actions":[{"action_id":"retry","value":"retry build"}]});
+        body.as_object_mut()
+            .unwrap()
+            .extend(place.as_object().unwrap().clone());
+        let raw = body.to_string();
+        let ts = f.app.deps.clock.now().timestamp();
+        let mut mac = HmacSha256::new_from_slice(b"test-key").unwrap();
+        mac.update(format!("v0:{ts}:{raw}").as_bytes());
+        let request = f
+            .client
+            .post(format!("{}/api/integrations/slack/actions", f.base))
+            .header("content-type", "application/json")
+            .header("x-slack-request-timestamp", ts)
+            .header(
+                "x-slack-signature",
+                format!("v0={}", hex::encode(mac.finalize().into_bytes())),
+            )
+            .body(raw);
+        let response = request.send().await.unwrap().error_for_status().unwrap();
+        let result: Value = response.json().await.unwrap();
+        assert_eq!(result["dispatched"], expected, "{body}");
+    }
+}
+
+#[tokio::test]
 async fn canceling_the_backlog_keeps_an_answer_to_a_paused_turn() {
     let f = Fixture::new().await;
     let itg = f.integration("slack_thread", json!({})).await;
@@ -868,7 +983,7 @@ async fn github_authenticates_repository_discovery_and_filters_inbound_installat
         (101, 42, 7, 0),
     ] {
         let body=json!({"installation":{"id":installation},"repository":{"id":repo,"full_name":"local/fixture"},
-            "pull_request":{"number":number,"title":"hello"}}).to_string();
+            "action":"opened","pull_request":{"number":number,"title":"hello"}}).to_string();
         let mut mac = HmacSha256::new_from_slice(b"local-signing").unwrap();
         mac.update(body.as_bytes());
         let sig = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
