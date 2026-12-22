@@ -77,10 +77,13 @@ jobs:
         with:
           cache-key: "formal-proofs"
 
-      - name: Install Z3 SMT solver
+      - name: Install the pinned Z3 solver for CI and release proofs
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends z3
+          python3 -m venv "$RUNNER_TEMP/cobordum-z3"
+          solver_dir="$RUNNER_TEMP/cobordum-z3/bin"
+          "$solver_dir/python" -m pip install --only-binary=:all: --require-hashes -r review/z3-requirements.txt
+          "$solver_dir/z3" --version
+          echo "Z3_BIN=$solver_dir/z3" >> "$GITHUB_ENV"
 
       - name: Exercise solver and evidence failure cases
         run: python3 -m unittest discover -s scripts/ci -p 'test_review_models.py' -v

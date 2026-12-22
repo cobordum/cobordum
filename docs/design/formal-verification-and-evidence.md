@@ -20,6 +20,14 @@ The JSON form, `python3 review/verify.py --json`, reports each review model’s 
 
 ### Checking the runtime contracts
 
+CI and release builds use Z3 5.5.0 from the [pinned solver wheels](../../review/z3-requirements.txt). Ubuntu 24.04's Z3 4.8.12 timed out on the unbounded string query for scoped gate names. To reproduce the pipeline on Linux or macOS with a supported wheel, run the following from the repository root.
+
+```sh
+python3 -m venv target/proof-env
+target/proof-env/bin/python -m pip install --only-binary=:all: --require-hashes -r review/z3-requirements.txt
+Z3_BIN="$PWD/target/proof-env/bin/z3" make review
+```
+
 Run `make review` for the core proofs, review models and compiled comparisons. For a live HTTP replay with scripted loopback services, run these commands from the repository root in an activated Python 3.10+ virtual environment.
 
 ```sh
