@@ -290,6 +290,11 @@ async fn a_button_in_a_slack_thread_reaches_the_agent_of_that_thread() {
         (json!({"container":{"thread_ts":"1700000000.000100"}}), 1),
         (json!({"message":{"ts":"1700000000.000100"}}), 1),
         (json!({"message":{"ts":"1700000002.1"}}), 0),
+        (
+            json!({"message":{"ts":"1700000000.000100"},"actions":[{"action_id":"env",
+                "selected_option":{"text":{"type":"plain_text","text":"Production"},"value":"prod"}}]}),
+            1,
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -316,6 +321,14 @@ async fn a_button_in_a_slack_thread_reaches_the_agent_of_that_thread() {
         let response = request.send().await.unwrap().error_for_status().unwrap();
         let result: Value = response.json().await.unwrap();
         assert_eq!(result["dispatched"], expected, "{body}");
+    }
+    let inputs = f.inputs(&f.agent).await;
+    for text in [
+        "[Slack action retry]: retry build",
+        "[Slack action env]: prod",
+    ] {
+        let found = |row: &StoredResource| row.payload.to_string().contains(text);
+        assert!(inputs.iter().any(found), "{text}");
     }
 }
 
@@ -541,6 +554,60 @@ async fn webhook_scope_and_duplicate_selection_are_enforced() {
     f.post("event-webhooks", request, 201).await;
     assert_eq!(edit(true).await.unwrap().status(), 409);
     f.post("event-webhooks",json!({"scope_type":"project","agent_id":f.agent,"url":f.base,"event_types":["agent_input"]}),400).await;
+}
+
+/// Agents of a deleted profile keep running, so its webhook still delivers.
+#[tokio::test]
+async fn a_webhook_can_be_changed_after_its_profile_was_deleted() {
+    let f = Fixture::new().await;
+    let post = async |path: String, body: Value| -> Value {
+        let url = format!("{}/{path}", f.org_url());
+        let sent = f.client.post(url).bearer_auth(&f.token).json(&body).send();
+        let response = sent.await.unwrap().error_for_status().unwrap();
+        response.json().await.unwrap()
+    };
+    let secret = json!({"name":"signing","kind":"generic","owner_kind":"org","payload":{"value":"local-only"}});
+    let secret = post("secrets".into(), secret).await["secret"]["id"].clone();
+    let grants = format!("secrets/{}/grants", secret.as_str().unwrap());
+    let grant = post(grants.clone(), json!({"target_project_id":f.project})).await;
+    let agent = f.app.deps.resources.get("agent", &f.agent).await;
+    let config = agent.unwrap().unwrap().payload["current_config_id"].clone();
+    let profile = f
+        .post(
+            "agent-profiles",
+            json!({"name":"temporary","config":config}),
+            201,
+        )
+        .await;
+    let profile = profile["id"].as_str().unwrap();
+    let hook = f
+        .post("event-webhooks", json!({"scope":{"type":"profile","agent_profile_id":profile},"url":f.base,"event_types":["agent_input"],"signing_secret_id":secret}), 201)
+        .await;
+    let delete = |path: String| f.client.delete(path).bearer_auth(&f.token).send();
+    let deleted = delete(f.url(&format!("agent-profiles/{profile}"))).await;
+    assert!(deleted.unwrap().status().is_success());
+    let path = f.url(&format!("event-webhooks/{}", hook["id"].as_str().unwrap()));
+    let edit = async |change: Value| {
+        let edit = f.client.patch(&path).bearer_auth(&f.token).json(&change);
+        edit.send().await.unwrap().status()
+    };
+    for change in [
+        json!({"url":format!("{}/moved", f.base)}),
+        json!({"enabled":false}),
+        json!({"enabled":true}),
+    ] {
+        assert_eq!(edit(change.clone()).await, 200, "{change}");
+    }
+    // Without its secret grant the webhook can still be switched off, but not on.
+    let deleted = delete(format!(
+        "{}/{grants}/{}",
+        f.org_url(),
+        grant["id"].as_str().unwrap()
+    ))
+    .await;
+    assert!(deleted.unwrap().status().is_success());
+    assert_eq!(edit(json!({"enabled":false})).await, 200);
+    assert_eq!(edit(json!({"enabled":true})).await, 404);
 }
 
 impl Fixture {
@@ -1038,14 +1105,9 @@ async fn discord_validates_signed_application_and_routes_only_the_selected_chann
         201,
     )
     .await;
-    for (application, channel, status, expected) in [
-        ("13", "321", 401, 0),
-        ("12", "322", 200, 0),
-        ("12", "321", 200, 1),
-        ("12", "321", 200, 1),
-    ] {
+    let send = async |body: Value, status: u16| {
         let ts = f.app.deps.clock.now().timestamp().to_string();
-        let body=json!({"application_id":application,"channel_id":channel,"id":"1","type":2,"data":{"name":"ping"}}).to_string();
+        let body = body.to_string();
         let sig = hex::encode(key.sign(format!("{ts}{body}").as_bytes()).to_bytes());
         let res = f
             .client
@@ -1060,7 +1122,39 @@ async fn discord_validates_signed_application_and_routes_only_the_selected_chann
             .await
             .unwrap();
         assert_eq!(res.status(), status);
+    };
+    for (application, channel, status, expected) in [
+        ("13", "321", 401, 0),
+        ("12", "322", 200, 0),
+        ("12", "321", 200, 1),
+        ("12", "321", 200, 1),
+    ] {
+        let body = json!({"application_id":application,"channel_id":channel,"id":"1","type":2,"data":{"name":"ping"}});
+        send(body, status).await;
         assert_eq!(f.inputs(&f.agent).await.len(), expected);
+    }
+    // The agent sees the command, every option and the button.
+    for (index, (kind, data, text)) in [
+        (2, json!({"name":"review","options":[{"name":"pr","type":4,"value":42}]}), "review pr=42"),
+        (2, json!({"name":"deploy","options":[{"name":"env","value":"prod"},{"name":"dry","value":true}]}), "deploy env=prod dry=true"),
+        (2, json!({"name":"ask","options":[{"name":"question","options":[{"name":"text","value":"why?"}]}]}), "ask question text=why?"),
+        (3, json!({"custom_id":"abort","component_type":2}), "abort"),
+        (3, json!({"custom_id":"env","values":["prod","eu"]}), "env=prod,eu"),
+        (5, json!({"custom_id":"form","components":[{"components":[{"custom_id":"name","value":"Ada"}]}]}), "form name=Ada"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let body = json!({"application_id":"12","channel_id":"321","id":format!("i{index}"),
+            "type":kind,"data":data,"message":{"content":"Next step?"}});
+        send(body, 200).await;
+        let inputs = f.inputs(&f.agent).await;
+        assert_eq!(inputs.len(), index + 2, "{text}");
+        let expected = format!("[Discord 321]: {text}\"");
+        assert!(
+            inputs.iter().any(|row| row.payload.to_string().contains(&expected)),
+            "{expected}"
+        );
     }
 }
 

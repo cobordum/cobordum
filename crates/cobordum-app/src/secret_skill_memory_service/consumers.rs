@@ -92,6 +92,7 @@ impl Consumer {
     async fn validate(
         &self,
         tx: &mut dyn ResourceWritePort,
+        prior: Option<&StoredResource>,
         row: &StoredResource,
     ) -> DomainResult<()> {
         let scope = ResourceFilter {
@@ -145,11 +146,20 @@ impl Consumer {
             if row.kind == KIND_EVENT_WEBHOOK {
                 let wh: EventWebhook = decode(row)?;
                 use crate::agent_runtime_service::{KIND_AGENT, KIND_AGENT_PROFILE};
+                // The target may be gone since. Its webhook must stay editable.
+                let kept = match prior {
+                    Some(prior) => {
+                        let prior: EventWebhook = decode(prior)?;
+                        [prior.agent_id, prior.agent_profile_id]
+                    }
+                    None => [None, None],
+                };
                 for (kind, id) in [
                     (KIND_AGENT, wh.agent_id),
                     (KIND_AGENT_PROFILE, wh.agent_profile_id),
                 ] {
                     if let Some(id) = id
+                        && !kept.contains(&Some(id))
                         && !tx.lock(kind, &id.encode()).await?.is_some_and(|target| {
                             target.org_id == row.org_id && target.project_id == row.project_id
                         })
@@ -161,7 +171,14 @@ impl Consumer {
                 }
             }
         }
-        for id in &self.secrets {
+        // Withdrawing the credential must not keep a delivery switched on.
+        let disabled = matches!(row.kind.as_str(), KIND_EVENT_WEBHOOK | KIND_OTEL_EXPORTER)
+            && row.payload["enabled"] == false;
+        let kept = match prior {
+            Some(prior) if disabled => Self::from_row(prior)?.secrets,
+            _ => Vec::new(),
+        };
+        for id in self.secrets.iter().filter(|id| !kept.contains(id)) {
             let missing =
                 || DomainError::not_found("credential secret is unavailable in this scope");
             let secret = tx
@@ -272,7 +289,7 @@ impl SecretSkillMemoryService {
             ctx.require_project(consumer.org, project, Action::ProjectSecretsManage)?;
             secret.stage(&mut *tx).await?;
         }
-        consumer.validate(&mut *tx, row).await?;
+        consumer.validate(&mut *tx, prior, row).await?;
         if let Some(prior) = prior {
             // Provider resource IDs are scoped to a provider endpoint and
             // account. Never redirect later cleanup to another account.

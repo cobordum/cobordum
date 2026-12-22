@@ -645,8 +645,13 @@ pub(super) async fn slack_actions_webhook(
         conv_keys.push(channel.to_owned());
         conv_keys.extend(slack_action_thread(&body).map(|ts| format!("{channel}:{ts}")));
     }
-    let text = if !action_value.is_empty() {
-        format!("[Slack action {action_id}]: {action_value}")
+    let choice = if action_value.is_empty() {
+        slack_choice(body.pointer("/actions/0"))
+    } else {
+        action_value.to_owned()
+    };
+    let text = if !choice.is_empty() {
+        format!("[Slack action {action_id}]: {choice}")
     } else if !action_id.is_empty() {
         format!("[Slack action]: {action_id}")
     } else {
@@ -768,13 +773,7 @@ pub(super) async fn discord_interactions_webhook(
     } else {
         vec![channel_id.to_owned()]
     };
-    let text = body
-        .pointer("/data/options/0/value")
-        .or_else(|| body.pointer("/data/content"))
-        .or_else(|| body.pointer("/message/content"))
-        .or_else(|| body.pointer("/data/name"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
+    let text = discord_text(&body);
     let formatted = if !text.is_empty() {
         format!("[Discord {channel_id}]: {text}")
     } else {
@@ -789,6 +788,70 @@ pub(super) async fn discord_interactions_webhook(
         "type": 4,
         "data": {"content": "Acknowledged", "allowed_mentions": {"parse": []}}
     })))
+}
+
+/// Menus and pickers have no `value`. Their choice is in a field such as
+/// `selected_option`, `selected_users` or `selected_date`.
+fn slack_choice(action: Option<&Value>) -> String {
+    let selected = action
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| name.starts_with("selected_"));
+    let mut chosen = Vec::new();
+    for (_, value) in selected {
+        let items = value
+            .as_array()
+            .map_or(std::slice::from_ref(value), Vec::as_slice);
+        chosen.extend(
+            items
+                .iter()
+                .filter_map(|v| plain(v.get("value").unwrap_or(v))),
+        );
+    }
+    chosen.join(", ")
+}
+
+fn plain(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(_) | Value::Bool(_) => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+/// `deploy env=prod` for a command, `question text=why?` for a subcommand, and
+/// the ID with the chosen values for a button, a menu or a form.
+fn discord_text(body: &Value) -> String {
+    fn collect(item: &Value, words: &mut Vec<String>) {
+        let name = item["name"].as_str().or_else(|| item["custom_id"].as_str());
+        let values: Vec<_> = match &item["values"] {
+            Value::Array(values) => values.iter().filter_map(plain).collect(),
+            _ => plain(&item["value"]).into_iter().collect(),
+        };
+        match (name, values.join(",")) {
+            (Some(name), values) if !values.is_empty() => words.push(format!("{name}={values}")),
+            (Some(name), _) => words.push(name.to_owned()),
+            (None, _) => {}
+        }
+        for key in ["options", "components"] {
+            for child in item[key].as_array().into_iter().flatten() {
+                collect(child, words);
+            }
+        }
+        if item["component"].is_object() {
+            collect(&item["component"], words);
+        }
+    }
+    let mut words = Vec::new();
+    collect(&body["data"], &mut words);
+    if words.is_empty() {
+        let content = body
+            .pointer("/data/content")
+            .or_else(|| body.pointer("/message/content"));
+        return content.and_then(Value::as_str).unwrap_or("").to_owned();
+    }
+    words.join(" ")
 }
 
 /// Edits, deletions and labels repeat or only describe earlier content. Forgejo writes
