@@ -71,6 +71,7 @@ Key cryptographic and concurrency invariants (`crates/cobordum-domain/src/sandbo
 - **Recursive Secret Redaction**: Before sealing `ExecutionResultReceipt` (signed over `"cobordum-exec-receipt-v1:" || canonical_json`), Zone B re-collects `exec_only_secret_redactions` locally from its KEK ring and replaces every occurrence (length `>= 4`) with `[REDACTED_EXEC_SECRET]` across both `output_text` (`redact_exec_secrets`) and recursively across every string leaf in `structured_data` (`redact_json_secrets`), then UTF-8-safely truncates to `contract.max_result_bytes`.
 - **Monotonic Taint Lattice & Escalation Gating**:
   - `TaintLevel` forms a 3-point join-semilattice: `Trusted < Internal < Untrusted` with pure `join_taint(a, b)` where `Untrusted` is strictly absorbing (never downgraded across tool results, `spawn_agent`, or `send_agent_message`).
+  - An artifact stores the taint of its producer and its content. `storage_read` and matching `storage_search` results pass it to the reading agent. Artifacts written before this was recorded count as `Untrusted`. A tainted agent needs human approval to write shared memory, so memory files stay `Trusted`.
   - When `contract.require_human_approval_on_tainted_escalation` is `true`, any intent with `taint == TaintLevel::Untrusted` requesting a `Capability::is_privileged_side_effect()` capability (`ShellExec`, `ProcessControl`, `FileTransfer`, `MemoryWrite`, `McpCall`, `CustomToolCall`, `MachineLifecycle`, `IntegrationWrite`) is halted with `ContractVerdict::RequireHumanApproval` unless `human_approved == true`.
 
 ---
@@ -110,6 +111,7 @@ All cryptographic adapters reside in `crates/cobordum-adapters/src/crypto_pqc.rs
 ### Password Hashing (`Argon2idPasswordHasher`)
 
 - User passwords are hashed with memory-hard **`Argon2id`** (`argon2` crate v0.5, random OS CSPRNG salt via `SaltString::generate(&mut OsRng)`).
+- A process runs at most four password checks at once. Only existing accounts use one, so made-up addresses cannot keep others from signing in. Every rejected sign-in takes at least one second, so the response time does not show whether the account exists.
 
 ---
 

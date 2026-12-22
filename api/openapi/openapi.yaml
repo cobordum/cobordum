@@ -6831,7 +6831,7 @@ paths:
       operationId: cancelQueuedBacklogInput
       tags: [Agents]
       summary: Cancel queued backlog input
-      description: Cancels a waiting queued input, or a scheduled input that has not been released yet.
+      description: Cancels a waiting content input, or a scheduled one that has not been released yet. Answers to a paused turn return 409; cancel the agent instead.
       security:
         - bearerAuth: []
         - browserSessionCookie: []
@@ -20747,6 +20747,10 @@ components:
         size_bytes:
           type: integer
           format: int64
+        taint:
+          description: Reading the artifact with a storage tool passes this level on to the reading agent.
+          allOf:
+            - $ref: '#/components/schemas/TaintLevel'
         created_at:
           $ref: '#/components/schemas/Timestamp'
     CreateMachinePoolRequest:

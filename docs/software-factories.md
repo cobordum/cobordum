@@ -279,7 +279,7 @@ curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/projects/${COBORDU
 ```
 
 Configure webhook endpoints in your provider consoles:
-- **Slack Events:** `POST ${COBORDUM_URL}/api/integrations/slack/events` (HMAC-SHA256 verified)
+- **Slack Events:** `POST ${COBORDUM_URL}/api/integrations/slack/events` (HMAC-SHA256 verified). A new message starts one turn, even if Slack also reports it as a mention. Edits, deletions, channel notices, messages without text and the app's own posts are acknowledged and ignored.
 - **Slack Interactive Actions:** `POST ${COBORDUM_URL}/api/integrations/slack/actions` (resolves `int_...` interactions when `action_id` or `value` encodes the `interaction_id` and `decision`)
 - **Discord Interactions Endpoint:** `POST ${COBORDUM_URL}/api/integrations/discord/<APPLICATION_ID>/interactions` (Ed25519 signature verified against the integration's `public_key` or `DISCORD_PUBLIC_KEY` fallback)
 
