@@ -208,7 +208,9 @@ def sample_metrics(suite: str, *, pushed: bool = False, mode: str = "pr") -> Dic
             "runtime_sha256": SAMPLE_DIGEST,
             "published_runtime_sha256": SAMPLE_DIGEST,
             "runtime_manifest": f"{IMAGE}@{PLATFORM_DIGESTS[platform]}",
-            "spdx_subject_digest": PLATFORM_DIGESTS["linux/amd64"],
+            "spdx": {
+                name: {"sha256": SAMPLE_DIGEST, "subject_digest": digest} for name, digest in PLATFORM_DIGESTS.items()
+            },
             "non_root_uid": -1 if suite == "container" and pushed else 65532,
             "distroless_no_shell": True,
             "public_metrics_isolated_404": True,
@@ -279,7 +281,10 @@ def write_full_bundle(
                 metrics["sbom_sha256"] = extra("cobordum-cyclonedx.json", {"bomFormat": "CycloneDX"})
             if name == "container":
                 metrics["trivy"]["report_sha256"] = extra("trivy-container.json", {"Results": [{"Target": IMAGE}]})
-                metrics["spdx_sha256"] = extra("container-spdx.json", spdx_fixture())
+                for arch, checksum in (("amd64", "1" * 64), ("arm64", "2" * 64)):
+                    sbom_sha = extra(f"container-spdx-{arch}.json", spdx_fixture(checksum))
+                    if f"linux/{arch}" in metrics["spdx"]:
+                        metrics["spdx"][f"linux/{arch}"]["sha256"] = sbom_sha
         evidence_lib.write_json(suites_dir / f"{name}.json", payload)
 
     for name, payload in (extra_suites or {}).items():
@@ -524,7 +529,7 @@ class TestEvidenceTools(unittest.TestCase):
                     path.write_bytes(raw)
                 extras.rename(mp.parent / "hidden")
                 errors = verify_evidence.verify_bundle(mp, mode=mode, expected_git_sha=SAMPLE_SHA)
-                self.assertEqual(sum("Missing required companion" in e for e in errors), 4, errors)
+                self.assertEqual(sum("Missing required companion" in e for e in errors), 5, errors)
 
     def test_collector_records_only_matching_container_spdx(self) -> None:
         index = {"manifests": [
@@ -532,59 +537,89 @@ class TestEvidenceTools(unittest.TestCase):
             for name, digest in PLATFORM_DIGESTS.items()
         ]}
         with tempfile.TemporaryDirectory() as td:
-            out, spdx = Path(td) / "container.json", Path(td) / "container-spdx.json"
-            args = [
+            out = Path(td) / "container.json"
+            files = {name: Path(td) / evidence_lib.container_spdx_name(name) for name in PLATFORM_DIGESTS}
+            base = [
                 "collect_container_evidence.py", "--pushed", "--skip-runtime", "--ghcr-image", IMAGE,
                 "--ghcr-digest", f"sha256:{SAMPLE_DIGEST}", "--ghcr-tags", "edge",
                 "--image", f"{IMAGE}@sha256:{SAMPLE_DIGEST}", "--platforms", ",".join(PLATFORM_DIGESTS),
-                "--output", str(out), "--spdx-json", str(spdx), "--git-sha", SAMPLE_SHA,
+                "--output", str(out), "--git-sha", SAMPLE_SHA,
             ]
             result = (0, json.dumps(index), "", 1)
-            with patch.object(sys, "argv", args), patch.object(collect_container_evidence, "run_cmd", return_value=result):
-                self.assertEqual(collect_container_evidence.main(), 1)
-                evidence_lib.write_json(spdx, spdx_fixture("3" * 64))
-                self.assertEqual(collect_container_evidence.main(), 1)
-                for checksum in (SAMPLE_DIGEST, "1" * 64, "2" * 64):
-                    evidence_lib.write_json(spdx, spdx_fixture(checksum))
-                    self.assertEqual(collect_container_evidence.main(), 0)
-                    metrics = json.loads(out.read_bytes())["metrics"]
-                    self.assertEqual(metrics["spdx_sha256"], evidence_lib.sha256_file(spdx))
-                    self.assertEqual(metrics["spdx_subject_digest"], f"sha256:{checksum}")
-                    self.assertEqual(metrics["ghcr"]["platform_digests"], PLATFORM_DIGESTS)
 
-    def test_spdx_requires_a_matching_published_manifest(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            mp = write_full_bundle(Path(td), mode="release", pushed=True)
-            path = mp.parent / "extras" / "container-spdx.json"
-            metrics = sample_metrics("container", pushed=True, mode="release")
-            for checksum in (SAMPLE_DIGEST, "1" * 64, "2" * 64):
-                evidence_lib.write_json(path, spdx_fixture(checksum))
-                metrics["spdx_subject_digest"] = f"sha256:{checksum}"
-                self.assertEqual(evidence_lib.container_spdx_sha256(path, metrics), evidence_lib.sha256_file(path))
-            numeric = spdx_fixture()
-            numeric["packages"][0]["checksums"][0]["checksumValue"] = int("1" * 64)
-            for bad in [
-                b"invalid", b"{}", b"[]", json.dumps({**spdx_fixture(), "name": 1}).encode(),
-                json.dumps(numeric).encode(), json.dumps(spdx_fixture("3" * 64)).encode(),
-            ]:
-                path.write_bytes(bad)
-                errors = verify_evidence.verify_bundle(mp, mode="release", expected_git_sha=SAMPLE_SHA)
-                self.assertTrue(any("Invalid companion extras/container-spdx.json" in e for e in errors), errors)
-            evidence_lib.write_json(path, spdx_fixture())
-            with self.assertRaises(ValueError):
-                evidence_lib.container_spdx_sha256(path, {**metrics, "image": "different"})
+            def collect(amd64: str | None, arm64: str | None, names: tuple = tuple(PLATFORM_DIGESTS)) -> int:
+                for path, checksum in zip(files.values(), (amd64, arm64)):
+                    path.unlink(missing_ok=True)
+                    if checksum:
+                        evidence_lib.write_json(path, spdx_fixture(checksum))
+                args = base + [arg for name in names for arg in ("--spdx-json", f"{name}={files[name]}")]
+                with patch.object(sys, "argv", args), patch.object(
+                    collect_container_evidence, "run_cmd", return_value=result
+                ):
+                    return collect_container_evidence.main()
 
-    def test_cd_rejects_attesting_a_child_sbom_to_a_different_manifest(self) -> None:
-        for subject in (None, f"sha256:{SAMPLE_DIGEST}", PLATFORM_DIGESTS["linux/arm64"]):
-            with self.subTest(subject=subject), tempfile.TemporaryDirectory() as td:
+            one, two = "1" * 64, "2" * 64
+            for case, checksums in {
+                "missing file": (one, None), "same subject": (one, one), "swapped": (two, one),
+                "index subject": (one, SAMPLE_DIGEST), "unrelated": (one, "3" * 64),
+            }.items():
+                with self.subTest(case=case):
+                    self.assertEqual(collect(*checksums), 1)
+                    self.assertNotIn("spdx", json.loads(out.read_bytes())["metrics"])
+            for names in ((), ("linux/amd64",), ("linux/amd64", "linux/amd64")):
+                with self.subTest(names=names):
+                    self.assertEqual(collect(one, two, names), 1)
+            self.assertEqual(collect(one, two), 0)
+            metrics = json.loads(out.read_bytes())["metrics"]
+            self.assertEqual(metrics["spdx"], {
+                name: {"sha256": evidence_lib.sha256_file(files[name]), "subject_digest": digest}
+                for name, digest in PLATFORM_DIGESTS.items()
+            })
+            self.assertEqual(metrics["ghcr"]["platform_digests"], PLATFORM_DIGESTS)
+
+    def test_spdx_requires_the_published_manifest_of_its_platform(self) -> None:
+        for name, digest in PLATFORM_DIGESTS.items():
+            with self.subTest(platform=name), tempfile.TemporaryDirectory() as td:
+                mp = write_full_bundle(Path(td), mode="release", pushed=True)
+                filename = evidence_lib.container_spdx_name(name)
+                path = mp.parent / "extras" / filename
+                metrics = json.loads((mp.parent / "suites" / "container.json").read_bytes())["metrics"]
+                valid = spdx_fixture(digest.removeprefix("sha256:"))
+                self.assertEqual(
+                    evidence_lib.container_spdx_sha256(path, metrics, name), evidence_lib.sha256_file(path)
+                )
+                numeric = json.loads(json.dumps(valid))
+                numeric["packages"][0]["checksums"][0]["checksumValue"] = int("1" * 64)
+                other, = (d.removeprefix("sha256:") for d in PLATFORM_DIGESTS.values() if d != digest)
+                for bad in [
+                    b"invalid", b"{}", b"[]", json.dumps({**valid, "name": 1}).encode(),
+                    json.dumps(numeric).encode(), json.dumps(spdx_fixture("3" * 64)).encode(),
+                    json.dumps(spdx_fixture(other)).encode(), json.dumps(spdx_fixture(SAMPLE_DIGEST)).encode(),
+                ]:
+                    path.write_bytes(bad)
+                    errors = verify_evidence.verify_bundle(mp, mode="release", expected_git_sha=SAMPLE_SHA)
+                    self.assertTrue(any(f"Invalid companion extras/{filename}" in e for e in errors), errors)
+                evidence_lib.write_json(path, valid)
+                with self.assertRaises(ValueError):
+                    evidence_lib.container_spdx_sha256(path, {**metrics, "image": "different"}, name)
+
+    def test_cd_requires_a_recorded_inventory_for_each_platform_manifest(self) -> None:
+        amd64, arm64 = PLATFORM_DIGESTS.items()
+        index = f"sha256:{SAMPLE_DIGEST}"
+        for subjects in (
+            {}, {amd64[0]: amd64[1]}, {**PLATFORM_DIGESTS, "linux/s390x": index},
+            {amd64[0]: amd64[1], arm64[0]: amd64[1]}, {amd64[0]: arm64[1], arm64[0]: amd64[1]},
+            {amd64[0]: amd64[1], arm64[0]: index},
+        ):
+            with self.subTest(subjects=subjects), tempfile.TemporaryDirectory() as td:
                 metrics = sample_metrics("container", pushed=True)
-                metrics["spdx_subject_digest"] = subject
+                metrics["spdx"] = {name: {"subject_digest": subject} for name, subject in subjects.items()}
                 mp = write_full_bundle(
                     Path(td), mode="main", pushed=True,
                     overrides={"container": make_suite("container", metrics)},
                 )
                 errors = verify_evidence.verify_bundle(mp, mode="main")
-                self.assertTrue(any("SPDX subject" in e for e in errors), errors)
+                self.assertTrue(any("Invalid companion extras/container-spdx-" in e for e in errors), errors)
 
     def test_rejects_tampered_suite_file_digest(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1230,29 +1265,41 @@ class TestEvidenceTools(unittest.TestCase):
             evidence_lib.write_json(suite_path, make_suite(name, metrics))
             args.container_image = IMAGE
             args.container_digest = f"sha256:{SAMPLE_DIGEST}"
-            spdx = assets / "cobordum-container-spdx.sbom.json"
+            spdx, spdx_arm = (assets / f"cobordum-container-spdx-{arch}.sbom.json" for arch in ("amd64", "arm64"))
             evidence_lib.write_json(spdx, spdx_fixture())
+            evidence_lib.write_json(spdx_arm, spdx_fixture("2" * 64))
             container = sample_metrics("container", pushed=True, mode="release")
-            container["spdx_sha256"] = evidence_lib.sha256_file(spdx)
+            for platform, path in (("linux/amd64", spdx), ("linux/arm64", spdx_arm)):
+                container["spdx"][platform]["sha256"] = evidence_lib.sha256_file(path)
             evidence_lib.write_json(root / "container.json", make_suite("container", container))
             spdx.write_bytes(spdx.read_bytes() + b" ")
             self.assertNotEqual(package_release.cmd_manifest(args), 0)
             evidence_lib.write_json(spdx, spdx_fixture())
+            arm = spdx_arm.read_bytes()
+            spdx_arm.unlink()
+            self.assertNotEqual(package_release.cmd_manifest(args), 0)
+            spdx_arm.write_bytes(spdx.read_bytes())
+            self.assertNotEqual(package_release.cmd_manifest(args), 0)
+            spdx_arm.write_bytes(arm)
             args.container_image = IMAGE + "-stale"
             self.assertNotEqual(package_release.cmd_manifest(args), 0)
             self.assertFalse((assets / "release-manifest.json").exists())
             args.container_image = IMAGE
-            stale = {**container, "spdx_subject_digest": args.container_digest}
+            stale = json.loads(json.dumps(container))
+            stale["spdx"]["linux/arm64"]["subject_digest"] = args.container_digest
             evidence_lib.write_json(root / "container.json", make_suite("container", stale))
             self.assertNotEqual(package_release.cmd_manifest(args), 0)
             evidence_lib.write_json(root / "container.json", make_suite("container", container))
             self.assertEqual(package_release.cmd_manifest(args), 0)
             released = json.loads((assets / "release-manifest.json").read_bytes())["container"]
             self.assertEqual(released["digest"], args.container_digest)
-            self.assertEqual(released["spdx_subject_digest"], PLATFORM_DIGESTS["linux/amd64"])
+            self.assertEqual(released["spdx"], {
+                platform: {"filename": path.name, **container["spdx"][platform]}
+                for platform, path in (("linux/amd64", spdx), ("linux/arm64", spdx_arm))
+            })
             self.assertFalse(meta_path.exists())
             checksums = (assets / "SHA256SUMS.txt").read_text()
-            for sidecar in assets.glob("*.sha256"):
+            for sidecar in [*assets.glob("*.sha256"), spdx, spdx_arm]:
                 self.assertIn(f"{evidence_lib.sha256_file(sidecar)}  {sidecar.name}\n", checksums)
 
     def test_cargo_test_output_parser_and_openapi_and_markdown_cap(self) -> None:

@@ -275,7 +275,8 @@ jobs:
     runs-on: ubuntu-24.04
     needs: [merge-index]
     outputs:
-      spdx-subject: ${{ steps.collect.outputs.spdx-subject }}
+      digest-amd64: ${{ steps.platforms.outputs.amd64 }}
+      digest-arm64: ${{ steps.platforms.outputs.arm64 }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -312,18 +313,50 @@ jobs:
           ignore-unfixed: true
           exit-code: "0"
 
-      - name: Generate container SPDX SBOM (Syft, read-only token)
+      # Syft describes one platform per scan, so give each scan the exact manifest it must describe.
+      - name: Resolve the published manifest of each platform
+        id: platforms
+        env:
+          IMAGE: ${{ needs.merge-index.outputs.image-name }}
+          DIGEST: ${{ needs.merge-index.outputs.image-digest }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect --raw "${IMAGE}@${DIGEST}" > "${RUNNER_TEMP}/index.json"
+          PYTHONPATH=scripts/ci python3 - <<'PY' >> "${GITHUB_OUTPUT}"
+          import json, os
+          from pathlib import Path
+          from container_runtime import platform_manifests
+          manifests = platform_manifests(json.loads(Path(os.environ["RUNNER_TEMP"], "index.json").read_bytes()))
+          for arch in ("amd64", "arm64"):
+              print(f"{arch}={manifests['linux/' + arch]}")
+          PY
+
+      - name: Generate linux/amd64 container SPDX SBOM (Syft, read-only token)
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        env:
+          SYFT_PLATFORM: linux/amd64
         with:
-          image: "${{ needs.merge-index.outputs.image-name }}@${{ needs.merge-index.outputs.image-digest }}"
+          image: "${{ needs.merge-index.outputs.image-name }}@${{ steps.platforms.outputs.amd64 }}"
           registry-username: ${{ github.actor }}
           registry-password: ${{ secrets.GITHUB_TOKEN }}
           format: spdx-json
-          output-file: target/evidence/sbom/container-spdx.json
+          output-file: target/evidence/sbom/container-spdx-amd64.json
           upload-artifact: false
 
+      - name: Generate linux/arm64 container SPDX SBOM (Syft, read-only token)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        env:
+          SYFT_PLATFORM: linux/arm64
+        with:
+          image: "${{ needs.merge-index.outputs.image-name }}@${{ steps.platforms.outputs.arm64 }}"
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          format: spdx-json
+          output-file: target/evidence/sbom/container-spdx-arm64.json
+          upload-artifact: false
+
+      # The collector rejects an SBOM whose subject is not the manifest resolved for its platform.
       - name: Collect & enforce GHCR multi-arch + Trivy evidence
-        id: collect
         env:
           IMAGE: ${{ needs.merge-index.outputs.image-name }}
           DIGEST: ${{ needs.merge-index.outputs.image-digest }}
@@ -335,7 +368,8 @@ jobs:
             --suite-name container \
             --image "${IMAGE}@${DIGEST}" \
             --platforms "linux/amd64,linux/arm64" \
-            --spdx-json target/evidence/sbom/container-spdx.json \
+            --spdx-json linux/amd64=target/evidence/sbom/container-spdx-amd64.json \
+            --spdx-json linux/arm64=target/evidence/sbom/container-spdx-arm64.json \
             --trivy-json target/evidence/trivy-container.json \
             --ghcr-image "${IMAGE}" \
             --ghcr-digest "${DIGEST}" \
@@ -345,14 +379,6 @@ jobs:
             --git-sha "${GITHUB_SHA}" \
             --git-ref "${GITHUB_REF}" \
             --workflow-run-id "${GITHUB_RUN_ID}"
-
-          # Syft can select one architecture from the index. Attest its exact subject.
-          python3 - <<'PY' >> "${GITHUB_OUTPUT}"
-          import json
-          from pathlib import Path
-          metrics = json.loads(Path("target/evidence/suites/container.json").read_bytes())["metrics"]
-          print("spdx-subject=" + metrics["spdx_subject_digest"])
-          PY
 
       - name: Upload GHCR container suite evidence
         if: always()
@@ -372,12 +398,14 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-      - name: Upload container SPDX SBOM
+      - name: Upload container SPDX SBOMs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.artifact-prefix }}-extra-container-sbom
-          path: target/evidence/sbom/container-spdx.json
+          path: |
+            target/evidence/sbom/container-spdx-amd64.json
+            target/evidence/sbom/container-spdx-arm64.json
           if-no-files-found: warn
           retention-days: 30
 
@@ -394,7 +422,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - name: Download container SPDX SBOM
+      - name: Download container SPDX SBOMs
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.artifact-prefix }}-extra-container-sbom
@@ -414,10 +442,18 @@ jobs:
           subject-digest: ${{ needs.merge-index.outputs.image-digest }}
           push-to-registry: true
 
-      - name: Attest container SBOM
+      - name: Attest linux/amd64 container SBOM
         uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
         with:
           subject-name: ${{ needs.merge-index.outputs.image-name }}
-          subject-digest: ${{ needs.verify-and-sbom.outputs.spdx-subject }}
-          sbom-path: target/evidence/sbom/container-spdx.json
+          subject-digest: ${{ needs.verify-and-sbom.outputs.digest-amd64 }}
+          sbom-path: target/evidence/sbom/container-spdx-amd64.json
+          push-to-registry: true
+
+      - name: Attest linux/arm64 container SBOM
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ${{ needs.merge-index.outputs.image-name }}
+          subject-digest: ${{ needs.verify-and-sbom.outputs.digest-arm64 }}
+          sbom-path: target/evidence/sbom/container-spdx-arm64.json
           push-to-registry: true

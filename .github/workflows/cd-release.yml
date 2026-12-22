@@ -315,7 +315,9 @@ jobs:
           cp target/evidence/SUMMARY.md dist/release/EVIDENCE-SUMMARY.md
           cp target/evidence/extras/evidence.json dist/release/formal-evidence.json
           cp target/evidence/extras/cobordum-cyclonedx.json dist/release/cobordum-cyclonedx.sbom.json
-          cp target/evidence/extras/container-spdx.json dist/release/cobordum-container-spdx.sbom.json
+          for arch in amd64 arm64; do
+            cp "target/evidence/extras/container-spdx-${arch}.json" "dist/release/cobordum-container-spdx-${arch}.sbom.json"
+          done
 
           python3 scripts/ci/package_release.py manifest \
             --assets-dir dist/release \
