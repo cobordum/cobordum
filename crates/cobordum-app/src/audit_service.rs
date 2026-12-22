@@ -79,6 +79,33 @@ impl AuditService {
         Ok(entry)
     }
 
+    /// A successful API mutation, to commit through `commit_with_audit`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn succeeded(
+        &self,
+        org_id: Option<PublicId>,
+        project_id: Option<PublicId>,
+        actor_id: Option<PublicId>,
+        category: AuditCategory,
+        action: &str,
+        resource_id: Option<String>,
+        details: serde_json::Value,
+    ) -> AuditRecordInput {
+        AuditRecordInput {
+            org_id,
+            project_id,
+            actor_id,
+            category,
+            action: action.to_owned(),
+            resource_id,
+            outcome: AuditOutcome::Succeeded,
+            trace_id: None,
+            sandbox_zone: Some("api".to_owned()),
+            details,
+            occurred_at: self.deps.clock.now(),
+        }
+    }
+
     /// Finish an existing resource transaction on the shared audit chain.
     /// No report, file, event or metric is published on append failure.
     pub(crate) async fn commit_with_audit(
@@ -89,7 +116,10 @@ impl AuditService {
         let mut categories = Vec::with_capacity(entries.len());
         for entry in entries {
             categories.push(serde_json::to_string(&entry.category).unwrap_or_default());
-            tx.stage_audit(entry).await?;
+            let action = entry.action.clone();
+            tx.stage_audit(entry).await.inspect_err(|err| {
+                tracing::error!(%action, error = %err, "rolled back a change without its audit entry");
+            })?;
         }
         tx.commit().await?;
         for category in categories {

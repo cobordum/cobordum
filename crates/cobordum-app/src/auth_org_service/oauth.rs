@@ -150,25 +150,20 @@ impl AuthOrgService {
         updated.payload["generation"] = credential.payload["generation"].clone();
         updated.updated_at = self.deps.clock.now();
         tx.replace(&row, &updated).await?;
-        tx.commit().await?;
-        let _ = self
-            .audit
-            .record(
-                None,
-                None,
-                Some(ctx.principal_id),
-                AuditCategory::Auth,
-                if approve {
-                    "auth.device_flow_authorized"
-                } else {
-                    "auth.device_flow_denied"
-                },
-                None,
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({"user_code": norm_code}),
-            )
-            .await;
+        let entry = self.audit.succeeded(
+            None,
+            None,
+            Some(ctx.principal_id),
+            AuditCategory::Auth,
+            if approve {
+                "auth.device_flow_authorized"
+            } else {
+                "auth.device_flow_denied"
+            },
+            None,
+            serde_json::json!({"user_code": norm_code}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(())
     }
 

@@ -410,21 +410,16 @@ impl SecretSkillMemoryService {
             .await?;
         let rec = lock_memory_store(&mut *tx, org_id, project_id, store_id).await?;
         let purged = tx.remove_memory_store(&rec, self.deps.clock.now()).await?;
-        tx.commit().await?;
-        let _ = self
-            .audit
-            .record(
-                Some(org_id),
-                Some(project_id),
-                Some(ctx.principal_id),
-                AuditCategory::System,
-                "memory_store.deleted",
-                Some(store_id.encode()),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({"purged_files": purged}),
-            )
-            .await;
+        let entry = self.audit.succeeded(
+            Some(org_id),
+            Some(project_id),
+            Some(ctx.principal_id),
+            AuditCategory::System,
+            "memory_store.deleted",
+            Some(store_id.encode()),
+            serde_json::json!({"purged_files": purged}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(purged)
     }
 

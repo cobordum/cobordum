@@ -299,11 +299,7 @@ impl SecretSkillMemoryService {
         } else {
             tx.insert(row).await?;
         }
-        tx.commit().await?;
-        if let Some(secret) = inline {
-            self.audit_created_secret(ctx, &secret.meta).await;
-        }
-        Ok(())
+        self.commit_created_secret(ctx, tx, inline).await
     }
 }
 

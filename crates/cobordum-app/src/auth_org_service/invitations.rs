@@ -72,7 +72,16 @@ impl AuthOrgService {
             })
             .ok_or_else(|| DomainError::not_found("invitation not found"))?;
         tx.remove(&row, self.deps.clock.now()).await?;
-        tx.commit().await
+        let entry = self.audit.succeeded(
+            Some(org),
+            None,
+            Some(ctx.principal_id),
+            AuditCategory::Rbac,
+            "rbac.invitation_deleted",
+            Some(id.encode()),
+            serde_json::json!({}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await
     }
 
     pub async fn respond_invitation(
@@ -151,7 +160,20 @@ impl AuthOrgService {
         updated.payload = serialize(&inv)?;
         updated.updated_at = now;
         tx.replace(&initial, &updated).await?;
-        tx.commit().await?;
+        let entry = self.audit.succeeded(
+            Some(inv.org_id),
+            None,
+            Some(ctx.principal_id),
+            AuditCategory::Rbac,
+            if accept {
+                "rbac.invitation_accepted"
+            } else {
+                "rbac.invitation_declined"
+            },
+            Some(id),
+            serde_json::json!({"role": inv.role}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(inv)
     }
 
@@ -216,7 +238,16 @@ impl AuthOrgService {
             deleted_at: None,
         })
         .await?;
-        tx.commit().await?;
+        let entry = self.audit.succeeded(
+            Some(org_id),
+            None,
+            Some(ctx.principal_id),
+            AuditCategory::Rbac,
+            "rbac.invitation_created",
+            Some(inv.id.encode()),
+            serde_json::json!({"email": norm, "role": role}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         let invite_link = format!(
             "{}/invitations/{}",
             self.deps.config.public_url,
@@ -230,20 +261,6 @@ impl AuthOrgService {
                 &invite_link,
             )
             .await?;
-        let _ = self
-            .audit
-            .record(
-                Some(org_id),
-                None,
-                Some(ctx.principal_id),
-                AuditCategory::Rbac,
-                "rbac.invitation_created",
-                Some(inv.id.encode()),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({"email": norm, "role": role}),
-            )
-            .await;
         Ok(inv)
     }
 }

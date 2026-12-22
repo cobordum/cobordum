@@ -209,25 +209,20 @@ impl AuthOrgService {
             remove_rows(&mut *tx, KIND_PROJECT, scope, now).await?;
         }
         tx.remove(&parent, now).await?;
-        tx.commit().await?;
-        let _ = self
-            .audit
-            .record(
-                Some(org),
-                project,
-                Some(ctx.principal_id),
-                AuditCategory::Rbac,
-                if project.is_some() {
-                    "project.deleted"
-                } else {
-                    "org.deleted"
-                },
-                Some(parent.id),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({}),
-            )
-            .await;
+        let entry = self.audit.succeeded(
+            Some(org),
+            project,
+            Some(ctx.principal_id),
+            AuditCategory::Rbac,
+            if project.is_some() {
+                "project.deleted"
+            } else {
+                "org.deleted"
+            },
+            Some(parent.id),
+            serde_json::json!({}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(())
     }
 }

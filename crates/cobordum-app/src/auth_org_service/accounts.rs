@@ -63,26 +63,21 @@ impl AuthOrgService {
             deleted_at: None,
         })
         .await?;
-        tx.commit().await?;
+        let entry = self.audit.succeeded(
+            None,
+            None,
+            None,
+            AuditCategory::Auth,
+            "auth.signup_requested",
+            None,
+            serde_json::json!({"email": email}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         let link = format!("{}/verify-email#token={token}", self.deps.config.public_url);
         self.deps
             .email
             .send_email(&email, "Verify your Cobordum account", &link)
             .await?;
-        let _ = self
-            .audit
-            .record(
-                None,
-                None,
-                None,
-                AuditCategory::Auth,
-                "auth.signup_requested",
-                None,
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({"email": email}),
-            )
-            .await;
         Ok(token)
     }
 
@@ -162,7 +157,16 @@ impl AuthOrgService {
             deleted_at: None,
         })
         .await?;
-        tx.commit().await?;
+        let entry = self.audit.succeeded(
+            None,
+            None,
+            PublicId::parse_any(&user_rec.id).ok(),
+            AuditCategory::Auth,
+            "auth.password_reset_requested",
+            Some(user_rec.id),
+            serde_json::json!({"email": email}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         let link = format!(
             "{}/reset-password#token={token}",
             self.deps.config.public_url
@@ -171,20 +175,6 @@ impl AuthOrgService {
             .email
             .send_email(&email, "Reset your Cobordum password", &link)
             .await?;
-        let _ = self
-            .audit
-            .record(
-                None,
-                None,
-                PublicId::parse_any(&user_rec.id).ok(),
-                AuditCategory::Auth,
-                "auth.password_reset_requested",
-                Some(user_rec.id),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({"email": email}),
-            )
-            .await;
         Ok(Some(token))
     }
 
@@ -238,21 +228,16 @@ impl AuthOrgService {
         ] {
             remove_rows(&mut *tx, kind, filter, now).await?;
         }
-        tx.commit().await?;
-        let _ = self
-            .audit
-            .record(
-                None,
-                None,
-                PublicId::parse_any(&user_id_s).ok(),
-                AuditCategory::Auth,
-                "auth.password_reset_completed",
-                Some(user_id_s),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({}),
-            )
-            .await;
+        let entry = self.audit.succeeded(
+            None,
+            None,
+            PublicId::parse_any(&user_id_s).ok(),
+            AuditCategory::Auth,
+            "auth.password_reset_completed",
+            Some(user_id_s),
+            serde_json::json!({}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(())
     }
 
@@ -326,21 +311,16 @@ impl AuthOrgService {
         .await?;
 
         let tokens = self.issue_browser_session(&mut *tx, user).await?;
-        tx.commit().await?;
-        let _ = self
-            .audit
-            .record(
-                None,
-                None,
-                Some(user_id),
-                AuditCategory::Auth,
-                "auth.user_created",
-                Some(user_id.encode()),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({}),
-            )
-            .await;
+        let entry = self.audit.succeeded(
+            None,
+            None,
+            Some(user_id),
+            AuditCategory::Auth,
+            "auth.user_created",
+            Some(user_id.encode()),
+            serde_json::json!({}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(tokens)
     }
 
@@ -392,21 +372,16 @@ impl AuthOrgService {
         }
         let user: User = deserialize(&account)?;
         let tokens = self.issue_browser_session(&mut *tx, user.clone()).await?;
-        tx.commit().await?;
-        let _ = self
-            .audit
-            .record(
-                None,
-                None,
-                Some(user.id),
-                AuditCategory::Auth,
-                "auth.login",
-                Some(user.id.encode()),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({}),
-            )
-            .await;
+        let entry = self.audit.succeeded(
+            None,
+            None,
+            Some(user.id),
+            AuditCategory::Auth,
+            "auth.login",
+            Some(user.id.encode()),
+            serde_json::json!({}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(tokens)
     }
 
@@ -482,21 +457,16 @@ impl AuthOrgService {
             deleted_at: None,
         })
         .await?;
-        tx.commit().await?;
-        let _ = self
-            .audit
-            .record(
-                None,
-                None,
-                Some(ctx.principal_id),
-                AuditCategory::Auth,
-                "auth.pat_created",
-                Some(pat_id.encode()),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({"name": pat.name}),
-            )
-            .await;
+        let entry = self.audit.succeeded(
+            None,
+            None,
+            Some(ctx.principal_id),
+            AuditCategory::Auth,
+            "auth.pat_created",
+            Some(pat_id.encode()),
+            serde_json::json!({"name": pat.name}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok((pat, raw_token))
     }
 
@@ -540,21 +510,16 @@ impl AuthOrgService {
         let now = self.deps.clock.now();
         pat.revoked_at = Some(now);
         tx.remove(&rec, now).await?;
-        tx.commit().await?;
-        let _ = self
-            .audit
-            .record(
-                None,
-                None,
-                Some(ctx.principal_id),
-                AuditCategory::Auth,
-                "auth.pat_revoked",
-                Some(pat_id.encode()),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({}),
-            )
-            .await;
+        let entry = self.audit.succeeded(
+            None,
+            None,
+            Some(ctx.principal_id),
+            AuditCategory::Auth,
+            "auth.pat_revoked",
+            Some(pat_id.encode()),
+            serde_json::json!({}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(pat)
     }
 

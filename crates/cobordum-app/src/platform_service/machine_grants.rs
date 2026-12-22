@@ -268,21 +268,16 @@ impl PlatformService {
         let grant = grant_row(&row, org, project, values, now);
         tx.insert(&grant).await?;
         replay.stage(&mut *tx, &grant.id, now).await?;
-        tx.commit().await?;
-        let _ = self
-            .audit
-            .record(
-                Some(org),
-                Some(project),
-                Some(ctx.principal_id),
-                AuditCategory::Rbac,
-                "grant.created",
-                Some(grant.id.clone()),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                json!({"grant_kind":kind,"resource_id":target}),
-            )
-            .await;
+        let entry = self.audit.succeeded(
+            Some(org),
+            Some(project),
+            Some(ctx.principal_id),
+            AuditCategory::Rbac,
+            "grant.created",
+            Some(grant.id.clone()),
+            json!({"grant_kind":kind,"resource_id":target}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok((grant, true))
     }
 

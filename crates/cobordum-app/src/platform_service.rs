@@ -55,7 +55,9 @@ use crate::secret_skill_memory_service::{
 };
 use chrono::{DateTime, Utc};
 use cobordum_domain::agent_config::ConfigSourceFormat;
-use cobordum_domain::audit::{AuditCategory, AuditChainVerification, AuditOutcome};
+use cobordum_domain::audit::{
+    AuditCategory, AuditChainVerification, AuditOutcome, AuditRecordInput,
+};
 use cobordum_domain::bearer_token::{
     BearerTokenKind, encode_unbiased_secret_from_entropy, format_bearer_token, hash_token_sha256,
 };
@@ -297,27 +299,22 @@ impl PlatformService {
         }
     }
 
-    async fn record_token_minted(
+    fn token_minted(
         &self,
         ctx: &AuthContext,
         org_id: PublicId,
         machine_id: PublicId,
         token_id: PublicId,
-    ) {
-        let _ = self
-            .audit
-            .record(
-                Some(org_id),
-                None,
-                Some(ctx.principal_id),
-                AuditCategory::MachineDaemon,
-                "daemon.token_minted",
-                Some(machine_id.encode()),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({"token_id": token_id.encode()}),
-            )
-            .await;
+    ) -> AuditRecordInput {
+        self.audit.succeeded(
+            Some(org_id),
+            None,
+            Some(ctx.principal_id),
+            AuditCategory::MachineDaemon,
+            "daemon.token_minted",
+            Some(machine_id.encode()),
+            serde_json::json!({"token_id": token_id.encode()}),
+        )
     }
 
     pub async fn create_grant(
@@ -439,21 +436,16 @@ impl PlatformService {
             deleted_at: None,
         };
         tx.insert(&rec).await?;
-        tx.commit().await?;
-        let _ = self
-            .audit
-            .record(
-                Some(org_id),
-                Some(project_id),
-                Some(ctx.principal_id),
-                AuditCategory::Rbac,
-                "grant.created",
-                Some(grant_id),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({"grant_kind": grant_kind, "resource_id": rid_s}),
-            )
-            .await;
+        let entry = self.audit.succeeded(
+            Some(org_id),
+            Some(project_id),
+            Some(ctx.principal_id),
+            AuditCategory::Rbac,
+            "grant.created",
+            Some(grant_id),
+            serde_json::json!({"grant_kind": grant_kind, "resource_id": rid_s}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(rec)
     }
 

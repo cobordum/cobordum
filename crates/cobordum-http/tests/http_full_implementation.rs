@@ -2184,6 +2184,9 @@ mod storage_consistency;
 #[path = "http_full_implementation/access.rs"]
 mod access;
 
+#[path = "http_full_implementation/audit_atomicity.rs"]
+mod audit_atomicity;
+
 #[path = "http_full_implementation/rejections.rs"]
 mod rejections;
 

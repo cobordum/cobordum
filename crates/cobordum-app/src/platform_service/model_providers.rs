@@ -495,12 +495,9 @@ impl PlatformService {
         } else {
             tx.insert(&row).await?;
         }
-        tx.commit().await?;
-        if let Some(secret) = prepared {
-            self.secret_skill_memory
-                .audit_created_secret(ctx, &secret.meta)
-                .await;
-        }
+        self.secret_skill_memory
+            .commit_created_secret(ctx, tx, prepared.as_ref())
+            .await?;
         Ok(cfg)
     }
 
