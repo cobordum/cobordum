@@ -155,58 +155,62 @@ pub fn compute_audit_entry_hash(
     hex::encode(hasher.finalize())
 }
 
-/// Verify an entire audit chain segment for strict sequence monotonicity and SHA3-256 integrity.
-pub fn verify_audit_chain(entries: &[AuditEntry]) -> AuditChainVerification {
-    let mut expected_prev = GENESIS_AUDIT_HASH.to_owned();
+impl Default for AuditChainVerification {
+    /// An empty chain starts at the genesis hash.
+    fn default() -> Self {
+        Self {
+            valid: true,
+            entries_checked: 0,
+            tip_sequence: 0,
+            tip_hash: GENESIS_AUDIT_HASH.to_owned(),
+            failure_reason: None,
+        }
+    }
+}
 
-    for (expected_seq, entry) in (1u64..).zip(entries.iter()) {
-        if entry.sequence != expected_seq {
-            return AuditChainVerification {
-                valid: false,
-                entries_checked: (expected_seq - 1) as usize,
-                tip_sequence: expected_seq - 1,
-                tip_hash: expected_prev,
-                failure_reason: Some(format!(
+impl AuditChainVerification {
+    /// Continue a full-chain verification across a page boundary. An error
+    /// leaves the tip at the last verified entry and cannot be cleared by
+    /// providing later pages.
+    pub fn verify_next_page(&mut self, entries: &[AuditEntry]) {
+        if !self.valid {
+            return;
+        }
+        for entry in entries {
+            let expected_seq = u128::from(self.tip_sequence) + 1;
+            let failure = if u128::from(entry.sequence) != expected_seq {
+                format!(
                     "sequence gap or reorder: expected {expected_seq}, got {}",
                     entry.sequence
-                )),
-            };
-        }
-        if entry.prev_hash != expected_prev {
-            return AuditChainVerification {
-                valid: false,
-                entries_checked: (expected_seq - 1) as usize,
-                tip_sequence: expected_seq - 1,
-                tip_hash: expected_prev,
-                failure_reason: Some(format!(
+                )
+            } else if entry.prev_hash != self.tip_hash {
+                format!(
                     "broken hash chain at sequence {}: prev_hash mismatch",
                     entry.sequence
-                )),
-            };
-        }
-        let recomputed = entry.recompute_hash();
-        if entry.entry_hash != recomputed {
-            return AuditChainVerification {
-                valid: false,
-                entries_checked: (expected_seq - 1) as usize,
-                tip_sequence: expected_seq - 1,
-                tip_hash: expected_prev,
-                failure_reason: Some(format!(
+                )
+            } else if entry.entry_hash != entry.recompute_hash() {
+                format!(
                     "tampered entry detected at sequence {}: hash mismatch",
                     entry.sequence
-                )),
+                )
+            } else {
+                self.entries_checked += 1;
+                self.tip_sequence = entry.sequence;
+                self.tip_hash.clone_from(&entry.entry_hash);
+                continue;
             };
+            self.valid = false;
+            self.failure_reason = Some(failure);
+            return;
         }
-        expected_prev = entry.entry_hash.clone();
     }
+}
 
-    AuditChainVerification {
-        valid: true,
-        entries_checked: entries.len(),
-        tip_sequence: entries.last().map_or(0, |e| e.sequence),
-        tip_hash: expected_prev,
-        failure_reason: None,
-    }
+/// Verify a complete audit chain for strict sequence monotonicity and integrity.
+pub fn verify_audit_chain(entries: &[AuditEntry]) -> AuditChainVerification {
+    let mut verification = AuditChainVerification::default();
+    verification.verify_next_page(entries);
+    verification
 }
 
 pub fn ensure_valid_audit_chain(entries: &[AuditEntry]) -> DomainResult<AuditChainVerification> {
@@ -238,6 +242,30 @@ mod tests {
             details: serde_json::json!({"tool": "run_command"}),
             occurred_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn page_boundaries_preserve_the_verified_prefix_and_first_error() {
+        let first = AuditEntry::chain_next(1, GENESIS_AUDIT_HASH.to_owned(), sample_input("one"));
+        let second = AuditEntry::chain_next(2, first.entry_hash.clone(), sample_input("two"));
+        let third = AuditEntry::chain_next(3, second.entry_hash.clone(), sample_input("three"));
+        let entries = [first, second, third];
+        let mut pages = AuditChainVerification::default();
+        for page in entries.chunks(2) {
+            pages.verify_next_page(page);
+        }
+        assert_eq!(pages, verify_audit_chain(&entries));
+        assert_eq!(pages.entries_checked, 3);
+
+        let mut missing = AuditChainVerification::default();
+        missing.verify_next_page(&entries[..1]);
+        missing.verify_next_page(&entries[2..]);
+        assert!(!missing.valid);
+        assert_eq!(missing.tip_sequence, 1);
+        assert_eq!(missing.tip_hash, entries[0].entry_hash);
+        let failure = missing.clone();
+        missing.verify_next_page(&entries[1..]);
+        assert_eq!(missing, failure);
     }
 
     #[test]

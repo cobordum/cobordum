@@ -98,10 +98,11 @@ impl ModelProviderPort for AsyncScriptedModelProvider {
     }
 }
 
-async fn build_app_with_async_mock<F, Fut>(
+async fn build_app_with_async_mock_configured<F, Fut>(
     sandbox_mode: SandboxIsolationMode,
     handler: F,
-) -> (SocketAddr, Application)
+    configure: impl FnOnce(&mut AppDeps),
+) -> Application
 where
     F: Fn(ModelInvokeRequest) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = DomainResult<ModelInvokeResponse>> + Send + 'static,
@@ -117,7 +118,7 @@ where
         ssrf_policy: ssrf.clone(),
         ..AppConfig::default()
     };
-    let deps = Arc::new(AppDeps {
+    let mut deps = AppDeps {
         config,
         clock: Arc::new(SystemClock),
         ids: Arc::new(SystemIdGenerator),
@@ -145,8 +146,20 @@ where
         email: Arc::new(ConsoleEmailAdapter),
         webhook_delivery: Arc::clone(&outbound) as _,
         otel_delivery: outbound as _,
-    });
-    let app = Application::new(deps);
+    };
+    configure(&mut deps);
+    Application::new(Arc::new(deps))
+}
+
+async fn build_app_with_async_mock<F, Fut>(
+    sandbox_mode: SandboxIsolationMode,
+    handler: F,
+) -> (SocketAddr, Application)
+where
+    F: Fn(ModelInvokeRequest) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = DomainResult<ModelInvokeResponse>> + Send + 'static,
+{
+    let app = build_app_with_async_mock_configured(sandbox_mode, handler, |_| {}).await;
     let router = cobordum_http::build_router(app.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -4245,3 +4258,16 @@ subagents:
         "ZERO grandchild agents may exist after in-flight archive race"
     );
 }
+
+#[path = "integration_swarm_and_inter_agent/event_barrier.rs"]
+mod event_barrier;
+use event_barrier::EventBarrier;
+
+#[path = "integration_swarm_and_inter_agent/runtime_lifecycle.rs"]
+mod runtime_lifecycle;
+
+#[path = "integration_swarm_and_inter_agent/model_contracts.rs"]
+mod model_contracts;
+
+#[path = "integration_swarm_and_inter_agent/workflows.rs"]
+mod workflows;

@@ -18,6 +18,7 @@ use cobordum_app::Application;
 use cobordum_app::context::{AppConfig, AppDeps};
 use cobordum_domain::sandbox_contract::SandboxIsolationMode;
 use cobordum_domain::ssrf::SsrfPolicy;
+use cobordum_ports::mcp::MCP_PROTOCOL_LATEST;
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -287,6 +288,35 @@ async fn full_platform_http_rbac_pqc_mcp_memory_audit_integration() {
         .unwrap();
     let tools = mcp_list["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 75, "expected exact 75 Cobordum /mcp tools");
+
+    // Exercise the real transport in both directions. A request accepted by
+    // one half of a mock pair is insufficient evidence of interoperability.
+    let mcp_url = format!("{base}/mcp");
+    let authorization = format!("Bearer {pat_a}");
+    let mcp = &app.deps.mcp_client;
+    let discovery = mcp
+        .discover_server(&mcp_url, Some(&authorization))
+        .await
+        .unwrap();
+    assert_eq!(
+        discovery.protocol_version.as_deref(),
+        Some(MCP_PROTOCOL_LATEST)
+    );
+    assert_eq!(discovery.server_info.unwrap().name, "cobordum");
+    assert_eq!(discovery.tools.len(), tools.len());
+    let who = mcp
+        .call_tool(
+            &mcp_url,
+            Some(&authorization),
+            "whoami",
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    assert!(!who.is_error);
+    let identity: serde_json::Value =
+        serde_json::from_str(who.content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(identity["principal_id"], user_a.user.id.encode());
 
     // 10. Machine + Daemon Bootstrap + Runtime Registration
     let mach: serde_json::Value = client
@@ -705,42 +735,89 @@ async fn full_platform_http_rbac_pqc_mcp_memory_audit_integration() {
 }
 
 #[test]
-fn openapi_211_routes_parity_contract() {
-    let openapi_yaml = include_str!("../../../api/openapi/openapi.yaml");
-    let routes_rs = include_str!("../../cobordum-http/src/routes.rs");
-
-    let path_re = Regex::new(r"^  (/[^:]+):$").unwrap();
-    let method_re = Regex::new(r"^    (get|post|put|patch|delete):$").unwrap();
-    let mut spec_paths = BTreeSet::new();
-    let mut cur_path: Option<String> = None;
-    let mut op_count = 0usize;
-
-    for line in openapi_yaml.lines() {
-        if let Some(cap) = path_re.captures(line) {
-            cur_path = Some(cap[1].to_owned());
-        } else if let Some(ref p) = cur_path {
-            if method_re.is_match(line) {
-                spec_paths.insert(p.clone());
-                op_count += 1;
-            } else if !line.starts_with(' ') && !line.is_empty() {
-                cur_path = None;
+fn openapi_and_versioned_routes_match_in_both_directions() {
+    // All v1 route definitions have the literal Axum form:
+    // .route("/path", get(handler).post(other_handler))
+    // A terminal .layer(...) may enforce a route-specific body limit.
+    // Reject unparsed registrations so changing the router's structure
+    // cannot silently remove coverage.
+    let routes = include_str!("../../cobordum-http/src/routes.rs")
+        .split_once("let v1 = Router::new()")
+        .unwrap()
+        .1
+        .split_once("let cors_layer")
+        .unwrap()
+        .0;
+    let route = Regex::new(
+        r#"\.route\(\s*"([^"]+)",\s*((?:\.?\w+\(\w+\))+)(?:\s*\.layer\([\w:]+\(\w+(?:\s*\*\s*\w+)*\)\))?\s*,?\s*\)"#,
+    )
+    .unwrap();
+    let method = Regex::new(r"(\w+)\(\w+\)").unwrap();
+    let mut implemented = BTreeSet::new();
+    let mut count = 0;
+    for captures in route.captures_iter(routes) {
+        count += 1;
+        for verb in method.captures_iter(&captures[2]) {
+            assert!(implemented.insert((captures[1].to_owned(), verb[1].to_owned())));
+        }
+    }
+    assert_eq!(
+        count,
+        routes.matches(".route(").count(),
+        "unparsed v1 route"
+    );
+    let schema: serde_json::Value =
+        serde_yaml::from_str(include_str!("../../../api/openapi/openapi.yaml")).unwrap();
+    let mut documented = BTreeSet::new();
+    let mut ids = BTreeSet::new();
+    for (path, item) in schema["paths"].as_object().unwrap() {
+        for verb in [
+            "get", "post", "put", "delete", "patch", "options", "trace", "head",
+        ] {
+            if let Some(operation) = item.get(verb) {
+                let id = operation["operationId"].as_str().unwrap();
+                assert!(ids.insert(id), "duplicate operation ID {id}");
+                documented.insert((path.clone(), verb.to_owned()));
             }
         }
     }
-
     assert_eq!(
-        op_count, 211,
-        "canonical Cobordum OpenAPI spec has 211 operations"
+        documented, implemented,
+        "versioned HTTP method or path drift"
     );
-    let mut missing = Vec::new();
-    for p in &spec_paths {
-        let needle = format!("\"{p}\"");
-        if !routes_rs.contains(&needle) {
-            missing.push(p.clone());
-        }
+    assert!(documented.len() >= 231, "unexpected loss of v1 API surface");
+}
+
+#[test]
+fn documented_error_codes_round_trip_and_match_http_status_class() {
+    use cobordum_domain::error::ErrorCode;
+    use std::collections::BTreeSet;
+
+    let schema: serde_json::Value =
+        serde_yaml::from_str(include_str!("../../../api/openapi/openapi.yaml")).unwrap();
+    let definitions = &schema["components"]["schemas"];
+    let mut known = BTreeSet::new();
+    let mut client = BTreeSet::new();
+    let mut server = BTreeSet::new();
+    for value in definitions["ErrorCode"]["enum"].as_array().unwrap() {
+        let code: ErrorCode = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(&serde_json::to_value(code).unwrap(), value);
+        let name = value.as_str().unwrap();
+        assert!(known.insert(name), "duplicate error code {name}");
+        match code.http_status() {
+            400..500 => client.insert(name),
+            500..600 => server.insert(name),
+            status => panic!("unexpected error status {status}"),
+        };
     }
-    assert!(
-        missing.is_empty(),
-        "missing OpenAPI paths in cobordum-http/src/routes.rs: {missing:?}"
-    );
+    for (definition, expected) in [
+        (&definitions["Error"]["properties"]["code"], known),
+        (&definitions["ClientErrorCode"], client),
+        (&definitions["ServerErrorCode"], server),
+    ] {
+        let codes = definition["x-extensible-enum"].as_array().unwrap();
+        assert_eq!(codes.len(), expected.len());
+        let documented: BTreeSet<_> = codes.iter().map(|value| value.as_str().unwrap()).collect();
+        assert_eq!(documented, expected);
+    }
 }

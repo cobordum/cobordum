@@ -167,6 +167,8 @@ jobs:
 
   ci-gate:
     name: "CI Evidence Gate"
+    env:
+      BINARY_TARGETS: x86_64-unknown-linux-gnu,aarch64-apple-darwin,x86_64-pc-windows-msvc
     runs-on: ubuntu-24.04
     needs: [verify, binary-smoke-pr, docker-smoke-pr]
     if: always()
@@ -195,6 +197,7 @@ jobs:
             --input-dir target/evidence/suites \
             --output-manifest target/evidence/evidence-manifest.json \
             --mode pr \
+            --expected-binary-targets "${BINARY_TARGETS}" \
             --git-sha "${GITHUB_SHA}" \
             --git-ref "${GITHUB_REF}" \
             --workflow-run-id "${GITHUB_RUN_ID}"
@@ -225,7 +228,7 @@ jobs:
             --manifest target/evidence/evidence-manifest.json \
             --mode pr \
             --expected-git-sha "${GITHUB_SHA}" \
-            --expected-binary-targets "x86_64-unknown-linux-gnu,aarch64-apple-darwin,x86_64-pc-windows-msvc"
+            --expected-binary-targets "${BINARY_TARGETS}"
 
           python3 - <<'PY'
           import json, os, sys

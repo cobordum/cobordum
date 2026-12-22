@@ -320,6 +320,98 @@ fn cli_validate_example_agent_and_swarm_manifests_json() {
 }
 
 #[test]
+fn cli_eval_validation_distinguishes_suite_and_execution_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let json_file = dir.path().join("suite.json");
+    for name in ["eval-compliance.yaml", "eval-software-factory.yaml"] {
+        let path = workspace_root().join("examples").join(name);
+        let source = std::fs::read_to_string(&path).unwrap();
+        let mut suite: serde_json::Value = serde_yaml::from_str(&source).unwrap();
+        let validate = |file: &Path, kind: &str| {
+            let out =
+                run_cobordum_sync(&["validate", file.to_str().unwrap(), "--kind", kind, "--json"]);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+        };
+        let observed = validate(&path, "auto");
+        assert_eq!(observed["valid"], true);
+        assert_eq!(observed["kind"], "eval");
+        assert_eq!(observed["cases"], 2);
+        assert_eq!(observed["pass_threshold_pct"], 100);
+        assert_eq!(observed["effective_hash"].as_str().unwrap().len(), 64);
+        // Typed defaults and the source encoding do not change the digest.
+        suite.as_object_mut().unwrap().remove("pass_threshold_pct");
+        std::fs::write(&json_file, suite.to_string()).unwrap();
+        assert_eq!(validate(&json_file, "eval"), observed);
+        suite["pass_threshold_pct"] = serde_json::json!(99);
+        std::fs::write(&json_file, suite.to_string()).unwrap();
+        assert_ne!(
+            validate(&json_file, "eval")["effective_hash"],
+            observed["effective_hash"]
+        );
+    }
+}
+
+#[test]
+fn cli_invalid_eval_stops_before_uploading_configuration_or_contacting_a_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("invalid.json");
+    let agent = workspace_root().join("examples/agent-assistant.yaml");
+    let raw =
+        std::fs::read_to_string(workspace_root().join("examples/eval-compliance.yaml")).unwrap();
+    let suite: serde_json::Value = serde_yaml::from_str(&raw).unwrap();
+    for (field, invalid, expected) in [
+        ("/cases", serde_json::json!([]), "at least one case"),
+        (
+            "/cases/1/case_id",
+            suite["cases"][0]["case_id"].clone(),
+            "nonempty and unique",
+        ),
+        (
+            "/cases/0/assertions",
+            serde_json::json!([]),
+            "input and assertions",
+        ),
+        (
+            "/cases/0/assertions/0",
+            serde_json::json!({"kind":"regex_match","pattern":"["}),
+            "invalid assertion",
+        ),
+        (
+            "/pass_threshold_pct",
+            serde_json::json!(101),
+            "between 0 and 100",
+        ),
+    ] {
+        let mut edited = suite.clone();
+        *edited.pointer_mut(field).unwrap() = invalid;
+        std::fs::write(&file, edited.to_string()).unwrap();
+        let suite_path = file.to_str().unwrap();
+        for args in [
+            vec!["validate", suite_path, "--json"],
+            vec![
+                "eval",
+                "run",
+                agent.to_str().unwrap(),
+                "--suite",
+                suite_path,
+                "--url",
+                "http://127.0.0.1:1",
+            ],
+        ] {
+            let out = run_cobordum_sync(&args);
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{error}");
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+}
+
+#[test]
 fn cli_validate_fails_closed_on_cyclic_traversal_and_unknown_fields() {
     let tmp = tempfile::tempdir().unwrap();
 

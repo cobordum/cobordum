@@ -1,28 +1,42 @@
-.PHONY: dev verify fmt-check test clippy proofs k8s-check e2e-ollama docker evidence-test evidence
+.PHONY: dev postgres-test api-contracts verify fmt-check test clippy proofs review k8s-check e2e-ollama docker evidence-test evidence
 
 # Zero-infrastructure local run (embedded SQLite, zero Redis/S3/Nginx)
 dev:
 	cargo run --bin cobordum -- serve
 
 # Full quality gate: rustfmt, clippy (-D warnings), unit/proptest/integration tests, Z3 formal proofs, K8s kustomize check
-verify: fmt-check clippy test proofs k8s-check
+verify: fmt-check clippy test review k8s-check evidence-test
 
 fmt-check:
 	cargo fmt --all -- --check
 
 clippy:
-	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy --locked --workspace --all-targets -- -D warnings
 
 test:
-	cargo test --workspace -- --skip e2e_ollama_
+	cargo test --locked --workspace -- --skip e2e_ollama_
+
+# Use only a disposable database. Do not inherit the deployment connection.
+postgres-test:
+	python3 scripts/ci/postgres_pools.py
+
+# Run in a Python environment containing review/requirements.txt.
+api-contracts:
+	cargo build --locked -p cobordum-cli
+	@dir=$$(cargo metadata --locked --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])') && \
+	python3 review/http_contracts.py --binary "$$dir/debug/cobordum"
 
 # Run live end-to-end tests against local Ollama (http://127.0.0.1:11434)
 e2e-ollama:
-	cargo test --workspace e2e_ollama_ -- --nocapture --test-threads=1
+	cargo test --locked -p cobordum-cli --test e2e_ollama_live -- --include-ignored --nocapture --test-threads=1
 
-# Run all 55 Z3 SMT-LIB2 formal safety & liveness proofs across 8 proof files
+# Run the Z3 SMT-LIB2 model checks
 proofs:
 	./formal/run_proofs.sh
+
+# Exercise the compiled Rust policy functions against the SMT definitions.
+review: proofs
+	python3 review/verify.py
 
 # Validate Kustomize K8s manifests (base, local-kind, production dual-sandbox, Gateway API) & zero-Nginx contract
 k8s-check:

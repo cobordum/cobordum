@@ -13,11 +13,11 @@ Welcome to the Cobordum documentation. Start with the practical guides to run ag
 | [Building Software Factories](./software-factories.md) | Compose end-to-end automated software delivery pipelines using swarms, subagent pools, GitHub PR / Slack / Discord integrations, cron triggers, event webhooks, eval gates, bounded self-recursive learning, and dual-sandbox hardening. |
 | [Open Factory Spec (OFS v0.2.0)](./open-factory-spec.md) | Validate, execute, benchmark, and trigger portable Open Factory Spec v0.2.0 directories (blueprints, human gates, workers, skills, hooks, webhooks, automations, scorers, benchmarks, and shared component imports). |
 | [Evals & Self-Recursive Learning](./evals-and-learning.md) | Deterministic and LLM-rubric behavior evaluation suites (`cobordum eval run`) plus bounded, eval-gated recursive learning cycles (`POST .../learning-cycles`). |
-| [CLI & API Reference](./cli-and-api-reference.md) | Complete reference for `cobordum` (13 subcommands), `cobordum-daemon` (7 subcommands), environment variables, bearer token formats, HTTP API groups (211 OpenAPI routes + extension endpoints), `/mcp` JSON-RPC server (75 tools), and `/metrics`. |
+| [CLI & API Reference](./cli-and-api-reference.md) | Complete reference for `cobordum` (13 subcommands), `cobordum-daemon` (7 subcommands), environment variables, bearer token formats, HTTP API groups (231 OpenAPI operations + extension endpoints), `/mcp` JSON-RPC server (75 tools), and `/metrics`. |
 
 ## Runnable Examples ([`examples/`](../examples/README.md))
 
-Every agent and swarm YAML manifest in `examples/` is validated in CI using `cobordum validate --json`:
+Every agent, swarm, and evaluation suite YAML manifest in `examples/` is validated in CI using `cobordum validate --json`:
 
 | Example File | Kind | Demonstrates |
 |---|---|---|

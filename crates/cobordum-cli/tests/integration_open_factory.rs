@@ -271,6 +271,7 @@ async fn boot_test_server(
     let deps = Arc::new(AppDeps {
         config: AppConfig {
             sandbox_mode,
+            ollama_base_url: ollama_base_url.to_owned(),
             ssrf_policy: ssrf.clone(),
             ..AppConfig::default()
         },
@@ -571,28 +572,23 @@ async fn blueprint_full_run_nested_scope_human_gate_pause_and_resume() {
     // Phase 2: Resume with `spec:plan_approval = approved` -> executes full graph including
     // nested `delivery_loop` (`implement` inline + `review` child_run `changes_requested` ->
     // `implement` inline -> `review` child_run `VERDICT: pass`) -> `verify` -> `end` + both scorers!
-    let mut gate_answers = BTreeMap::new();
-    gate_answers.insert("spec:plan_approval".to_owned(), "approved".to_owned());
-
     let completed = app
         .open_factory
-        .run_factory(
+        .resume_factory(
             &ctx,
             org_id,
             project_id,
-            &compiled,
-            &bundle,
-            OpenFactoryRunRequest {
-                message: Some("Build the readiness diagnostic endpoint.".to_owned()),
-                gate_answers,
-                run_scorers: true,
-                ..OpenFactoryRunRequest::default()
-            },
+            paused.run_id,
+            gate.interaction_id,
+            "approved",
         )
         .await
         .unwrap();
 
     assert_eq!(completed.status, OpenFactoryRunStatus::Completed);
+    assert_eq!(completed.run_id, paused.run_id);
+    assert_eq!(completed.stages[0].agent_id, paused.stages[0].agent_id);
+    assert_eq!(completed.sandbox_mode, paused.sandbox_mode);
     assert!(completed.pending_gate.is_none());
 
     let stage_names: Vec<&str> = completed.stages.iter().map(|s| s.stage.as_str()).collect();
@@ -1051,6 +1047,107 @@ hooks:
             .iter()
             .any(|e| e.action == "open_factory.hook_denied")
     );
+}
+
+#[tokio::test]
+async fn benchmark_preserves_usage_and_continues_after_an_exhausted_review_loop() {
+    use cobordum_app::open_factory_service::{FactoryProgress, FactoryRunView};
+
+    let server = MockServer::start().await;
+    let reviews = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(OpenFactoryMockResponder::new(Arc::clone(&reviews), true))
+        .mount(&server)
+        .await;
+    let (_, app, ctx, _, org, project) =
+        boot_test_server(SandboxIsolationMode::Direct, &server.uri()).await;
+    let mut bundle = load_reference_factory();
+    bundle
+        .files
+        .get_mut("benchmarks/core-delivery/suite.yaml")
+        .unwrap()
+        .push_str("\n  - verify-release\n");
+    bundle.files.insert(
+        "benchmarks/core-delivery/tasks/verify-release.yaml".into(),
+        "title: Verify\nprompt: Check the release\nsuccessCriteria: Working release\nstartingRepoRefs: [github.com:cobordum/cobordum@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]\n".into(),
+    );
+    let compiled = compile_open_factory(&bundle).unwrap();
+    let report = app
+        .open_factory
+        .run_benchmark(
+            &ctx,
+            org,
+            project,
+            &compiled,
+            &bundle,
+            BenchmarkRunRequest {
+                suite: "core-delivery".into(),
+                gate_answers: BTreeMap::from([("spec:plan_approval".into(), "approved".into())]),
+                // A retry needs eight transitions. The remaining tasks need only six.
+                max_transitions: Some(6),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(report.configurations.len(), 2);
+    let first = &report.configurations[0];
+    assert_eq!((first.passed_tasks, first.total_tasks), (1, 2));
+    assert_eq!((first.pass_rate, first.mean_score), (0.5, 0.475));
+    let task = &first.tasks[0];
+    let wire = serde_json::to_value(task).unwrap();
+    assert_eq!(wire["run_status"], "failed");
+    assert_eq!(wire["error_code"], "contract_violation");
+    assert!(
+        task.correctness_rationale
+            .contains("transition budget exhausted (6 >= 6)")
+    );
+    assert!(!task.passed && task.score == 0.0);
+    assert!(task.pending_gate.is_none() && task.paused_tool_interaction.is_none());
+    assert!(task.final_output.is_empty() && task.scorers.is_empty());
+    // Triage, specification and two implement/review pairs. No grading or retry.
+    assert_eq!(
+        (task.total_input_tokens, task.total_output_tokens),
+        (320, 176)
+    );
+    let second = &first.tasks[1];
+    assert_eq!(second.task_slug, "verify-release");
+    assert!(second.passed);
+    assert_eq!(second.scorers.len(), 2);
+    assert_eq!(
+        (second.total_input_tokens, second.total_output_tokens),
+        (380, 213)
+    );
+    assert_eq!(
+        (first.total_input_tokens, first.total_output_tokens),
+        (700, 389)
+    );
+    assert!(matches!(
+        app.open_factory
+            .inspect_factory_run(&ctx, org, project, task.run_id)
+            .await
+            .unwrap(),
+        FactoryRunView::Progress {
+            state: FactoryProgress::Failed {
+                error_code: ErrorCode::ContractViolation
+            },
+            revision: 1,
+            ..
+        }
+    ));
+    let next = &report.configurations[1];
+    assert_eq!((next.passed_tasks, next.total_tasks), (2, 2));
+    assert_ne!(task.run_id, next.tasks[0].run_id);
+    assert_eq!(next.tasks[0].scorers.len(), 2);
+    assert!(
+        serde_json::to_value(&next.tasks[0])
+            .unwrap()
+            .get("error_code")
+            .is_none()
+    );
+    assert_eq!(reviews.load(Ordering::SeqCst), 5);
 }
 
 #[tokio::test]
@@ -1653,3 +1750,9 @@ async fn http_open_factory_endpoints_rbac_adversarial_webhooks_dual_sandbox_and_
         );
     }
 }
+
+#[path = "integration_open_factory/contracts.rs"]
+mod contracts;
+
+#[path = "integration_open_factory/resume_cli.rs"]
+mod resume_cli;

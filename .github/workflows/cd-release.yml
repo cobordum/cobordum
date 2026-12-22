@@ -149,6 +149,8 @@ jobs:
 
   cd-evidence-gate:
     name: "CD Fail-Closed Evidence Gate"
+    env:
+      BINARY_TARGETS: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,aarch64-apple-darwin,x86_64-apple-darwin,x86_64-pc-windows-msvc
     runs-on: ubuntu-24.04
     needs: [preflight, verify, binaries, docker]
     if: always()
@@ -188,6 +190,7 @@ jobs:
             --input-dir target/evidence/suites \
             --output-manifest target/evidence/evidence-manifest.json \
             --mode "${EVIDENCE_MODE}" \
+            --expected-binary-targets "${BINARY_TARGETS}" \
             --git-sha "${GITHUB_SHA}" \
             --git-ref "${GITHUB_REF}" \
             --workflow-run-id "${GITHUB_RUN_ID}"
@@ -220,14 +223,7 @@ jobs:
             --manifest target/evidence/evidence-manifest.json \
             --mode "${EVIDENCE_MODE}" \
             --expected-git-sha "${GITHUB_SHA}" \
-            --expected-binary-targets "x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,aarch64-apple-darwin,x86_64-apple-darwin,x86_64-pc-windows-msvc"
-
-          for req in evidence.json cobordum-cyclonedx.json container-spdx.json trivy-container.json; do
-            if [[ ! -f "target/evidence/extras/${req}" ]]; then
-              echo "ERROR: Missing required companion CD evidence artifact: target/evidence/extras/${req}" >&2
-              exit 1
-            fi
-          done
+            --expected-binary-targets "${BINARY_TARGETS}"
 
           python3 - <<'PY'
           import json, os, sys

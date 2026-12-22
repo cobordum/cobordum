@@ -14,6 +14,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::OnceLock;
 
+mod execution_inputs;
+mod gate_outputs;
+pub use gate_outputs::{GateAnswer, GateOutputs};
+mod gate_predicates;
+pub use gate_predicates::evaluate_gate_predicate;
+mod worker_tools;
+use execution_inputs::ExecutionInputs;
+
 /// Open Factory Spec version supported by this compiler.
 pub const OFS_SCHEMA_VERSION: &str = "0.2.0";
 
@@ -78,6 +86,7 @@ pub const CREDENTIAL_BEARING_HEADERS: &[&str] = &[
 /// Pure in-memory representation of a Factory directory tree and optional pre-loaded
 /// shared-source bundles for hermetic / offline compilation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OpenFactoryBundle {
     /// Normalized POSIX relative paths -> UTF-8 file contents.
     pub files: BTreeMap<String, String>,
@@ -672,14 +681,22 @@ fn mcp_http_url_re() -> &'static Regex {
     })
 }
 
-fn cron_expr_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(
-            r"^\s*(@(annually|yearly|monthly|weekly|daily|midnight|hourly)|@every\s+\S+|(\S+\s+){4}\S+)\s*$",
-        )
-        .unwrap_or_else(|_| unreachable!())
-    })
+fn is_valid_inline_cron(expr: &str) -> bool {
+    let cron = expr.trim();
+    if !cron.starts_with('@') {
+        return crate::cron::validate_cron_schedule(cron, "UTC").is_ok();
+    }
+    // Preserve OFS aliases and positive @every durations in addition to the
+    // five-field schedules shared with the platform cron scheduler.
+    static INTERVAL: OnceLock<Regex> = OnceLock::new();
+    let interval = INTERVAL.get_or_init(|| {
+        Regex::new(r"^@every\s+((?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:ns|us|µs|μs|ms|s|m|h))+$")
+            .unwrap_or_else(|_| unreachable!())
+    });
+    matches!(
+        cron,
+        "@annually" | "@yearly" | "@monthly" | "@weekly" | "@daily" | "@midnight" | "@hourly"
+    ) || (interval.is_match(cron) && cron.bytes().any(|b| matches!(b, b'1'..=b'9')))
 }
 
 fn repo_ref_shorthand_re() -> &'static Regex {
@@ -708,14 +725,16 @@ fn blueprint_worker_replacement_re() -> &'static Regex {
 }
 
 fn is_valid_blueprint_stage_name(s: &str) -> bool {
-    if !is_non_empty_string(s) || s.contains('/') {
+    // Reserve ':' so every stage:gate key identifies a single pair and can
+    // never coincide with a bare gate name.
+    if !is_non_empty_string(s) || s.contains(['/', ':']) {
         return false;
     }
     !matches!(s, "start" | "end" | "foreman")
 }
 
 fn is_valid_gate_override_name(s: &str) -> bool {
-    if s.is_empty() || s.contains('/') {
+    if s.is_empty() || s.contains(['/', ':']) {
         return false;
     }
     let Some(first) = s.chars().next() else {
@@ -1811,6 +1830,10 @@ pub struct CompiledOpenFactory {
     pub effective_secrets: Vec<String>,
     pub effective_mcp_servers: BTreeMap<String, McpServerEntry>,
     pub effective_factory_hooks: Vec<HookSource>,
+    /// Resolved policy text, keyed by its actual bundle path. A compiled
+    /// factory and its effective identity always describe the same rules.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hook_files: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_network_policy: Option<NetworkPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4455,7 +4478,7 @@ fn parse_automation_triggers(
                     }
                 }
                 let cron = require_non_empty_str(sobj, "cron", &sctx)?.to_owned();
-                if !cron_expr_re().is_match(&cron) {
+                if !is_valid_inline_cron(&cron) {
                     return Err(DomainError::validation(format!(
                         "{sctx}.cron: invalid cron expression '{cron}'"
                     )));
@@ -5141,10 +5164,10 @@ fn parse_benchmark_suite(
         }
     };
 
-    let task_order = match obj.get("tasks") {
-        None => Vec::new(),
-        Some(v) => parse_string_array(v, true, true, 0, &format!("{ctx}.tasks"))?,
-    };
+    let tasks = obj.get("tasks").ok_or_else(|| {
+        DomainError::validation(format!("{ctx}.tasks: expected at least one benchmark task"))
+    })?;
+    let task_order = parse_string_array(tasks, true, true, 1, &format!("{ctx}.tasks"))?;
 
     let declared_set: BTreeSet<&str> = task_order.iter().map(String::as_str).collect();
     let file_set: BTreeSet<&str> = task_files.keys().map(String::as_str).collect();
@@ -5438,9 +5461,9 @@ fn parse_blueprint_gates_ordered(
     }
     let mut gates = Vec::with_capacity(entries.len());
     for (gname, gval_ordered) in entries {
-        if !is_non_empty_string(gname) {
+        if !is_non_empty_string(gname) || gname.contains(':') {
             return Err(DomainError::validation(format!(
-                "{ctx}: gate name must be non-empty"
+                "{ctx}: gate name must be non-empty and cannot contain ':'"
             )));
         }
         let gctx = format!("{ctx}.{gname}");
@@ -5677,6 +5700,9 @@ struct LoadedImportSource {
     manifest: ImportManifest,
     files: BTreeMap<String, String>,
     exports: Option<ComponentExportsManifest>,
+    // Compilation is synchronous. Only portable exports need to record
+    // selected files, including inherited dependencies and imported prompts.
+    consumed: Option<std::cell::RefCell<BTreeSet<String>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5923,6 +5949,7 @@ fn extract_subpath_files(
 struct DirectReferenceIndex {
     workers: BTreeSet<String>,
     runners: BTreeSet<String>,
+    prompt_files: BTreeSet<String>,
 }
 
 fn collect_direct_references_in_blueprint(bp: &OrderedYaml, refs: &mut DirectReferenceIndex) {
@@ -5934,6 +5961,11 @@ fn collect_direct_references_in_blueprint(bp: &OrderedYaml, refs: &mut DirectRef
                         && parse_shared_import_ref(w).is_some()
                     {
                         refs.workers.insert(canonicalize_component_key(w));
+                    }
+                }
+                "prompt" => {
+                    if let Some(OrderedYaml::String(path)) = v.map_get("file") {
+                        refs.prompt_files.insert(path.clone());
                     }
                 }
                 "staffing" | "workers" => {
@@ -6305,6 +6337,13 @@ fn validate_repo_ref_in_factory(
 /// Compiles, resolves shared components, validates all OFS v0.2.0 schema & cross-file
 /// invariants, and computes a deterministic SHA-256 `effective_hash` for an Open Factory bundle.
 pub fn compile_open_factory(bundle: &OpenFactoryBundle) -> DomainResult<CompiledOpenFactory> {
+    compile_factory(bundle, None)
+}
+
+fn compile_factory(
+    bundle: &OpenFactoryBundle,
+    inputs: Option<&mut ExecutionInputs>,
+) -> DomainResult<CompiledOpenFactory> {
     let mut bundle_budget = BundleValidationBudget::default();
     validate_bundle_recursive(bundle, "bundle", 0, &mut bundle_budget)?;
 
@@ -6373,6 +6412,7 @@ pub fn compile_open_factory(bundle: &OpenFactoryBundle) -> DomainResult<Compiled
                         manifest: imp.clone(),
                         files: sub_files,
                         exports,
+                        consumed: inputs.is_some().then(Default::default),
                     },
                 );
             }
@@ -6399,7 +6439,27 @@ pub fn compile_open_factory(bundle: &OpenFactoryBundle) -> DomainResult<Compiled
         let mut visiting = BTreeSet::new();
         let resolved_settings =
             resolve_settings_chain(alias, sname, &imports, &loaded_sources, &mut visiting)?;
-        for block in resolved_settings {
+        for mut block in resolved_settings {
+            // As with shared blueprint workers, a local runner takes precedence.
+            // Otherwise a bare name inside shared settings refers to its source.
+            if let Some(source) = loaded_sources.get(alias) {
+                for runner in [
+                    block.worker_defaults.as_mut().map(|d| &mut d.runner),
+                    block.scorer_defaults.as_mut().map(|d| &mut d.runner),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if let FieldOverride::Value(name) = runner
+                        && !name.contains('/')
+                    {
+                        let path = format!("runners/{name}.yaml");
+                        if !bundle.files.contains_key(&path) && source.files.contains_key(&path) {
+                            *name = format!("{alias}/{name}");
+                        }
+                    }
+                }
+            }
             apply_settings_block(
                 &block,
                 &mut effective_secrets,
@@ -6517,6 +6577,10 @@ pub fn compile_open_factory(bundle: &OpenFactoryBundle) -> DomainResult<Compiled
         &direct_refs,
     )?;
 
+    for worker in workers.values() {
+        worker.cobordum_tools()?;
+    }
+
     // 8. Compile & verify Blueprint (if declared)
     let blueprint = match raw_blueprint {
         None => None,
@@ -6569,6 +6633,18 @@ pub fn compile_open_factory(bundle: &OpenFactoryBundle) -> DomainResult<Compiled
     // 12. Discover & compile Benchmarks
     let benchmarks = compile_all_benchmarks(bundle, &workers, &runners, blueprint.as_ref())?;
 
+    // Resolve the exact sidecars once so a later mutation of the raw bundle
+    // cannot silently change the rules that were compiled and audited.
+    let hook_files = workers
+        .values()
+        .flat_map(|worker| worker.worker_hooks.iter())
+        .chain(&effective_factory_hooks)
+        .filter_map(|hook| hook.policy_file(&bundle.files))
+        .collect::<BTreeMap<_, _>>()
+        .into_iter()
+        .map(|(path, content)| (path.clone(), content.clone()))
+        .collect();
+
     // 13. Assemble CompiledOpenFactory and compute deterministic SHA-256 `effective_hash`
     let mut compiled = CompiledOpenFactory {
         schema_version: manifest.schema_version.clone(),
@@ -6576,6 +6652,7 @@ pub fn compile_open_factory(bundle: &OpenFactoryBundle) -> DomainResult<Compiled
         effective_secrets,
         effective_mcp_servers,
         effective_factory_hooks,
+        hook_files,
         effective_network_policy,
         effective_cloud_providers,
         effective_integrations,
@@ -6595,15 +6672,26 @@ pub fn compile_open_factory(bundle: &OpenFactoryBundle) -> DomainResult<Compiled
         effective_hash: String::new(),
     };
 
-    let canonical_bytes = serde_json::to_vec(&compiled).map_err(|e| {
-        DomainError::internal(format!(
-            "failed to serialize compiled Open Factory for hashing: {e}"
-        ))
-    })?;
-    let digest = Sha256::digest(&canonical_bytes);
-    compiled.effective_hash = hex::encode(digest);
+    compiled.refresh_effective_hash()?;
+    if let Some(inputs) = inputs {
+        inputs.collect(&compiled, direct_refs.prompt_files, loaded_sources);
+    }
 
     Ok(compiled)
+}
+
+impl CompiledOpenFactory {
+    /// Recompute the execution identity after applying a benchmark or automation override.
+    pub fn refresh_effective_hash(&mut self) -> DomainResult<()> {
+        self.effective_hash.clear();
+        let canonical_bytes = serde_json::to_vec(&*self).map_err(|e| {
+            DomainError::internal(format!(
+                "failed to serialize compiled Open Factory for hashing: {e}"
+            ))
+        })?;
+        self.effective_hash = hex::encode(Sha256::digest(&canonical_bytes));
+        Ok(())
+    }
 }
 
 // =============================================================================
@@ -6643,7 +6731,7 @@ fn resolve_settings_chain(
     src.check_selected(SharedKind::Settings, name, &format!("settings/{name}"))?;
 
     let path = format!("settings/{name}.yaml");
-    let raw = src.files.get(&path).ok_or_else(|| {
+    let raw = src.input(&path).ok_or_else(|| {
         DomainError::validation(format!(
             "settings '{alias}/{name}': file '{path}' not found in imported source '{alias}'"
         ))
@@ -6752,7 +6840,7 @@ fn compile_all_routers(
         for rname in selected {
             let key = format!("@{}/{rname}", src.alias);
             let spath = format!("routers/{rname}.yaml");
-            let Some(raw_yaml) = src.files.get(&spath) else {
+            let Some(raw_yaml) = src.input(&spath) else {
                 continue;
             };
             let mut config: BTreeMap<String, serde_json::Value> =
@@ -6846,7 +6934,7 @@ fn compile_all_runners(
         for sname in selected {
             let key = format!("@{}/{sname}", src.alias);
             let path = format!("runners/{sname}.yaml");
-            let Some(raw_yaml) = src.files.get(&path) else {
+            let Some(raw_yaml) = src.input(&path) else {
                 continue;
             };
             if let Some(override_raw) = direct_overrides.get(&key) {
@@ -6974,7 +7062,7 @@ fn resolve_runner(
                 &format!("runners/{name}.yaml"),
             )?;
             let spath = format!("runners/{base_name}.yaml");
-            let base_yaml = src.files.get(&spath).ok_or_else(|| {
+            let base_yaml = src.input(&spath).ok_or_else(|| {
                 DomainError::validation(format!(
                     "runners/{name}.yaml: shared runner '{alias}/{base_name}' not found"
                 ))
@@ -7156,7 +7244,7 @@ fn compile_all_workers(
         for sname in selected {
             let key = format!("@{}/{sname}", src.alias);
             let spath = format!("workers/{sname}/worker.md");
-            let Some(raw_md) = src.files.get(&spath) else {
+            let Some(raw_md) = src.input(&spath) else {
                 continue;
             };
             if let Some(override_raw) = direct_overrides.get(&key) {
@@ -7318,6 +7406,19 @@ fn resolve_worker(
     ancestors: &mut BTreeSet<String>,
     origins: &mut BTreeSet<String>,
 ) -> DomainResult<CompiledWorker> {
+    // Warp-hosted bases have no same-source alias. Use the actual origin,
+    // which also covers indirect bases and imported workers with overrides.
+    if from_import
+        && raw
+            .extensions
+            .get("x-cobordum")
+            .and_then(|ext| ext.get("tools"))
+            .is_some()
+    {
+        return Err(DomainError::validation(format!(
+            "{name}: imported workers cannot supply x-cobordum.tools"
+        )));
+    }
     if !visiting.insert(name.to_owned()) {
         return Err(DomainError::validation(format!(
             "cyclic worker extends detected involving '{name}'"
@@ -7410,7 +7511,7 @@ fn resolve_worker(
                 &format!("workers/{name}/worker.md"),
             )?;
             let spath = format!("workers/{base_name}/worker.md");
-            let base_md = src.files.get(&spath).ok_or_else(|| {
+            let base_md = src.input(&spath).ok_or_else(|| {
                 DomainError::validation(format!(
                     "workers/{name}/worker.md: shared worker '{alias}/{base_name}' not found"
                 ))
@@ -7720,11 +7821,13 @@ fn compile_blueprint(
 
     validate_worker_containment_acyclic(&containment_edges)?;
 
-    Ok(CompiledBlueprint {
+    let blueprint = CompiledBlueprint {
         root,
         all_stage_names,
         max_scope_depth,
-    })
+    };
+    blueprint.validate_gate_predicates()?;
+    Ok(blueprint)
 }
 
 fn qualify_same_source_blueprint_worker(
@@ -7921,7 +8024,7 @@ fn expand_inline_scope(
     for (stage_name, stage_ordered) in stages_entries {
         if !is_valid_blueprint_stage_name(stage_name) {
             return Err(DomainError::validation(format!(
-                "{ctx}.stages: invalid stage name '{stage_name}' (must be non-empty, no '/', and not 'start', 'end', or 'foreman')"
+                "{ctx}.stages: invalid stage name '{stage_name}' (must be non-empty, no '/' or ':', and not 'start', 'end', or 'foreman')"
             )));
         }
         let sctx = format!("{ctx}.stages.{stage_name}");
@@ -8060,6 +8163,11 @@ fn expand_inline_scope(
                     .ok_or_else(|| DomainError::validation(format!("{sctx}: missing 'prompt'")))?;
                 let (prompt_text, prompt_file) =
                     resolve_stage_prompt(pval, owning_files, &format!("{sctx}.prompt"))?;
+                if let Some(path) = prompt_file.as_deref()
+                    && let Some(src) = same_source_alias.and_then(|alias| loaded_sources.get(alias))
+                {
+                    src.record_input(path);
+                }
                 (
                     sw,
                     CompiledStageBody::Leaf {
@@ -8202,10 +8310,9 @@ fn resolve_shared_blueprint_scope(
                 return Err(e);
             }
             let bp_raw = src
-                .files
-                .get(&format!("blueprints/{name}.yaml"))
-                .or_else(|| src.files.get(&format!("blueprints/{name}.yml")))
-                .or_else(|| src.files.get(&format!("blueprints/{name}/blueprint.yaml")))
+                .input(&format!("blueprints/{name}.yaml"))
+                .or_else(|| src.input(&format!("blueprints/{name}.yml")))
+                .or_else(|| src.input(&format!("blueprints/{name}/blueprint.yaml")))
                 .ok_or_else(|| {
                     DomainError::validation(format!(
                         "{ctx}: shared blueprint '{alias}/{name}' not found in imported source '{alias}'"
@@ -8516,7 +8623,7 @@ fn compile_all_automations(
         for sname in selected {
             let key = format!("@{}/{sname}", src.alias);
             let spath = format!("automations/{sname}/automation.md");
-            let Some(raw_md) = src.files.get(&spath) else {
+            let Some(raw_md) = src.input(&spath) else {
                 continue;
             };
             if let Some(override_raw) = direct_overrides.get(&key) {
@@ -8699,7 +8806,7 @@ fn resolve_automation(
                 return Err(e);
             }
             let spath = format!("automations/{base_name}/automation.md");
-            let base_md = src.files.get(&spath).ok_or_else(|| {
+            let base_md = src.input(&spath).ok_or_else(|| {
                 DomainError::validation(format!(
                     "{ctx}: shared automation '{alias}/{base_name}' not found"
                 ))
@@ -8942,7 +9049,7 @@ fn compile_all_scorers(
         for sname in selected {
             let key = format!("@{}/{sname}", src.alias);
             let spath = format!("scorers/{sname}/scorer.md");
-            let Some(raw_md) = src.files.get(&spath) else {
+            let Some(raw_md) = src.input(&spath) else {
                 continue;
             };
             if let Some(override_raw) = direct_overrides.get(&key) {
@@ -9108,7 +9215,7 @@ fn resolve_scorer(
                 return Err(e);
             }
             let spath = format!("scorers/{base_name}/scorer.md");
-            let base_md = src.files.get(&spath).ok_or_else(|| {
+            let base_md = src.input(&spath).ok_or_else(|| {
                 DomainError::validation(format!(
                     "{ctx}: shared scorer '{alias}/{base_name}' not found"
                 ))
@@ -9408,6 +9515,143 @@ You are the foreman.
     }
 
     #[test]
+    fn portable_bundle_uses_only_selected_inputs_and_has_a_stable_policy_snapshot() {
+        let manifest = format!(
+            r#"{}
+hooks:
+  - format: cobordum
+    path: policy
+    repository: {{owner: acme, name: core-app}}
+    strict: true
+blueprint:
+  worker: foreman
+  start: {{to: work}}
+  stages:
+    work:
+      worker: foreman
+      prompt: {{file: custom/brief.in}}
+      to: review
+    review:
+      extends: corp/review
+      to: end
+"#,
+            minimal_factory_yaml()
+        );
+        let shared = OpenFactoryBundle::new()
+            .with_file("package/blueprints/review.yml",
+                "worker: reviewer\nstart: {to: audit}\nstages:\n  audit:\n    worker: reviewer\n    prompt: {file: brief.txt}\n    to: end\n")
+            .with_file("package/brief.txt", "Shared review prompt")
+            .with_file("package/skills/selected/SKILL.md", "---\nname: selected\n---\nSelected instructions")
+            .with_file("package/skills/unselected/SKILL.md", "---\nname: unselected\n---\nPRIVATE")
+            .with_file("package/blueprints/unused.yaml", "PRIVATE")
+            .with_file("package/.env", "PRIVATE")
+            .with_file("brief.txt", "PRIVATE");
+        let bundle = minimal_bundle()
+            .with_file("factory.yaml", manifest)
+            .with_file("custom/brief.in", "Work on this")
+            .with_file(
+                "workers/reviewer/worker.md",
+                "---\nworkerRole: review\n---\nReview.",
+            )
+            .with_file("policy/hooks.json", r#"{"decision":"allow"}"#)
+            .with_file("policy/notes.txt", "PRIVATE")
+            .with_file("brief.txt", "PRIVATE")
+            .with_file(".env", "PRIVATE")
+            .with_file(
+                "imports/corp.yml",
+                "source: acme/shared\npath: package\nskills: {include: [selected]}\n",
+            )
+            .with_imported_source("corp", shared)
+            .with_imported_source("other", OpenFactoryBundle::new().with_file("x", "PRIVATE"));
+        let original = compile_open_factory(&bundle).unwrap();
+        let (mut portable, compiled) = bundle.compile_for_execution().unwrap();
+        assert_eq!(compiled, original);
+        assert_eq!(compile_open_factory(&portable).unwrap(), compiled);
+        assert!(
+            !serde_json::to_string(&portable)
+                .unwrap()
+                .contains("PRIVATE")
+        );
+        assert_eq!(portable.imported_sources.len(), 1);
+        assert_eq!(portable.imported_sources["corp"].files.len(), 3);
+        assert_eq!(portable.files.len(), 6);
+        let hook = &compiled.effective_factory_hooks[0];
+        portable.files.insert(
+            "policy/hooks.json".to_owned(),
+            r#"{"decision":"deny"}"#.to_owned(),
+        );
+        assert_ne!(
+            compile_open_factory(&portable).unwrap().effective_hash,
+            compiled.effective_hash
+        );
+        assert_eq!(
+            hook.policy_file(&compiled.hook_files).unwrap().1,
+            r#"{"decision":"allow"}"#
+        );
+    }
+
+    #[test]
+    fn portable_bundle_resolves_runner_in_shared_settings_and_preserves_local_precedence() {
+        let runner = "platform: {os: macos, arch: aarch64, mac: {version: \"15.2\"}}\n";
+        let shared = OpenFactoryBundle::new()
+            .with_file("settings/defaults.yaml", "workerDefaults: {model: sample, runner: ci}\nscorerDefaults: {runner: ci}\n")
+            .with_file("runners/ci.yaml", runner)
+            .with_file("runners/unused.yaml", "PRIVATE")
+            .with_file("warp-factory-component-exports.yaml",
+                "schemaVersion: \"0.2.0\"\nbundles:\n  baseline:\n    settings: [defaults]\n    runners: [ci]\n");
+        let bundle = minimal_bundle()
+            .with_file(
+                "factory.yaml",
+                "schemaVersion: \"0.2.0\"\nname: Fixture\nrepositories: [{owner: acme, name: demo}]\nextends: team1/defaults\n",
+            )
+            .with_file(
+                "imports/team1.yaml",
+                "source: acme/shared\nbundles: [baseline]\n",
+            )
+            .with_imported_source("team1", shared);
+        let (portable, compiled) = bundle.compile_for_execution().unwrap();
+        assert_eq!(portable.imported_sources["team1"].files.len(), 3);
+        assert_eq!(
+            compiled.effective_worker_defaults.runner,
+            FieldOverride::Value("team1/ci".to_owned())
+        );
+        assert_eq!(
+            compiled.effective_scorer_defaults.runner,
+            FieldOverride::Value("team1/ci".to_owned())
+        );
+        let local = compile_open_factory(&portable.with_file("runners/ci.yaml", runner)).unwrap();
+        assert_eq!(
+            local.effective_worker_defaults.runner,
+            FieldOverride::Value("ci".to_owned())
+        );
+    }
+
+    #[test]
+    fn rejects_empty_benchmarks_and_invalid_schedule_values() {
+        for tasks in ["", "tasks: []"] {
+            let suite = format!("name: Empty\nworker: foreman\n{tasks}\n");
+            let bundle = minimal_bundle().with_file("benchmarks/empty/suite.yaml", suite);
+            assert!(
+                compile_open_factory(&bundle)
+                    .unwrap_err()
+                    .message
+                    .contains(".tasks")
+            );
+        }
+        for cron in [
+            "88 66 44 14 99",
+            "ab cd ef gh ij",
+            "@every nonsense",
+            "@every 0s",
+        ] {
+            assert!(!is_valid_inline_cron(cron), "{cron}");
+        }
+        for cron in ["0 2 * * *", "@daily", "@every 2h30m"] {
+            assert!(is_valid_inline_cron(cron), "{cron}");
+        }
+    }
+
+    #[test]
     fn rejects_duplicate_yaml_mapping_keys_and_yaml_alias_bomb() {
         assert!(parse_yaml_mapping_strict("a: 1\na: 2\n").is_err());
         assert!(parse_yaml_mapping_strict("outer:\n  k: 1\n  k: 2\n").is_err());
@@ -9435,6 +9679,35 @@ e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d]
         );
         let err2 = compile_open_factory(&b).unwrap_err();
         assert!(err2.message.contains("duplicate YAML mapping key"));
+    }
+
+    #[test]
+    fn stage_and_gate_names_cannot_alias_a_scoped_answer() {
+        let yaml = r#"
+blueprint:
+  worker: foreman
+  start: {to: plan}
+  stages:
+    plan:
+      worker: foreman
+      prompt: Plan
+      gates:
+        approval: {prompt: "Proceed?", outputs: "yes | no"}
+      to: end
+"#;
+        for invalid in [
+            yaml.replace("plan", "plan:review"),
+            yaml.replace("approval", "plan:approval"),
+        ] {
+            let manifest = format!("{}\n{invalid}", minimal_factory_yaml());
+            let err = compile_open_factory(&minimal_bundle().with_file("factory.yaml", manifest))
+                .unwrap_err();
+            assert!(
+                err.message.contains("name") && err.message.contains("':'"),
+                "{err}"
+            );
+        }
+        assert!(!is_valid_gate_override_name("plan:approval"));
     }
 
     #[test]

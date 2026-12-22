@@ -1,6 +1,7 @@
 use async_trait::async_trait;
-use cobordum_domain::error::DomainResult;
+use cobordum_domain::error::{DomainError, DomainResult, ErrorCode};
 use cobordum_domain::webhook::OtelExporter;
+use std::collections::BTreeMap;
 
 /// Prometheus/OpenMetrics instrumentation port.
 pub trait MetricsPort: Send + Sync {
@@ -40,6 +41,23 @@ pub trait OtelDeliveryPort: Send + Sync {
         auth_secret: Option<&str>,
         payload_json: &serde_json::Value,
     ) -> DomainResult<u16>;
+
+    /// Keep resolved secrets separate from serializable exporter configuration.
+    async fn send_otlp_with_headers(
+        &self,
+        exporter: &OtelExporter,
+        auth_secret: Option<&str>,
+        secret_headers: &BTreeMap<String, String>,
+        payload_json: &serde_json::Value,
+    ) -> DomainResult<u16> {
+        if !secret_headers.is_empty() || !exporter.secret_headers.is_empty() {
+            return Err(DomainError::validation(
+                "delivery adapter does not support secret headers",
+            ));
+        }
+        self.send_otlp_trace(exporter, auth_secret, payload_json)
+            .await
+    }
 }
 
 /// Outbound Standard Webhooks delivery port.
@@ -53,4 +71,17 @@ pub trait WebhookDeliveryPort: Send + Sync {
         signing_secret: Option<&[u8]>,
         body_json: &[u8],
     ) -> DomainResult<u16>;
+
+    /// Retrieve one installation repository page through the same bounded,
+    /// policy-checked transport used by integration delivery.
+    async fn github_repositories(
+        &self,
+        _url: &str,
+        _token: &str,
+    ) -> DomainResult<(Vec<serde_json::Value>, Option<u64>)> {
+        Err(DomainError::new(
+            ErrorCode::ServiceUnavailable,
+            "GitHub repository discovery unavailable",
+        ))
+    }
 }

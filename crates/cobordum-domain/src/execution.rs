@@ -5,14 +5,29 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 // Exact Cobordum execution policy constants
+/// Includes model calls made after a human or custom-tool continuation.
+pub const MAX_TURN_STEPS: usize = 8;
 pub const MAX_PENDING_AGENT_CONTENT_INPUTS: usize = 50;
 pub const MAX_SCHEDULED_AGENT_CONTENT_INPUTS: usize = 25;
 pub const MAX_SELF_SCHEDULED_CRONS: usize = 32;
-pub const MAX_MODEL_CALL_RETRIES_PER_OPERATION: u32 = 8;
+/// Live runtime cap, excluding the initial attempt.
+pub const MAX_MODEL_CALL_RETRIES_PER_OPERATION: u32 = 2;
 pub const CLAIM_FAILURE_DELAY_SECONDS: i64 = 60;
 pub const DEFAULT_LEASE_DURATION_SECONDS: i64 = 90;
 pub const MINIMUM_LEASE_DURATION_SECONDS: i64 = 15;
 pub const MAXIMUM_LEASE_DURATION_SECONDS: i64 = 1800;
+
+/// Client replay keys must fit the same representation on both transports.
+pub fn validate_idempotency_key(key: &str) -> DomainResult<()> {
+    if key.trim().is_empty()
+        || key.len() > 255
+        || !key.bytes().all(|b| b == b'\t' || (32..=126).contains(&b))
+    {
+        return Err(DomainError::validation("invalid Idempotency-Key"));
+    }
+    Ok(())
+}
+
 pub const INTERRUPTED_TOOL_MESSAGE: &str =
     "Tool call was interrupted; its external outcome is unknown.";
 
@@ -37,6 +52,8 @@ pub enum AgentActivityState {
 pub enum AgentInputState {
     Scheduled,
     Received,
+    // Older runtimes stored the internal transition name.
+    #[serde(alias = "consumed")]
     Resolved,
     Canceled,
 }
@@ -101,6 +118,18 @@ pub enum ToolCallState {
 }
 
 impl ToolCallState {
+    /// Canonical resource state matching the public snake_case representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AwaitingAuthorization => "awaiting_authorization",
+            Self::AwaitingPermission => "awaiting_permission",
+            Self::Ready => "ready",
+            Self::Running => "running",
+            Self::Waiting => "waiting",
+            Self::Completed => "completed",
+        }
+    }
+
     /// Strict terminal state check for crash-recovery non-reexecution invariant.
     pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Completed)
@@ -584,6 +613,24 @@ pub fn model_retry_backoff(
     }
 }
 
+/// Keep long provider backoffs outside the synchronous execution loop.
+/// Returning None preserves the original error (including its Retry-After)
+/// for the caller. A shorter local timer must never override the provider.
+pub fn model_retry_delay(context_id: &str, attempt: u32, error: &DomainError) -> Option<Duration> {
+    if !error.transient || !(1..=MAX_MODEL_CALL_RETRIES_PER_OPERATION).contains(&attempt) {
+        return None;
+    }
+    let retry_after = error.retry_after_seconds.unwrap_or_default();
+    if retry_after > 30 {
+        return None;
+    }
+    Some(model_retry_backoff(
+        context_id,
+        attempt,
+        Some(Duration::seconds(retry_after as i64)),
+    ))
+}
+
 fn fnv1a_32(bytes: &[u8]) -> u32 {
     let mut hash: u32 = 0x811c_9dc5;
     for &b in bytes {
@@ -668,6 +715,7 @@ mod tests {
             ToolCallState::Completed,
         ] {
             assert!(!ToolCallState::Completed.can_transition_to(target));
+            assert_eq!(serde_json::to_value(target).unwrap(), target.as_str());
         }
     }
 
@@ -690,5 +738,33 @@ mod tests {
             let b = select_next(&view, now).unwrap();
             prop_assert_eq!(a, b);
         }
+    }
+}
+
+#[cfg(test)]
+mod retry_contract_tests {
+    use super::*;
+    #[test]
+    fn provider_delay_is_respected_without_unbounded_sleep() {
+        for attempt in 1..=MAX_MODEL_CALL_RETRIES_PER_OPERATION {
+            for seconds in 0..=30 {
+                let err = DomainError::rate_limited("throttled", seconds);
+                let wait = model_retry_delay("context", attempt, &err).unwrap();
+                assert!(
+                    (Duration::seconds(seconds as i64)..=Duration::seconds(30)).contains(&wait)
+                );
+                assert!(wait >= model_retry_backoff("context", attempt, None));
+            }
+        }
+        let denied = DomainError::rate_limited("slow", 31);
+        assert!(model_retry_delay("context", 1, &denied).is_none());
+        let err = DomainError::new(
+            crate::error::ErrorCode::UpstreamUnavailable,
+            "truncated stream",
+        );
+        assert!(model_retry_delay("context", 1, &err).is_none());
+        let max = DomainError::rate_limited("invalid", u64::MAX);
+        assert!(model_retry_delay("context", 1, &max).is_none());
+        assert!(model_retry_delay("context", 3, &DomainError::rate_limited("stop", 1)).is_none());
     }
 }

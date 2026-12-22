@@ -1,283 +1,166 @@
-; =============================================================================
-; Proof 04: Cobordum Tool Permission Lattice & Approval Gate
-; =============================================================================
-; Verifies:
-;   (4a) Deny Dominance: Any tool with always_deny (or any always_deny layer in
-;        the composed org/project/tool lattice) can never reach Ready or Running
-;        regardless of caller or interaction state.
-;   (4b) Ask Necessity: Any tool with always_ask can ONLY reach Ready or Running
-;        if an agent_interaction of kind `permission` bound to that tool call
-;        was resolved with Allow (option index 0).
-;   (4c) Caller Uniformity: caller = program (`cobordum-daemon call`) cannot bypass
-;        always_deny or always_ask and produces identical outcomes to caller = model.
-;   (4d) Lattice Monotonicity: Policy composition is associative, commutative,
-;        and monotone (stricter layers can never weaken the effective policy).
-; =============================================================================
-
+; Proof 04. ToolPermission::evaluate_transition and normalized answers to
+; InteractionForm::permission_form. Hold the effective policy and tool ID
+; fixed over the lifetime of a call. The layer join is a policy specification.
+; Revocation, additional guardrails and persistence are separate checks.
+; TsReady is an internal step for built-ins. TsDenied represents Completed
+; with a denied outcome, and TsCreated represents AwaitingAuthorization.
 (set-logic ALL)
+(declare-datatype ToolPolicy ((AlwaysAllow) (AlwaysAsk) (AlwaysDeny)))
+(declare-datatype CallerKind ((CallerModel) (CallerProgram)))
+(declare-datatype ToolExecState
+  ((TsCreated) (TsAwaitingApproval) (TsReady) (TsRunning) (TsDenied) (TsCompleted)))
 
-; -----------------------------------------------------------------------------
-; 1. Permission Lattice & Interaction Types
-; -----------------------------------------------------------------------------
-(declare-datatypes ((ToolPolicy 0)) (
-  ((AlwaysAllow) (AlwaysAsk) (AlwaysDeny))
-))
-
-(declare-datatypes ((CallerKind 0)) (
-  ((CallerModel) (CallerProgram))
-))
-
-(declare-datatypes ((InteractionKind 0)) (
-  ((IkPermission) (IkQuestion) (IkAuth))
-))
-
-(declare-datatypes ((AgentInteraction 0)) (
-  ((mk-interaction
-    (ix_exists Bool)
-    (ix_tool_call_id Int)
-    (ix_kind InteractionKind)
-    (ix_resolved Bool)
-    (ix_option_index Int)))
-))
-
-(declare-datatypes ((ToolExecState 0)) (
-  (
-    (TsCreated)
-    (TsAwaitingApproval)
-    (TsReady)
-    (TsRunning)
-    (TsDenied)
-    (TsCompleted)
-  )
-))
-
-; -----------------------------------------------------------------------------
-; 2. Permission Lattice Ordering & Composition (Most Restrictive Wins)
-;    AlwaysAllow (0) < AlwaysAsk (1) < AlwaysDeny (2)
-; -----------------------------------------------------------------------------
 (define-fun policy_rank ((p ToolPolicy)) Int
-  (ite (= p AlwaysAllow) 0
-  (ite (= p AlwaysAsk) 1 2))
-)
+  (ite (= p AlwaysAllow) 0 (ite (= p AlwaysAsk) 1 2)))
+(define-fun policy_leq ((a ToolPolicy) (b ToolPolicy)) Bool
+  (<= (policy_rank a) (policy_rank b)))
+(define-fun policy_join ((a ToolPolicy) (b ToolPolicy)) ToolPolicy
+  (ite (or (= a AlwaysDeny) (= b AlwaysDeny)) AlwaysDeny
+  (ite (or (= a AlwaysAsk) (= b AlwaysAsk)) AlwaysAsk AlwaysAllow)))
+(define-fun effective_policy ((org ToolPolicy) (proj ToolPolicy) (tool ToolPolicy)) ToolPolicy
+  (policy_join org (policy_join proj tool)))
 
-(define-fun policy_leq ((p1 ToolPolicy) (p2 ToolPolicy)) Bool
-  (<= (policy_rank p1) (policy_rank p2))
-)
+; A permission form has exactly one single-choice question. Index zero
+; allows no text after trimming. Denial at index one permits an explanation.
+(declare-datatype Answer ((Invalid) (Allow) (Deny)))
+(define-fun normalize ((answers Int) (choices Int) (index Int) (text Bool)) Answer
+  (ite (or (distinct answers 1) (distinct choices 1)) Invalid
+  (ite (and (= index 0) (not text)) Allow
+  (ite (= index 1) Deny Invalid))))
+(declare-datatype InteractionKind ((IkPermission) (IkQuestion)))
+(declare-datatype AgentInteraction
+  ((Absent) (Response (call Int) (kind InteractionKind) (resolved Bool)
+                     (answer-count Int) (choice-count Int) (option Int) (has-text Bool))))
+(define-fun answer ((id Int) (ix AgentInteraction)) Answer
+  (ite (and (distinct ix Absent) (= (call ix) id) (= (kind ix) IkPermission) (resolved ix))
+       (normalize (answer-count ix) (choice-count ix) (option ix) (has-text ix))
+       Invalid))
+(define-fun executable ((s ToolExecState)) Bool (or (= s TsReady) (= s TsRunning)))
 
-(define-fun policy_join ((p1 ToolPolicy) (p2 ToolPolicy)) ToolPolicy
-  (ite (or (= p1 AlwaysDeny) (= p2 AlwaysDeny)) AlwaysDeny
-  (ite (or (= p1 AlwaysAsk) (= p2 AlwaysAsk)) AlwaysAsk
-       AlwaysAllow))
-)
-
-(define-fun effective_policy ((p_org ToolPolicy) (p_proj ToolPolicy) (p_tool ToolPolicy)) ToolPolicy
-  (policy_join p_org (policy_join p_proj p_tool))
-)
-
-; -----------------------------------------------------------------------------
-; 3. Permission Interaction Predicates & Lifecycle Transition Relation
-; -----------------------------------------------------------------------------
-; Option index 0 is Allow; any other option index (e.g. 1 = Deny) is non-Allow.
-(define-fun permission_approved ((tc_id Int) (ix AgentInteraction)) Bool
-  (and (ix_exists ix)
-       (= (ix_tool_call_id ix) tc_id)
-       (= (ix_kind ix) IkPermission)
-       (ix_resolved ix)
-       (= (ix_option_index ix) 0))
-)
-
-(define-fun permission_rejected ((tc_id Int) (ix AgentInteraction)) Bool
-  (and (ix_exists ix)
-       (= (ix_tool_call_id ix) tc_id)
-       (= (ix_kind ix) IkPermission)
-       (ix_resolved ix)
-       (not (= (ix_option_index ix) 0)))
-)
-
-(define-fun is_ready_or_running ((s ToolExecState)) Bool
-  (or (= s TsReady) (= s TsRunning))
-)
-
-; Deterministic permission-gated transition function for both CallerModel and CallerProgram
+; Each step may observe a different interaction. An approval is usable only
+; on the waiting transition. Ready -> Running relies on the earlier decision
+; and need not observe a new copy of the answer.
 (define-fun permission_step
-    ((pol ToolPolicy)
-     (caller CallerKind)
-     (tc_id Int)
-     (ix AgentInteraction)
-     (s_before ToolExecState)
-     (s_after ToolExecState)) Bool
-  (and
-    ; Both callers are governed uniformly by the same policy evaluation gate.
-    (or (= caller CallerModel) (= caller CallerProgram))
-    (or
-      ; From Created:
-      (and (= s_before TsCreated)
-           (= s_after
-              (ite (= pol AlwaysDeny) TsDenied
-              (ite (= pol AlwaysAllow) TsReady
-                   ; AlwaysAsk
-                   (ite (permission_approved tc_id ix) TsReady
-                   (ite (permission_rejected tc_id ix) TsDenied
-                        TsAwaitingApproval))))))
+    ((pol ToolPolicy) (caller CallerKind) (id Int) (ix AgentInteraction)
+     (s ToolExecState) (next ToolExecState)) Bool
+  (and (or (= caller CallerModel) (= caller CallerProgram))
+       (= next
+          (match s
+            ((TsCreated (ite (= pol AlwaysDeny) TsDenied
+                        (ite (= pol AlwaysAllow) TsReady TsAwaitingApproval)))
+             (TsAwaitingApproval
+                (ite (or (= pol AlwaysDeny) (= (answer id ix) Deny)) TsDenied
+                (ite (= (answer id ix) Allow) TsReady TsAwaitingApproval)))
+             (TsReady (ite (= pol AlwaysDeny) TsDenied TsRunning))
+             (TsRunning TsCompleted)
+             (TsDenied TsDenied)
+             (TsCompleted TsCompleted))))))
+; A history bit records whether a matching valid Allow occurred in a waiting
+; step. It starts false, is scoped to this call, and cannot be set by an
+; answer received while the call is still being created.
+(define-fun approved-after
+    ((seen Bool) (s ToolExecState) (id Int) (ix AgentInteraction)) Bool
+  (or seen (and (= s TsAwaitingApproval) (= (answer id ix) Allow))))
+(define-fun safe ((pol ToolPolicy) (s ToolExecState) (seen Bool)) Bool
+  (or (not (executable s)) (= pol AlwaysAllow) (and (= pol AlwaysAsk) seen)))
 
-      ; From AwaitingApproval:
-      (and (= s_before TsAwaitingApproval)
-           (= s_after
-              (ite (= pol AlwaysDeny) TsDenied
-              (ite (= pol AlwaysAllow) TsReady
-                   (ite (permission_approved tc_id ix) TsReady
-                   (ite (permission_rejected tc_id ix) TsDenied
-                        TsAwaitingApproval))))))
-
-      ; From Ready -> Running (re-validates policy gate at lease claim):
-      (and (= s_before TsReady)
-           (= s_after
-              (ite (= pol AlwaysDeny) TsDenied
-              (ite (= pol AlwaysAllow) TsRunning
-                   (ite (permission_approved tc_id ix) TsRunning TsDenied)))))
-
-      ; From Running -> Completed:
-      (and (= s_before TsRunning)
-           (= s_after TsCompleted))
-
-      ; Terminal states are absorbing:
-      (and (= s_before TsDenied) (= s_after TsDenied))
-      (and (= s_before TsCompleted) (= s_after TsCompleted))
-    )
-  )
-)
-
-; Multi-step reachability (up to 3 steps from TsCreated, covering
-; Created -> AwaitingApproval -> Ready -> Running)
-(define-fun reachable_within_3
-    ((pol ToolPolicy) (caller CallerKind) (tc_id Int) (ix AgentInteraction) (target ToolExecState)) Bool
-  (exists ((s1 ToolExecState) (s2 ToolExecState) (s3 ToolExecState))
-    (and
-      (permission_step pol caller tc_id ix TsCreated s1)
-      (permission_step pol caller tc_id ix s1 s2)
-      (permission_step pol caller tc_id ix s2 s3)
-      (or (= target s1) (= target s2) (= target s3))
-    )
-  )
-)
-
-; =============================================================================
-; THEOREM 4a-1: Deny Dominance (Direct Policy)
-; Any tool with always_deny can NEVER reach Ready or Running regardless of
-; caller or approval interaction state.
-; =============================================================================
-(echo "THEOREM 4a_deny_dominance_direct: AlwaysDeny tool can never reach Ready or Running regardless of caller or approval")
+(echo "THEOREM 4a_deny_dominance_direct: AlwaysDeny admits no transition into Ready or Running")
 (push)
 (declare-const caller CallerKind)
-(declare-const tc_id Int)
+(declare-const id Int)
 (declare-const ix AgentInteraction)
-(declare-const target ToolExecState)
-(assert (reachable_within_3 AlwaysDeny caller tc_id ix target))
-; Negated safety: reaches Ready or Running
-(assert (is_ready_or_running target))
+(declare-const s ToolExecState)
+(declare-const next ToolExecState)
+(assert (permission_step AlwaysDeny caller id ix s next))
+(assert (executable next))
 (check-sat)
 (pop)
 
-; =============================================================================
-; THEOREM 4a-2: Deny Dominance Across Composed Lattice Layers
-; If ANY policy layer (org, project, or tool) is AlwaysDeny, the composed
-; effective policy can NEVER allow the tool to reach Ready or Running.
-; =============================================================================
 (echo "THEOREM 4a_deny_dominance_lattice: Any AlwaysDeny layer in org/project/tool composition blocks Ready and Running")
 (push)
-(declare-const p_org ToolPolicy)
-(declare-const p_proj ToolPolicy)
-(declare-const p_tool ToolPolicy)
+(declare-const org ToolPolicy)
+(declare-const proj ToolPolicy)
+(declare-const tool ToolPolicy)
 (declare-const caller CallerKind)
-(declare-const tc_id Int)
+(declare-const id Int)
 (declare-const ix AgentInteraction)
-(declare-const target ToolExecState)
-(assert (or (= p_org AlwaysDeny) (= p_proj AlwaysDeny) (= p_tool AlwaysDeny)))
-(assert (reachable_within_3 (effective_policy p_org p_proj p_tool) caller tc_id ix target))
-(assert (is_ready_or_running target))
+(declare-const s ToolExecState)
+(declare-const next ToolExecState)
+(assert (or (= org AlwaysDeny) (= proj AlwaysDeny) (= tool AlwaysDeny)))
+(assert (permission_step (effective_policy org proj tool) caller id ix s next))
+(assert (executable next))
 (check-sat)
 (pop)
 
-; =============================================================================
-; THEOREM 4b: Ask Necessity
-; Any tool with always_ask can ONLY reach Ready or Running if an agent_interaction
-; of kind `permission` bound to that tool call was resolved with Allow (index 0).
-; =============================================================================
-(echo "THEOREM 4b_ask_necessity: AlwaysAsk tool can only reach Ready/Running with resolved permission interaction option 0 (Allow)")
+; Base and step for arbitrary-length waits. Check the raw response fields
+; independently of normalize. The concrete path also rules out deny-all
+; and proves the answer can arrive later than the initial evaluation.
+(echo "THEOREM 4b_ask_necessity: AlwaysAsk needs a matching normalized Allow and permits an approval after waiting")
 (push)
 (declare-const caller CallerKind)
-(declare-const tc_id Int)
+(declare-const id Int)
 (declare-const ix AgentInteraction)
-(declare-const target ToolExecState)
-(assert (reachable_within_3 AlwaysAsk caller tc_id ix target))
-(assert (is_ready_or_running target))
-; Negated necessity: at least one required approval condition is missing
+(declare-const s ToolExecState)
+(declare-const next ToolExecState)
+(declare-const seen Bool)
+(assert (safe AlwaysAsk s seen))
+(assert (permission_step AlwaysAsk caller id ix s next))
 (assert (or
-  (not (ix_exists ix))
-  (not (= (ix_tool_call_id ix) tc_id))
-  (not (= (ix_kind ix) IkPermission))
-  (not (ix_resolved ix))
-  (not (= (ix_option_index ix) 0))
-))
+  (not (safe AlwaysAsk TsCreated false))
+  (not (safe AlwaysAsk next (approved-after seen s id ix)))
+  (and (executable next) (not seen)
+       (or (distinct s TsAwaitingApproval) (= ix Absent) (distinct (call ix) id)
+           (distinct (kind ix) IkPermission) (not (resolved ix))
+           (distinct (answer-count ix) 1) (distinct (choice-count ix) 1)
+           (distinct (option ix) 0) (has-text ix)))
+  (not (permission_step AlwaysAsk caller id Absent TsCreated TsAwaitingApproval))
+  (not (permission_step AlwaysAsk caller id Absent TsAwaitingApproval TsAwaitingApproval))
+  (not (permission_step AlwaysAsk caller id (Response id IkPermission true 1 1 0 false)
+                        TsAwaitingApproval TsReady))
+  (not (permission_step AlwaysAsk caller id (Response id IkPermission true 1 1 1 true)
+                        TsAwaitingApproval TsDenied))
+  (not (permission_step AlwaysAsk caller id Absent TsReady TsRunning))))
 (check-sat)
 (pop)
 
-; =============================================================================
-; THEOREM 4c-1: Caller Uniformity (No Program Bypass)
-; caller = program (`cobordum-daemon call`) cannot bypass always_deny or always_ask.
-; =============================================================================
-(echo "THEOREM 4c_caller_program_no_bypass: caller=program (cobordum-daemon call) cannot bypass always_deny or unapproved always_ask")
+(echo "THEOREM 4c_caller_program_no_bypass: Program calls preserve permission safety for every interaction step")
 (push)
 (declare-const pol ToolPolicy)
-(declare-const tc_id Int)
+(declare-const id Int)
 (declare-const ix AgentInteraction)
-(declare-const target ToolExecState)
-(assert (reachable_within_3 pol CallerProgram tc_id ix target))
-(assert (is_ready_or_running target))
-; Negated safety: either AlwaysDeny succeeded OR AlwaysAsk succeeded without valid Allow approval
-(assert (or
-  (= pol AlwaysDeny)
-  (and (= pol AlwaysAsk) (not (permission_approved tc_id ix)))
-))
+(declare-const s ToolExecState)
+(declare-const next ToolExecState)
+(declare-const seen Bool)
+(assert (safe pol s seen))
+(assert (permission_step pol CallerProgram id ix s next))
+(assert (or (not (safe pol TsCreated false))
+            (not (safe pol next (approved-after seen s id ix)))))
 (check-sat)
 (pop)
 
-; =============================================================================
-; THEOREM 4c-2: Caller Behavioral Equivalence
-; For identical (policy, tc_id, interaction, state), CallerModel and
-; CallerProgram always transition to the exact same next state.
-; =============================================================================
 (echo "THEOREM 4c_caller_equivalence: CallerModel and CallerProgram yield identical permission transitions")
 (push)
 (declare-const pol ToolPolicy)
-(declare-const tc_id Int)
+(declare-const id Int)
 (declare-const ix AgentInteraction)
-(declare-const s_before ToolExecState)
-(declare-const s_model ToolExecState)
-(declare-const s_program ToolExecState)
-(assert (permission_step pol CallerModel tc_id ix s_before s_model))
-(assert (permission_step pol CallerProgram tc_id ix s_before s_program))
-; Negated equivalence
-(assert (not (= s_model s_program)))
+(declare-const s ToolExecState)
+(declare-const model ToolExecState)
+(declare-const program ToolExecState)
+(assert (permission_step pol CallerModel id ix s model))
+(assert (permission_step pol CallerProgram id ix s program))
+(assert (distinct model program))
 (check-sat)
 (pop)
 
-; =============================================================================
-; THEOREM 4d: Lattice Monotonicity & Upper-Bound Property
-; Joining policies can never reduce restrictiveness: p1 <= join(p1, p2) and
-; p2 <= join(p1, p2), and join is commutative and associative.
-; =============================================================================
-(echo "THEOREM 4d_lattice_monotonicity: Policy join is associative, commutative, and monotonically non-weakening")
+(echo "THEOREM 4d_lattice_monotonicity: Policy join is associative, commutative and monotone in restrictiveness")
 (push)
-(declare-const p1 ToolPolicy)
-(declare-const p2 ToolPolicy)
-(declare-const p3 ToolPolicy)
-(assert (or
-  (not (policy_leq p1 (policy_join p1 p2)))
-  (not (policy_leq p2 (policy_join p1 p2)))
-  (not (= (policy_join p1 p2) (policy_join p2 p1)))
-  (not (= (policy_join (policy_join p1 p2) p3)
-          (policy_join p1 (policy_join p2 p3))))
-))
+(declare-const a ToolPolicy)
+(declare-const b ToolPolicy)
+(declare-const c ToolPolicy)
+(assert (or (not (policy_leq a (policy_join a b)))
+            (not (policy_leq b (policy_join a b)))
+            (distinct (policy_join a b) (policy_join b a))
+            (distinct (policy_join (policy_join a b) c) (policy_join a (policy_join b c)))
+            (and (policy_leq a b) (not (policy_leq (policy_join a c) (policy_join b c))))))
 (check-sat)
 (pop)

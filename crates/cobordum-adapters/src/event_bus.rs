@@ -11,8 +11,9 @@ use dashmap::DashMap;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 use sqlx::postgres::PgListener;
-use sqlx::{PgPool, Row};
+use std::sync::{Arc, OnceLock};
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
@@ -150,113 +151,106 @@ struct PgControlEnvelope {
     signal: WorkerControlSignal,
 }
 
-/// Zero-Redis K8s multi-pod EventBus backed by PostgreSQL `LISTEN/NOTIFY`.
+/// A single listener belongs to the bus. The listening task owns only its
+/// inputs, so it cannot keep the bus and database pool alive after shutdown.
 #[derive(Debug)]
 pub struct PostgresNotifyEventBus {
     pool: PgPool,
-    local: InMemoryEventBus,
+    local: Arc<InMemoryEventBus>,
     origin_instance_id: Uuid,
+    listener: OnceLock<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for PostgresNotifyEventBus {
+    fn drop(&mut self) {
+        if let Some(task) = self.listener.take() {
+            task.abort();
+        }
+    }
 }
 
 impl PostgresNotifyEventBus {
     pub fn new(pool: PgPool) -> Self {
         Self {
             pool,
-            local: InMemoryEventBus::new(),
+            local: Arc::new(InMemoryEventBus::new()),
             origin_instance_id: Uuid::new_v4(),
+            listener: OnceLock::new(),
         }
     }
 
-    /// Spawns background PG listener task fanning out remote cluster notifications to local subscribers.
-    /// Self-originated envelopes are skipped so local delivery happens exactly once.
-    pub fn spawn_listener(self: &std::sync::Arc<Self>) {
-        let this = std::sync::Arc::clone(self);
-        tokio::spawn(async move {
-            loop {
-                match PgListener::connect_with(&this.pool).await {
-                    Ok(mut listener) => {
-                        if listener
-                            .listen_all(["cobordum_agent_events", "cobordum_worker_control"])
-                            .await
-                            .is_err()
-                        {
-                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                            continue;
-                        }
-                        while let Ok(notif) = listener.recv().await {
-                            match notif.channel() {
-                                "cobordum_agent_events" => {
-                                    if let Ok(env) =
-                                        serde_json::from_str::<PgStreamEnvelope>(notif.payload())
-                                    {
-                                        if env.origin_instance_id == Some(this.origin_instance_id) {
-                                            continue;
-                                        }
-                                        let _ = this
-                                            .local
-                                            .publish_agent_stream(env.agent_id, env.event)
-                                            .await;
-                                    } else if let Ok(wakeup) =
-                                        serde_json::from_str::<PgReplayWakeupEnvelope>(
-                                            notif.payload(),
-                                        )
-                                    {
-                                        if wakeup.origin_instance_id
-                                            == Some(this.origin_instance_id)
-                                        {
-                                            continue;
-                                        }
-                                        if let Some(seq) = wakeup.sequence {
-                                            let aid = wakeup.event_agent_id.encode();
-                                            if let Ok(Some(row)) = sqlx::query(
-                                                "SELECT payload FROM agent_events WHERE agent_id = $1 AND sequence = $2",
-                                            )
-                                            .bind(&aid)
-                                            .bind(seq)
-                                            .fetch_optional(&this.pool)
-                                            .await
-                                            {
-                                                let raw: String = row.get("payload");
-                                                if let Ok(ev) =
-                                                    serde_json::from_str::<AgentEvent>(&raw)
-                                                {
-                                                    let _ = this
-                                                        .local
-                                                        .publish_agent_stream(
-                                                            wakeup.stream_agent_id,
-                                                            SseStreamEvent::AgentEvent(ev),
-                                                        )
-                                                        .await;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                "cobordum_worker_control" => {
-                                    if let Ok(env) =
-                                        serde_json::from_str::<PgControlEnvelope>(notif.payload())
-                                    {
-                                        if env.origin_instance_id == this.origin_instance_id {
-                                            continue;
-                                        }
-                                        let _ = this.local.publish_control(env.signal).await;
-                                    } else if let Ok(sig) =
-                                        serde_json::from_str::<WorkerControlSignal>(notif.payload())
-                                    {
-                                        let _ = this.local.publish_control(sig).await;
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    Err(err) => {
+    /// Safe to call from multiple startup paths. Local publications are
+    /// already fanned out, so the listener skips its own envelopes.
+    pub fn spawn_listener(&self) {
+        self.listener.get_or_init(|| {
+            let pool = self.pool.clone();
+            let local = Arc::clone(&self.local);
+            let origin = self.origin_instance_id;
+            tokio::spawn(async move {
+                while !pool.is_closed() {
+                    if let Err(err) = listen(&pool, &local, origin).await
+                        && !pool.is_closed()
+                    {
                         tracing::warn!(error = %err, "PG LISTEN reconnect backoff");
                         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                     }
                 }
-            }
+            })
         });
+    }
+}
+
+async fn listen(pool: &PgPool, local: &InMemoryEventBus, origin: Uuid) -> Result<(), sqlx::Error> {
+    let mut listener = PgListener::connect_with(pool).await?;
+    listener
+        .listen_all(["cobordum_agent_events", "cobordum_worker_control"])
+        .await?;
+    loop {
+        let notification = listener.recv().await?;
+        let payload = notification.payload();
+        match notification.channel() {
+            "cobordum_agent_events" => {
+                if let Ok(env) = serde_json::from_str::<PgStreamEnvelope>(payload) {
+                    if env.origin_instance_id != Some(origin) {
+                        let _ = local.publish_agent_stream(env.agent_id, env.event).await;
+                    }
+                } else if let Ok(wakeup) = serde_json::from_str::<PgReplayWakeupEnvelope>(payload)
+                    && wakeup.origin_instance_id != Some(origin)
+                    && let Some(sequence) = wakeup.sequence
+                {
+                    let stored = sqlx::query_scalar::<_, String>(
+                        "SELECT payload FROM agent_events WHERE agent_id = $1 AND sequence = $2",
+                    )
+                    .bind(wakeup.event_agent_id.encode())
+                    .bind(sequence)
+                    .fetch_optional(pool)
+                    .await;
+                    if let Ok(Some(raw)) = stored
+                        && let Ok(event) = serde_json::from_str::<AgentEvent>(&raw)
+                        && (event.agent_id == wakeup.stream_agent_id
+                            || event.root_agent_id == wakeup.stream_agent_id)
+                    {
+                        let _ = local
+                            .publish_agent_stream(
+                                wakeup.stream_agent_id,
+                                SseStreamEvent::AgentEvent(event),
+                            )
+                            .await;
+                    }
+                }
+            }
+            "cobordum_worker_control" => {
+                if let Ok(env) = serde_json::from_str::<PgControlEnvelope>(payload) {
+                    if env.origin_instance_id != origin {
+                        let _ = local.publish_control(env.signal).await;
+                    }
+                } else if let Ok(signal) = serde_json::from_str::<WorkerControlSignal>(payload) {
+                    // Older publishers sent the unwrapped signal.
+                    let _ = local.publish_control(signal).await;
+                }
+            }
+            _ => {}
+        }
     }
 }
 

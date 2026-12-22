@@ -31,6 +31,51 @@ pub struct MemoryFileEntry {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MemoryDirectoryEntry {
+    File {
+        path: String,
+        size_bytes: i64,
+        modified_at: DateTime<Utc>,
+    },
+    Directory {
+        path: String,
+        modified_at: DateTime<Utc>,
+    },
+}
+
+/// Materialize only direct children. A virtual directory is as recent as
+/// its most recently modified descendant. Paths remain store-relative.
+pub fn memory_directory(files: &[MemoryFileEntry], prefix: &str) -> Vec<MemoryDirectoryEntry> {
+    use MemoryDirectoryEntry::{Directory, File};
+    let mut entries = std::collections::BTreeMap::new();
+    for file in files {
+        let Some(child) = file.path.strip_prefix(prefix) else {
+            continue;
+        };
+        if let Some((name, _)) = child.split_once('/') {
+            let entry = entries.entry(name).or_insert_with(|| Directory {
+                path: format!("{prefix}{name}"),
+                modified_at: file.updated_at,
+            });
+            if let Directory { modified_at, .. } = entry {
+                *modified_at = (*modified_at).max(file.updated_at);
+            }
+        } else {
+            entries.insert(
+                child,
+                File {
+                    path: file.path.clone(),
+                    size_bytes: file.size_bytes,
+                    modified_at: file.updated_at,
+                },
+            );
+        }
+    }
+    entries.into_values().collect()
+}
+
 pub fn validate_memory_store_name(name: &str) -> DomainResult<()> {
     validate_kebab_name(name)
 }
@@ -74,6 +119,32 @@ pub fn content_digest(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);
     format!("sha256:{}", hex::encode(h.finalize()))
+}
+
+pub fn validate_memory_file_size(size: usize) -> DomainResult<()> {
+    if size > MAX_MEMORY_FILE_BYTES {
+        return Err(DomainError::new(
+            ErrorCode::RequestTooLarge,
+            "memory file exceeds 10 MiB limit",
+        ));
+    }
+    Ok(())
+}
+
+pub fn check_memory_delete_cas(
+    existing_digest: Option<&str>,
+    expected_digest: Option<&str>,
+) -> DomainResult<()> {
+    let current = existing_digest
+        .ok_or_else(|| DomainError::new(ErrorCode::PathNotFound, "memory file not found"))?;
+    if expected_digest != Some(current) {
+        return Err(DomainError::new(
+            ErrorCode::FileContentConflict,
+            "expected_digest mismatch when deleting memory file",
+        )
+        .with_digest(current));
+    }
+    Ok(())
 }
 
 /// Validates Cobordum's strict optimistic concurrency (CAS) rules for memory file writes.

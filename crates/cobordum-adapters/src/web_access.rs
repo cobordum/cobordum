@@ -1,13 +1,14 @@
 //! SSRF-guarded Web Search (Exa) & Web Fetch adapter with:
 //! - Manual hop-by-hop redirect validation against `SsrfPolicy` (max 5 redirects, no IMDS/private bypass)
 //! - Single cumulative deadline enforced across all redirect hops & streaming body reads
-//! - Pre-dial DNS resolution validation against `SsrfPolicy::is_ip_allowed` (defeats DNS rebinding / nip.io)
+//! - Dial-time DNS resolution validation against `SsrfPolicy::is_ip_allowed` (defeats DNS rebinding / nip.io)
 //! - Bounded response reader enforcing hard 5 MiB cap (defeats OOM DoS)
 //! - Hoisted `OnceLock<Regex>` HTML-to-Markdown and HTML-to-text extractors
 
 use async_trait::async_trait;
 use chrono::{Duration as ChronoDuration, Utc};
 use cobordum_domain::error::{DomainError, DomainResult, ErrorCode};
+use cobordum_domain::guardrails::GuardrailPolicy;
 use cobordum_domain::ssrf::SsrfPolicy;
 use cobordum_ports::web_access::{WebAccessPort, WebFetchResult, WebSearchHit};
 use regex::Regex;
@@ -81,7 +82,7 @@ fn recency_to_start_published_date(recency: &str) -> Option<String> {
 pub struct HttpWebAccessAdapter {
     client: reqwest::Client,
     ssrf: SsrfPolicy,
-    exa_api_key: Option<String>,
+    exa_api_key: Option<reqwest::header::HeaderValue>,
 }
 
 impl HttpWebAccessAdapter {
@@ -91,42 +92,20 @@ impl HttpWebAccessAdapter {
             Duration::from_secs(30),
             "cobordum-agent/1.0",
         )?;
+        let exa_api_key = exa_api_key
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| {
+                let mut value = reqwest::header::HeaderValue::from_str(&s)
+                    .map_err(|_| DomainError::validation("invalid EXA_API_KEY header"))?;
+                value.set_sensitive(true);
+                Ok::<_, DomainError>(value)
+            })
+            .transpose()?;
         Ok(Self {
             client,
             ssrf,
             exa_api_key,
         })
-    }
-
-    async fn validate_url_and_dns(&self, raw: &str) -> DomainResult<Url> {
-        let parsed = self.ssrf.validate_endpoint_url(raw, "web_fetch")?;
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| DomainError::validation("web_fetch URL missing host"))?;
-        let port = parsed.port_or_known_default().unwrap_or(443);
-        let addrs = tokio::net::lookup_host((host, port)).await.map_err(|e| {
-            DomainError::new(
-                ErrorCode::UpstreamUnavailable,
-                format!("web_fetch DNS resolution failed: {e}"),
-            )
-        })?;
-        let mut saw_any = false;
-        for sock in addrs {
-            saw_any = true;
-            if !self.ssrf.is_ip_allowed(sock.ip(), port) {
-                return Err(DomainError::validation(format!(
-                    "web_fetch_address_blocked: resolved IP {} is blocked by SSRF policy",
-                    sock.ip()
-                )));
-            }
-        }
-        if !saw_any {
-            return Err(DomainError::new(
-                ErrorCode::UpstreamUnavailable,
-                "web_fetch DNS returned no addresses",
-            ));
-        }
-        Ok(parsed)
     }
 }
 
@@ -151,9 +130,9 @@ impl WebAccessPort for HttpWebAccessAdapter {
             "numResults": num_results.clamp(1, 20),
             "contents": {"text": {"maxCharacters": 3000}},
         });
-        if let Some(rec) = recency
-            && let Some(start_date) = recency_to_start_published_date(rec)
-        {
+        if let Some(rec) = recency {
+            let start_date = recency_to_start_published_date(rec)
+                .ok_or_else(|| DomainError::validation("invalid web_search recency"))?;
             body["startPublishedDate"] = serde_json::json!(start_date);
         }
         if !domains.is_empty() {
@@ -177,43 +156,9 @@ impl WebAccessPort for HttpWebAccessAdapter {
             .json(&body)
             .send()
             .await
-            .map_err(|e| DomainError::new(ErrorCode::UpstreamUnavailable, e.to_string()))?;
-        let status = resp.status();
-        let bytes = crate::ssrf_http::read_bounded_response(resp, MAX_FETCH_BYTES).await?;
-        if !status.is_success() {
-            let redacted =
-                crate::observability::redact_secrets_for_log(&String::from_utf8_lossy(&bytes));
-            let snippet: String = redacted.chars().take(2048).collect();
-            return Err(DomainError::new(
-                ErrorCode::UpstreamUnavailable,
-                format!("web_search HTTP {status}: {snippet}"),
-            ));
-        }
-        let val: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|e| DomainError::new(ErrorCode::UpstreamUnavailable, e.to_string()))?;
-        let mut hits = Vec::new();
-        if let Some(arr) = val.get("results").and_then(serde_json::Value::as_array) {
-            for r in arr {
-                hits.push(WebSearchHit {
-                    title: r
-                        .get("title")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    url: r
-                        .get("url")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    snippet: r
-                        .get("text")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                });
-            }
-        }
-        Ok(hits)
+            .map_err(|e| upstream(e.without_url().to_string()))?;
+        let bytes = read_success(resp, "web_search").await?;
+        parse_search_results(&bytes, num_results.clamp(1, 20))
     }
 
     async fn web_fetch(
@@ -222,123 +167,155 @@ impl WebAccessPort for HttpWebAccessAdapter {
         format: &str,
         timeout_seconds: u64,
     ) -> DomainResult<WebFetchResult> {
-        let total_timeout = Duration::from_secs(timeout_seconds.clamp(1, 120));
-        let deadline = Instant::now() + total_timeout;
-        let mut current = self.validate_url_and_dns(url).await?;
+        self.web_fetch_with_policy(url, format, timeout_seconds, &GuardrailPolicy::default())
+            .await
+    }
 
-        let resp = {
-            let mut hops = 0usize;
-            loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(DomainError::new(
-                        ErrorCode::UpstreamUnavailable,
-                        format!("web_fetch timed out after {}s", total_timeout.as_secs()),
-                    ));
-                }
-                let client = if self.ssrf.has_port_scoped_allowlist_entries() {
-                    crate::ssrf_http::build_ssrf_safe_client_for_url_with_ua(
-                        &self.ssrf,
-                        &current,
-                        remaining,
-                        "cobordum-agent/1.0",
-                    )?
-                } else {
-                    self.client.clone()
-                };
-                let r = client
-                    .get(current.as_str())
-                    .timeout(remaining)
-                    .send()
-                    .await
-                    .map_err(|e| DomainError::new(ErrorCode::UpstreamUnavailable, e.to_string()))?;
-                if r.status().is_redirection() {
-                    if hops >= MAX_REDIRECTS {
-                        return Err(DomainError::validation(
-                            "web_fetch_too_many_redirects: exceeded 5 redirects",
-                        ));
-                    }
-                    let loc = r
-                        .headers()
-                        .get(reqwest::header::LOCATION)
-                        .and_then(|v| v.to_str().ok())
-                        .ok_or_else(|| {
-                            DomainError::new(
-                                ErrorCode::UpstreamUnavailable,
-                                "redirect response missing Location header",
-                            )
-                        })?;
-                    let next = current.join(loc).map_err(|e| {
-                        DomainError::validation(format!("invalid redirect URL: {e}"))
-                    })?;
-                    current = self.validate_url_and_dns(next.as_str()).await?;
-                    hops += 1;
-                    continue;
-                }
-                break r;
+    async fn web_fetch_with_policy(
+        &self,
+        url: &str,
+        format: &str,
+        timeout_seconds: u64,
+        policy: &GuardrailPolicy,
+    ) -> DomainResult<WebFetchResult> {
+        let timeout = Duration::from_secs(timeout_seconds.clamp(1, 120));
+        let timed_out = || upstream(format!("web_fetch timed out after {}s", timeout.as_secs()));
+        let deadline = Instant::now() + timeout;
+        let mut current = self.ssrf.validate_endpoint_url(url, "web_fetch")?;
+        let mut redirects = 0;
+        loop {
+            if let Some(violation) = policy.web_domain_violation(&current) {
+                return Err(DomainError::forbidden(violation.description));
             }
-        };
-
-        let status = resp.status();
-        let ct = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("text/plain")
-            .to_owned();
-
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(DomainError::new(
-                ErrorCode::UpstreamUnavailable,
-                format!("web_fetch timed out after {}s", total_timeout.as_secs()),
-            ));
-        }
-
-        let buf = tokio::time::timeout(
-            remaining,
-            crate::ssrf_http::read_bounded_response(resp, MAX_FETCH_BYTES),
-        )
-        .await
-        .map_err(|_| {
-            DomainError::new(
-                ErrorCode::UpstreamUnavailable,
-                format!(
-                    "web_fetch body timed out after {}s",
-                    total_timeout.as_secs()
-                ),
+            // The client's resolver checks *every* address at dial time. A
+            // separate preflight lookup would run outside the request deadline.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(timed_out());
+            }
+            let client = if self.ssrf.has_port_scoped_allowlist_entries() {
+                crate::ssrf_http::build_ssrf_safe_client_for_url_with_ua(
+                    &self.ssrf,
+                    &current,
+                    remaining,
+                    "cobordum-agent/1.0",
+                )?
+            } else {
+                self.client.clone()
+            };
+            let response = tokio::time::timeout_at(
+                deadline,
+                client.get(current.clone()).timeout(remaining).send(),
             )
-        })??;
-
-        if !status.is_success() {
-            let redacted =
-                crate::observability::redact_secrets_for_log(&String::from_utf8_lossy(&buf));
-            let preview: String = redacted.chars().take(2048).collect();
-            return Err(DomainError::new(
-                ErrorCode::UpstreamUnavailable,
-                format!("web_fetch HTTP {status}: {preview}"),
-            ));
-        }
-
-        let text = String::from_utf8_lossy(&buf).into_owned();
-        let (title, extracted) = if ct.to_ascii_lowercase().contains("html") {
-            match format.trim().to_ascii_lowercase().as_str() {
-                "markdown" | "md" => extract_html_markdown(&text),
-                "html" | "raw" => (extract_html_title(&text), text),
-                _ => extract_html_text(&text),
+            .await
+            .map_err(|_| timed_out())?
+            .map_err(|error| upstream(error.without_url().to_string()))?;
+            if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                let content_type = response
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("text/plain")
+                    .to_owned();
+                let bytes = tokio::time::timeout_at(deadline, read_success(response, "web_fetch"))
+                    .await
+                    .map_err(|_| timed_out())??;
+                let format = format.trim().to_ascii_lowercase();
+                let extract = tokio::task::spawn_blocking(move || {
+                    extract_page(current, content_type, &format, bytes)
+                });
+                return tokio::time::timeout_at(deadline, extract)
+                    .await
+                    .map_err(|_| timed_out())?
+                    .map_err(|_| upstream("web_fetch content extraction failed"));
             }
-        } else {
-            (None, text)
-        };
-        let truncated = extracted.chars().count() > MAX_EXTRACTED_CHARS;
-        let content: String = extracted.chars().take(MAX_EXTRACTED_CHARS).collect();
-        Ok(WebFetchResult {
-            url: current.into(),
-            title,
-            content_type: ct,
-            content,
-            truncated,
+            if redirects == MAX_REDIRECTS {
+                return Err(DomainError::validation(
+                    "web_fetch_too_many_redirects: exceeded 5 redirects",
+                ));
+            }
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| upstream("redirect response missing Location header"))?;
+            let next = current
+                .join(location)
+                .map_err(|_| DomainError::validation("invalid redirect URL"))?;
+            current = self
+                .ssrf
+                .validate_endpoint_url(next.as_str(), "web_fetch")?;
+            redirects += 1;
+        }
+    }
+}
+
+fn upstream(message: impl Into<String>) -> DomainError {
+    DomainError::new(ErrorCode::UpstreamUnavailable, message)
+}
+
+async fn read_success(response: reqwest::Response, label: &str) -> DomainResult<Vec<u8>> {
+    if !response.status().is_success() {
+        return Err(upstream(format!("{label} HTTP {}", response.status())));
+    }
+    crate::ssrf_http::read_bounded_response(response, MAX_FETCH_BYTES)
+        .await
+        .map_err(|_| upstream(format!("{label} response unreadable or larger than 5 MiB")))
+}
+
+fn parse_search_results(bytes: &[u8], limit: usize) -> DomainResult<Vec<WebSearchHit>> {
+    #[derive(serde::Deserialize)]
+    struct SearchResults {
+        results: Vec<Hit>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Hit {
+        title: Option<String>,
+        url: String,
+        text: Option<String>,
+    }
+    let body: SearchResults =
+        serde_json::from_slice(bytes).map_err(|_| upstream("invalid web_search results"))?;
+    body.results
+        .into_iter()
+        .take(limit)
+        .map(|hit| {
+            if !Url::parse(&hit.url).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.has_host()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+            }) {
+                return Err(upstream("invalid web_search result URL"));
+            }
+            Ok(WebSearchHit {
+                title: hit.title.unwrap_or_default().chars().take(1024).collect(),
+                url: hit.url,
+                snippet: hit.text.unwrap_or_default().chars().take(3000).collect(),
+            })
         })
+        .collect()
+}
+
+fn extract_page(url: Url, content_type: String, format: &str, bytes: Vec<u8>) -> WebFetchResult {
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let (title, extracted) = if content_type.to_ascii_lowercase().contains("html") {
+        match format {
+            "markdown" | "md" => extract_html_markdown(&text),
+            "html" | "raw" => (extract_html_title(&text), text),
+            _ => extract_html_text(&text),
+        }
+    } else {
+        (None, text)
+    };
+    let mut chars = extracted.chars();
+    let content = chars.by_ref().take(MAX_EXTRACTED_CHARS).collect();
+    WebFetchResult {
+        url: url.into(),
+        title: title.map(|s| s.chars().take(1024).collect()),
+        content_type,
+        content,
+        truncated: chars.next().is_some(),
     }
 }
 
@@ -507,3 +484,6 @@ mod tests {
         assert!(err.message.contains("404"));
     }
 }
+
+#[cfg(test)]
+mod regression;

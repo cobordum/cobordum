@@ -1,3 +1,4 @@
+mod timeline;
 use crate::error::{DomainError, DomainResult};
 use crate::execution::{
     AgentControlType, AgentInputKind, ToolCallOutcome, ToolCallState, ToolCallType,
@@ -6,6 +7,10 @@ use crate::interaction::{AgentInteractionKind, AgentInteractionState};
 use crate::public_id::PublicId;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+pub use timeline::{
+    AgentTurn, EventPage, EventWindow, MAX_AGENT_SEQUENCE, TurnPage, TurnWindow,
+    next_agent_sequence,
+};
 
 pub const MAX_INLINE_MEDIA_BLOCKS: usize = 20;
 pub const MAX_INLINE_MEDIA_FILE_BYTES: usize = 10 * 1024 * 1024;
@@ -220,8 +225,11 @@ impl ModelUsage {
     pub fn normalize(mut self) -> Self {
         let cr = self.cache_read_input_tokens.unwrap_or(0);
         let cw = self.cache_write_input_tokens.unwrap_or(0);
-        if self.uncached_input_tokens.is_none() && self.input_tokens_total >= cr + cw {
-            self.uncached_input_tokens = Some(self.input_tokens_total - cr - cw);
+        if self.uncached_input_tokens.is_none() {
+            self.uncached_input_tokens = self
+                .input_tokens_total
+                .checked_sub(cr)
+                .and_then(|n| n.checked_sub(cw));
         }
         self
     }
@@ -234,9 +242,7 @@ pub struct AgentEvent {
     pub org_id: PublicId,
     pub project_id: PublicId,
     pub agent_id: PublicId,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_profile_id: Option<PublicId>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_agent_id: Option<PublicId>,
     pub root_agent_id: PublicId,
     pub turn_id: PublicId,
@@ -301,9 +307,7 @@ pub struct ToolCallUpdateEvent {
     pub org_id: PublicId,
     pub project_id: PublicId,
     pub agent_id: PublicId,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_profile_id: Option<PublicId>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_agent_id: Option<PublicId>,
     pub root_agent_id: PublicId,
     pub tool_call_id: PublicId,
@@ -408,6 +412,8 @@ impl SseStreamEvent {
         }
     }
 
+    /// Per-agent sequence for streams limited to one owner. A stream covering
+    /// descendants must use its persisted tree position as the replay cursor.
     pub fn sse_id(&self) -> Option<String> {
         match self {
             Self::AgentEvent(ev) => Some(ev.sequence.to_string()),

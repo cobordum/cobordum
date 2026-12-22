@@ -1,5 +1,6 @@
 use async_trait::async_trait;
-use cobordum_domain::error::DomainResult;
+use cobordum_domain::error::{DomainError, DomainResult};
+use cobordum_domain::guardrails::GuardrailPolicy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,4 +35,20 @@ pub trait WebAccessPort: Send + Sync {
         format: &str,
         timeout_seconds: u64,
     ) -> DomainResult<WebFetchResult>;
+
+    /// Adapters that follow redirects must check each destination before dialing.
+    async fn web_fetch_with_policy(
+        &self,
+        url: &str,
+        format: &str,
+        timeout_seconds: u64,
+        policy: &GuardrailPolicy,
+    ) -> DomainResult<WebFetchResult> {
+        if policy.restricts_web_domains() {
+            return Err(DomainError::forbidden(
+                "web adapter does not support redirect domain policy",
+            ));
+        }
+        self.web_fetch(url, format, timeout_seconds).await
+    }
 }

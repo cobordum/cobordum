@@ -15,8 +15,10 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from container_runtime import platform_manifests, runtime_sha256  # noqa: E402
 from evidence_lib import (  # noqa: E402
     build_suite_envelope,
+    container_spdx_identity,
     detect_git_metadata,
     generate_ci_prod_env,
     http_get,
@@ -35,9 +37,18 @@ DEFAULT_POSTGRES_IMAGE = (
 
 def parse_trivy_json(trivy_path: Path) -> Dict[str, int]:
     data = json.loads(trivy_path.read_text(encoding="utf-8"))
+    results = data.get("Results") if isinstance(data, dict) else None
+    if not isinstance(results, list) or not results:
+        raise ValueError("Trivy report contains no scan results")
     counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0, "secrets": 0}
-    for result in data.get("Results", []) or []:
-        for vuln in result.get("Vulnerabilities", []) or []:
+    for result in results:
+        if not isinstance(result, dict) or not result.get("Target"):
+            raise ValueError("Trivy result is missing a target")
+        for field in ("Vulnerabilities", "Secrets"):
+            entries = result.get(field, [])
+            if not isinstance(entries, list) or not all(isinstance(item, dict) for item in entries):
+                raise ValueError(f"Trivy field {field} must be an array of objects")
+        for vuln in result.get("Vulnerabilities", []):
             sev = str(vuln.get("Severity", "UNKNOWN")).lower()
             if sev in counts:
                 counts[sev] += 1
@@ -45,6 +56,31 @@ def parse_trivy_json(trivy_path: Path) -> Dict[str, int]:
                 counts["unknown"] += 1
         counts["secrets"] += len(result.get("Secrets", []) or [])
     return counts
+
+
+def missing_shell(rc: int, stderr: str) -> bool:
+    # Daemon failures, invalid command lines and permission errors cannot establish absence.
+    return rc != 0 and "/bin/sh" in stderr and "no such file or directory" in stderr.lower()
+
+
+def stop_cleanly(name: str) -> bool:
+    # Allow the 30-second serve drain to finish before Docker sends SIGKILL.
+    rc, _, _, _ = run_cmd(["docker", "stop", "-t", "35", name])
+    if rc != 0:
+        return False
+    rc, out, _, _ = run_cmd(["docker", "inspect", "--format", "{{json .State}}", name])
+    if rc != 0:
+        return False
+    try:
+        state = json.loads(out)
+    except json.JSONDecodeError:
+        return False
+    # A running container can also report an exit code of zero.
+    return (
+        isinstance(state, dict) and state.get("Status") == "exited"
+        and state.get("Running") is False and state.get("OOMKilled") is False
+        and type(state.get("ExitCode")) is int and state["ExitCode"] == 0
+    )
 
 
 def parse_uid_from_docker_top(out_top: str) -> int:
@@ -69,6 +105,7 @@ def main() -> int:
     parser.add_argument("--platforms", default="linux/amd64", help="Comma-separated platforms (e.g. linux/amd64,linux/arm64)")
     parser.add_argument("--postgres-image", default=DEFAULT_POSTGRES_IMAGE)
     parser.add_argument("--expected-oci-source", default="https://github.com/cobordum/cobordum")
+    parser.add_argument("--spdx-json", type=Path, help="Syft SPDX file for the published image")
     parser.add_argument("--trivy-json", default=None, help="Optional Trivy JSON report path")
     parser.add_argument("--ghcr-image", default=None, help="Registry image name (e.g. ghcr.io/cobordum/cobordum)")
     parser.add_argument("--ghcr-digest", default=None, help="Published OCI index digest (sha256:...)")
@@ -111,6 +148,7 @@ def main() -> int:
             "digest": args.ghcr_digest or "",
             "tags": ghcr_tags,
             "verified_platforms": [],
+            "platform_digests": {},
         },
     }
 
@@ -123,13 +161,16 @@ def main() -> int:
                 inspected = json.loads(out_ins)[0]
                 cfg = inspected.get("Config", {}) or {}
                 metrics["image_id"] = str(inspected.get("Id", ""))
+                metrics["runtime_sha256"] = runtime_sha256(inspected)
                 metrics["size_bytes"] = int(inspected.get("Size", 0))
                 metrics["config_user"] = str(cfg.get("User", ""))
+                metrics["runtime_platform"] = f"{inspected.get('Os')}/{inspected.get('Architecture')}"
                 exposed = set((cfg.get("ExposedPorts", {}) or {}).keys())
                 labels = cfg.get("Labels", {}) or {}
                 src_label = str(labels.get("org.opencontainers.image.source", ""))
                 meta_ok = (
                     metrics["config_user"] == "65532:65532"
+                    and platforms == [metrics["runtime_platform"]]
                     and "8000/tcp" in exposed
                     and "9090/tcp" in exposed
                     and src_label == args.expected_oci_source
@@ -137,6 +178,7 @@ def main() -> int:
                 if not meta_ok:
                     errors.append(
                         f"Image metadata check failed: user={metrics['config_user']!r}, "
+                        f"platform={metrics['runtime_platform']!r} (expected {platforms}), "
                         f"exposed={sorted(exposed)}, source_label={src_label!r} (expected {args.expected_oci_source!r})"
                     )
             except Exception as exc:
@@ -153,18 +195,18 @@ def main() -> int:
         )
 
         # 2. Verify distroless has no /bin/sh
-        rc_sh, _, _, dur_sh = run_cmd(["docker", "run", "--rm", "--entrypoint", "/bin/sh", args.image, "-c", "true"])
-        metrics["distroless_no_shell"] = rc_sh != 0
+        rc_sh, _, err_sh, dur_sh = run_cmd(["docker", "run", "--rm", "--entrypoint", "/bin/sh", args.image, "-c", "true"])
+        metrics["distroless_no_shell"] = missing_shell(rc_sh, err_sh)
         checks.append(
             {
                 "id": "distroless_no_shell",
-                "status": "PASS" if rc_sh != 0 else "FAIL",
+                "status": "PASS" if metrics["distroless_no_shell"] else "FAIL",
                 "duration_ms": dur_sh,
                 "details": {"shell_exec_exit_code": rc_sh},
             }
         )
-        if rc_sh == 0:
-            errors.append("Runtime container unexpectedly contains /bin/sh (expected distroless)")
+        if not metrics["distroless_no_shell"]:
+            errors.append(f"Could not verify absence of /bin/sh (exit {rc_sh}): {err_sh[:300]}")
 
         # 3. Verify binaries inside container (--read-only --cap-drop=ALL)
         t0 = time.perf_counter()
@@ -391,14 +433,10 @@ def main() -> int:
                     e2e_ok = False
                     errors.append(f"Container internal :9090/metrics failed: status={im_st}")
 
-                # Graceful SIGTERM stop -> verify ExitCode == 0
-                run_cmd(["docker", "stop", "-t", "10", app_name])
-                rc_ec, out_ec, _, _ = run_cmd(["docker", "inspect", "--format", "{{.State.ExitCode}}", app_name])
-                exit_code = int(out_ec.strip()) if rc_ec == 0 and out_ec.strip().isdigit() else -1
-                metrics["graceful_sigterm_exit_zero"] = exit_code == 0
-                if exit_code != 0:
+                metrics["graceful_sigterm_exit_zero"] = stop_cleanly(app_name)
+                if not metrics["graceful_sigterm_exit_zero"]:
                     e2e_ok = False
-                    errors.append(f"Container did not exit cleanly on SIGTERM (exit_code={exit_code})")
+                    errors.append("Could not verify clean container shutdown after SIGTERM")
 
                 # Negative fail-closed audit-verify without PQC key
                 rc_neg, out_neg, err_neg, _ = run_cmd(
@@ -490,11 +528,12 @@ def main() -> int:
     if args.trivy_json:
         trivy_path = Path(args.trivy_json)
         t0 = time.perf_counter()
-        if not trivy_path.is_file():
-            errors.append(f"Missing Trivy JSON file: {trivy_path}")
+        try:
+            counts = parse_trivy_json(trivy_path)
+        except (OSError, ValueError) as exc:
+            errors.append(f"Invalid Trivy JSON file {trivy_path}: {exc}")
             checks.append({"id": "trivy_scan", "status": "FAIL", "duration_ms": 0.0, "details": {}})
         else:
-            counts = parse_trivy_json(trivy_path)
             t_sha = sha256_file(trivy_path)
             metrics["trivy"] = {**counts, "report_sha256": t_sha}
             artifacts.append(
@@ -535,14 +574,9 @@ def main() -> int:
                 errors.append(f"imagetools inspect failed for {image_ref}: {(err_mt or out_mt)[:300]}")
             else:
                 try:
-                    raw_idx = json.loads(out_mt)
-                    for m in raw_idx.get("manifests", []) or []:
-                        plat = m.get("platform", {}) or {}
-                        p_os = plat.get("os", "")
-                        p_arch = plat.get("architecture", "")
-                        if p_os and p_arch and p_os != "unknown" and p_arch != "unknown":
-                            verified_plats.append(f"{p_os}/{p_arch}")
-                    verified_plats = sorted(set(verified_plats))
+                    manifests = platform_manifests(json.loads(out_mt))
+                    metrics["ghcr"]["platform_digests"] = manifests
+                    verified_plats = sorted(manifests)
                     metrics["ghcr"]["verified_platforms"] = verified_plats
                     missing_plats = [p for p in platforms if p not in verified_plats]
                     ghcr_ok = len(missing_plats) == 0 and len(ghcr_tags) > 0
@@ -564,6 +598,20 @@ def main() -> int:
                 },
             }
         )
+
+        t0 = time.perf_counter()
+        try:
+            if args.spdx_json is None:
+                raise ValueError("published image requires --spdx-json")
+            metrics["spdx_sha256"], metrics["spdx_subject_digest"] = container_spdx_identity(args.spdx_json, metrics)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            errors.append(f"Invalid container SPDX: {exc}")
+        checks.append({
+            "id": "container_spdx",
+            "status": "PASS" if "spdx_sha256" in metrics else "FAIL",
+            "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "details": {"image": args.image},
+        })
 
     envelope = build_suite_envelope(
         suite=args.suite_name,

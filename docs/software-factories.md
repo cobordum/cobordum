@@ -138,7 +138,7 @@ cobordum swarm run examples/swarm-software-factory.yaml \
   --json
 ```
 
-> **Note on shell execution:** `run_command` is disabled by default on local workers unless `--allow-local-exec` (or `COBORDUM_ALLOW_LOCAL_HOST_EXEC=1`) is explicitly set, and executes locally on the worker host subject to `always_ask` approvals and built-in guardrail checks (see [Multiple Installations & Machines](./multi-installation.md#important-implementation-boundary-what-cobordum-daemon-executes-today-vs-run_command)).
+> A factory agent with machine sources sends `run_command` to a granted, connected daemon. Untargeted commands without machine sources require explicit host execution via `--allow-local-exec` or `COBORDUM_ALLOW_LOCAL_HOST_EXEC=1`. The same approval and guardrail checks apply to both paths. See [Multiple Installations & Machines](./multi-installation.md#important-implementation-boundary-what-cobordum-daemon-executes-today-vs-run_command).
 
 ---
 
@@ -150,7 +150,9 @@ All `curl` payloads below match the live HTTP API contract (see [`api/openapi/op
 
 ### 2A. GitHub PR Integration & `git_credentials`
 
-**1. Create and configure a `github_pr` integration on your factory project:**
+**1. Create and configure a `github_pr` integration on your factory project.**
+
+Use existing provider credentials. Manual setup stores them in an encrypted project secret. A connected record means local configuration succeeded. Guided provider registration, OAuth setup and installation inspection return HTTP 503 until a provider exchange is implemented. Pass the current `setup_revision` as `expected_setup_revision` to reject stale changes. A conflict returns HTTP 409.
 
 ```bash
 # Create the integration record
@@ -182,7 +184,7 @@ curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/projects/${COBORDU
 **2. Subscribe a factory agent to PR events (`discussion_comment`, `review_comment`, `commit`):**
 
 > [!IMPORTANT]
-> Inbound GitHub webhook dispatch requires a concrete **`agent_id` (`agt_...`)** on the subscription. Subscriptions specifying only `agent_profile_id` without `agent_id` are skipped during inbound webhook delivery (`dispatched: 0`). Launch your long-lived PR triage agent first (or create an `AgentProfile` and launch an agent from it — see [Creating & Running Agents](./agents.md)), then bind its `agent_id` below:
+> A subscription requires a live `agent_id` in the same project. Launch the agent first, optionally from a profile. Omit `agent_profile_id` from the subscription. Repeating the same attachment returns the existing subscription ID.
 
 ```bash
 curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/projects/${COBORDUM_PROJECT}/integrations/itg_.../subscriptions" \
@@ -190,14 +192,15 @@ curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/projects/${COBORDU
   -H "Content-Type: application/json" \
   -d '{
     "agent_id": "agt_...",
-    "agent_profile_id": "aprf_...",
     "event_kinds": ["discussion_comment", "review_comment", "commit"],
     "conversation_kind": "github_repository",
     "conversation_key": "acme/payments-service"
   }'
 ```
 
-Point your GitHub App / repository webhook to **`POST ${COBORDUM_URL}/api/integrations/github/events`**. Cobordum verifies the HMAC-SHA256 signature (`X-Hub-Signature-256`) against the integration's encrypted `webhook_secret` (or `GITHUB_WEBHOOK_SECRET` fallback for integrations without a per-integration secret), deduplicates by `X-GitHub-Delivery`, maps `issue_comment` -> `discussion_comment`, `pull_request_review_comment` -> `review_comment`, and `push`/`pull_request` -> `commit`, and dispatches matching events to subscribed agents.
+To follow one pull request, replace `conversation_kind` and `conversation_key` with `"conversation": {"repository_id": "424242", "pull_request": 7}`. Configure the provider to send events to `POST ${COBORDUM_URL}/api/integrations/github/events`. Cobordum checks `X-Hub-Signature-256` using the encrypted `webhook_secret`. An installation ID or repository ID configured in settings must match the delivery. Events map from `issue_comment` to `discussion_comment`, `pull_request_review_comment` to `review_comment`, and `push` or `pull_request` to `commit`.
+
+The input and its deduplication record commit together. Retries with the same provider delivery ID enqueue at most one untrusted input per integration and agent. If one agent's queue is full, HTTP 503 allows the provider to retry the remaining recipients. The global `GITHUB_WEBHOOK_SECRET` and `SLACK_SIGNING_SECRET` apply only to integrations without dedicated credentials. Use separate credentials per tenant or constrain the shared key by installation and workspace IDs. Keep insecure development defaults disabled in production.
 
 **3. Attach least-privilege `git_credentials` in Agent YAML:**
 
@@ -218,26 +221,13 @@ git_credentials:
 
 ### 2B. Slack & Discord Human Approval Notifications
 
-Both `slack_thread` and `discord_thread` integrations declare `supports_interaction_handler: true`, allowing operators to resolve pending `always_ask` tool approvals (`AgentInteraction`, `int_...`) directly from interactive buttons.
+Slack and Discord callbacks can resolve open permission requests when your provider sends the interaction ID and an explicit allow or deny action. These examples configure callback handling. They do not create provider apps or send buttons.
 
 > [!IMPORTANT]
-> **Mandatory Approver Authorization:** External webhook approvals fail closed with **`403 Forbidden`** unless the clicking Slack/Discord user ID is explicitly authorized in one of two ways:
-> 1. **Mapped Project Actor:** Upsert an actor via `PUT /api/v1/orgs/{orgID}/projects/{projectID}/actors` linking `external_id` (the Slack/Discord user ID) to `metadata.cobordum_user_id` (`usr_...`) for a Cobordum `User` holding `AgentOperate` on the project; **OR**
-> 2. **Allowlisted Approver IDs:** Include the external user ID in `integration.settings.allowed_approver_ids` on an integration configured by a **human `User` principal** (not an Org API key), whose `configured_by_user_id` holds `AgentOperate`.
+> A signed action must identify a single matching integration and an external user in `settings.allowed_approver_ids`. A human user must configure that list. The server records the user separately and checks current project management and agent operation permissions when the action arrives. Actor metadata and caller-supplied user IDs confer no authority. After upgrading, a current project manager must save legacy approver lists again, for example through `PUT .../integrations/{integrationID}` with the complete settings object. Save an empty list to revoke delegation.
 
 ```bash
-# Optional: Map a Slack/Discord user ID to a Cobordum user with AgentOperate
-curl -sS -X PUT "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/projects/${COBORDUM_PROJECT}/actors" \
-  -H "Authorization: Bearer ${COBORDUM_TOKEN}" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "kind": "external",
-    "external_id": "U0123456789",
-    "display_name": "On-Call Release Lead",
-    "metadata": {"cobordum_user_id": "usr_..."}
-  }'
-
-# Slack: Create integration (including allowed_approver_ids if not using Actor mapping)
+# Create a Slack integration as a project manager
 curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/projects/${COBORDUM_PROJECT}/integrations" \
   -H "Authorization: Bearer ${COBORDUM_TOKEN}" \
   -H "Content-Type: application/json" \
@@ -245,12 +235,13 @@ curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/projects/${COBORDU
     "name": "slack-factory-ops",
     "kind": "slack_thread",
     "settings": {
+      "team_id": "T01234567",
       "channel": "C01234567",
       "allowed_approver_ids": ["U0123456789"]
     }
   }'
 
-# Slack: Configure App credentials (run as a User principal, not an Org API key, if using allowed_approver_ids)
+# Configure the existing Slack app credentials
 curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/projects/${COBORDUM_PROJECT}/integrations/itg_SLACK.../slack-setup" \
   -H "Authorization: Bearer ${COBORDUM_TOKEN}" \
   -H "Content-Type: application/json" \
@@ -302,7 +293,7 @@ curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/projects/${COBORDU
   -H "Content-Type: application/json" \
   -d '{
     "name": "nightly-dependency-security-audit",
-    "schedule": "0 2 * * 1-5",
+    "cron": "0 2 * * 1-5",
     "timezone": "America/New_York",
     "message_template": "Run {{.trigger.name}} for {{.trigger.local_date}} (fired {{.trigger.fired_at}}). Audit Cargo.lock/package-lock.json advisories and write findings to /memory/factory-workspace/audit-{{.trigger.local_date}}.md.",
     "target": {
@@ -318,7 +309,13 @@ curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/projects/${COBORDU
 - `{"type": "agent", "agent_id": "agt_...", "delivery_mode": "queued"}` (or `"steering"`) — sends a rendered message to an existing long-lived agent.
 - `{"type": "integration", "integration_id": "itg_...", "agent_profile_id": "aprf_...", "settings": {}}` — dispatches to a connected integration.
 
-You can also manually trigger any schedule on demand via `POST .../cron-triggers/{cronTriggerID}/run`.
+The example runs Monday through Friday. Sunday is 0 or 7. When both the day of month and day of week are restricted, matching either is enough. An occurrence during a skipped local hour is absent. A repeated local hour can fire twice at different UTC instants. The older field name `schedule` is also accepted.
+
+Run a trigger immediately with `POST .../cron-triggers/{cronTriggerID}/run`. This works while disabled and preserves the scheduled deadline, including an overdue one. Supply an `Idempotency-Key` on create or run and reuse that key when retrying the same request. The key is scoped to the caller, project and operation.
+
+A maintenance worker combines overdue occurrences into one firing for the oldest missed time. The next deadline is calculated from the current time. Admission commits the trigger, any new profile agent and its queue entry together. If the backlog is full, the same scheduled occurrence remains due.
+
+Integration runs return `queued` when their delivery is saved. Configure the receiving URL (`webhook_url` or `endpoint_url`) and credentials on the connected Slack or Discord integration. The trigger's `settings` object supplies action parameters. Editing or disabling the trigger after acceptance leaves that occurrence intact. The receiver should deduplicate retries by `Webhook-Id`. Inspect `last_run` for the latest delivery and `failure_report` for failures before admission. A receiver accepting delivery does not establish that work it starts has finished.
 
 ### 2D. Event Webhooks & OpenTelemetry Exporters
 
@@ -329,12 +326,20 @@ curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/projects/${COBORDU
   -H "Authorization: Bearer ${COBORDUM_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
-    "scope_type": "project",
+    "scope": {"type": "project"},
     "url": "https://ci.example.com/webhooks/cobordum",
     "event_types": ["agent_input", "model_output", "tool_result", "context_checkpoint", "tool_call_update"],
     "signing_secret_id": "sec_WEBHOOK_HMAC..."
   }'
 ```
+
+New subscriptions using `scope` receive `{"event": "agent_input", "data": {...}}`. Existing subscriptions and requests using the older `scope_type` field default to a raw event. Set `payload_format` to `envelope` or `raw` on creation to choose explicitly. The signing key is the UTF-8 `value` of a project-accessible generic secret. Verify `Webhook-Signature` as `v1,` followed by the Base64 HMAC-SHA256 of `Webhook-Id.Webhook-Timestamp.<exact body bytes>`, using the corresponding header values and literal periods.
+
+An agent event and its matching webhook jobs commit together. Turn completion and any sampled trace jobs also share a transaction. The first attempt starts after commit. A maintenance worker can pick up saved jobs if the publisher stops. Ephemeral tool updates have no durable source event, so delivery is best effort until their job is saved.
+
+Each delivery gets at most three attempts with the same webhook ID or trace and span IDs. Transport errors and HTTP 408, 425, 429 or 5xx schedule retries after at least 30 then 120 seconds. An unacknowledged attempt can be reclaimed after 90 seconds. Other non-2xx responses fail the job. A receiver should deduplicate by ID because a crash after acceptance can cause a repeat.
+
+Webhook scope and event filters apply when work is queued. Each attempt reads the current URL and signing settings. Disabling or deleting the destination cancels pending work on its next attempt. An in-flight request can still arrive. Maintenance removes terminal records 14 days after creation.
 
 **OpenTelemetry Exporters** support 4 variants (`otel`, `langfuse`, `braintrust`, `langsmith`), 2 encodings (`protobuf`, `json`), and 4 auth kinds (`none`, `bearer_token`, `api_key_header`, `basic`):
 
@@ -351,6 +356,7 @@ curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/projects/${COBORDU
     "variant": "langfuse",
     "encoding": "protobuf",
     "auth_kind": "basic",
+    "auth_options": {"username": "pk-lf-..."},
     "credential_secret_id": "sec_LANGFUSE...",
     "sample_percent": 100.0
   }'
@@ -365,10 +371,15 @@ curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/projects/${COBORDU
     "variant": "langsmith",
     "encoding": "protobuf",
     "auth_kind": "api_key_header",
+    "auth_options": {"header_name": "x-api-key"},
     "credential_secret_id": "sec_LANGSMITH...",
     "sample_percent": 50.0
   }'
 ```
+
+Store passwords, keys and bearer tokens in generic secrets. Use `secret_headers` to map other confidential header names to secret IDs. The `headers` map is visible to project readers. A missing credential prevents the request. The trace API and exporters share a projection of durable turn events, including token counts, event timing and tool names. All variants share these attributes.
+
+Pass a [W3C Trace Context](https://www.w3.org/TR/trace-context/) `traceparent` header when creating an agent with an initial message or submitting an input. In the default `otel` variant, the resulting turn joins the caller's trace as a child of the supplied span. The original context survives scheduling and retries. Steering an existing turn leaves its context unchanged. Malformed or repeated headers are ignored. Without a valid caller, and for all other variants, the turn ID supplies the trace ID. The exporter’s sampling percentage still controls delivery.
 
 ---
 

@@ -14,6 +14,7 @@ import secrets
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -22,7 +23,21 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "formal"))
+from proof_inventory import unique_keys  # noqa: E402
+
 SCHEMA_VERSION = "1.0.0"
+EXPECTED_EXAMPLES = {
+    "examples/agent-assistant.yaml": "agent",
+    "examples/agent-multi-instance-triage.yaml": "agent",
+    "examples/agent-factory-worker.yaml": "agent",
+    "examples/swarm-research-review.yaml": "swarm",
+    "examples/swarm-software-factory.yaml": "swarm",
+    "examples/swarm-modular-factory.yaml": "swarm",
+    "examples/eval-compliance.yaml": "eval",
+    "examples/eval-software-factory.yaml": "eval",
+    "examples/open-factory": "factory",
+}
 EXPECTED_WORKSPACE_CRATES = [
     "cobordum-domain",
     "cobordum-ports",
@@ -37,8 +52,9 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
+CARGO_STYLE_RE = re.compile(r"\x1b\[[0-9;]*m")
 CARGO_TEST_HEADER_RE = re.compile(
-    r"^\s*(?:Running\s+(?:unittests\s+)?(.+?)\s*\(|Doc-tests\s+(.+))$"
+    r"^\s*(?:Running\s+(?:unittests\s+)?(.+?)\s+\(.+\)|Doc-tests\s+(.+))$"
 )
 CARGO_TEST_RESULT_RE = re.compile(
     r"^\s*test result:\s+(ok|FAILED)\.\s+"
@@ -51,13 +67,26 @@ SECRET_PATTERNS = [
     (re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE), r"\1[REDACTED]"),
     (re.compile(r"\b(gh[psou]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,})\b"), "[REDACTED_GH_TOKEN]"),
     (re.compile(r"\b(cbdm_[A-Za-z0-9_-]{8,})\b"), "[REDACTED_CBDM_TOKEN]"),
+    (re.compile(r"\bcobordum_(?:pat|org|daemon|oauth)_v\d+_[A-Za-z0-9_]+"), "[REDACTED_CBDM_TOKEN]"),
     (
         re.compile(
-            r"(COBORDUM_(?:PQC_SIGNING_SEED_B64|SECRET_ENCRYPTION_KEYS|SKILL_DOWNLOAD_SIGNING_KEY|MACHINE_TOKEN)=)([^\s'\"`]+)"
+            r"(COBORDUM_(?:PQC_SIGNING_SEED_B64|(?:LLM_)?SECRET_ENCRYPTION_KEYS|LLM_PROVIDER_KEYS_JSON|"
+            r"SKILL_DOWNLOAD_SIGNING_KEY|MACHINE_TOKEN|TOKEN|EMAIL_API_KEY)=)[^\r\n]+"
         ),
         r"\1[REDACTED]",
     ),
 ]
+
+
+def read_json(path: Path) -> Any:
+    """Keep earlier and later copies of a field from supplying conflicting outcomes."""
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
+
+
+def counter(record: Dict[str, Any], name: str) -> int:
+    """A missing field, a Boolean or a rounded fraction must not count as zero."""
+    value = record.get(name)
+    return value if type(value) is int and value >= 0 else -1
 
 
 def redact_secrets(text: str) -> str:
@@ -84,6 +113,59 @@ def sha256_file(path: Path) -> str:
                 break
             h.update(chunk)
     return h.hexdigest()
+
+
+def container_spdx_identity(path: Path, metrics: Dict[str, Any]) -> Tuple[str, str]:
+    """Return both the Syft file checksum and the exact OCI digest it describes."""
+    def has_text(value: Any) -> bool:
+        return isinstance(value, str) and bool(value.strip())
+
+    ghcr = metrics["ghcr"]
+    digest, image = ghcr["digest"], ghcr["image"]
+    children = ghcr["platform_digests"]
+    if (
+        ghcr["pushed"] is not True or not has_text(image)
+        or metrics["image"] != f"{image}@{digest}"
+        or not isinstance(children, dict) or set(children) != {"linux/amd64", "linux/arm64"}
+        or sorted(children) != sorted(ghcr["verified_platforms"])
+        or not all(has_text(x) and re.fullmatch(r"sha256:[0-9a-f]{64}", x) for x in [digest, *children.values()])
+        or len({digest, *children.values()}) != 3
+    ):
+        raise ValueError("invalid published image or platform digests")
+
+    # Syft v1.57.2 writes its selected image manifest checksum on the
+    # container package. The index itself can have a different digest.
+    raw = path.read_bytes()
+    doc = json.loads(raw, object_pairs_hook=unique_keys)
+    if (
+        not isinstance(doc, dict) or doc.get("spdxVersion") != "SPDX-2.3"
+        or doc.get("SPDXID") != "SPDXRef-DOCUMENT" or not has_text(doc.get("documentNamespace"))
+        or not has_text(doc.get("name")) or not isinstance(doc.get("packages"), list)
+    ):
+        raise ValueError("expected a Syft SPDX 2.3 document")
+    roots = []
+    for package in doc["packages"]:
+        if not isinstance(package, dict) or not has_text(package.get("name")) or not has_text(package.get("SPDXID")):
+            raise ValueError("invalid SPDX package")
+        if package.get("primaryPackagePurpose") == "CONTAINER":
+            roots.append(package)
+    if len(roots) != 1:
+        raise ValueError("expected one container package in SPDX")
+    checksums = [c["checksumValue"] for c in roots[0].get("checksums", []) if c["algorithm"] == "SHA256"]
+    if (
+        len(checksums) != 1 or not isinstance(checksums[0], str)
+        or f"sha256:{checksums[0]}" not in {digest, *children.values()}
+    ):
+        raise ValueError("SPDX container checksum does not match the published image")
+    return sha256_bytes(raw), f"sha256:{checksums[0]}"
+
+
+def container_spdx_sha256(path: Path, metrics: Dict[str, Any]) -> str:
+    """Verify the attestation target before accepting or packaging an existing measurement."""
+    checksum, subject = container_spdx_identity(path, metrics)
+    if metrics.get("spdx_subject_digest") != subject:
+        raise ValueError("SPDX subject differs from its recorded attestation target")
+    return checksum
 
 
 def canonical_json_bytes(obj: Any) -> bytes:
@@ -189,20 +271,22 @@ def run_cmd(
     cwd: Optional[Path] = None,
     env: Optional[Dict[str, str]] = None,
     timeout: Optional[int] = None,
+    combine_output: bool = False,
 ) -> Tuple[int, str, str, float]:
     t0 = time.perf_counter()
     proc = subprocess.run(
         list(cmd),
         cwd=str(cwd) if cwd else None,
         env=env,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT if combine_output else subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-    return proc.returncode, proc.stdout, proc.stderr, elapsed_ms
+    return proc.returncode, proc.stdout, proc.stderr or "", elapsed_ms
 
 
 def pick_free_ports(count: int = 2) -> List[int]:
@@ -278,7 +362,9 @@ def parse_cargo_test_output(output: str) -> Dict[str, Any]:
     total_filtered_out = 0
 
     for raw_line in output.splitlines():
-        line = raw_line.rstrip("\r")
+        # Cargo can decorate headers even in captured output. Normalize only
+        # styling, leaving the full target and result patterns mandatory.
+        line = CARGO_STYLE_RE.sub("", raw_line)
         hm = CARGO_TEST_HEADER_RE.match(line)
         if hm:
             current_target = (hm.group(1) or f"doc-tests {hm.group(2)}").strip()
@@ -689,6 +775,8 @@ def compute_manifest_fingerprint(manifest: Dict[str, Any]) -> str:
             for s in sorted(manifest.get("suites", []), key=lambda x: str(x.get("suite", "")))
         ],
     }
+    if "local_checkout" in manifest:
+        payload["local_checkout"] = manifest["local_checkout"]
     return sha256_bytes(canonical_json_bytes(payload))
 
 

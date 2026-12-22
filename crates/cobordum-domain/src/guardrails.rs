@@ -79,6 +79,51 @@ impl Default for GuardrailPolicy {
     }
 }
 
+impl GuardrailPolicy {
+    pub fn restricts_web_domains(&self) -> bool {
+        self.enabled && !(self.allowed_domains.is_empty() && self.blocked_domains.is_empty())
+    }
+
+    /// Apply the same suffix rules before the first fetch and before every
+    /// redirect. An absolute DNS name ending in a dot names the same host.
+    pub fn web_domain_violation(&self, url: &url::Url) -> Option<GuardrailViolation> {
+        if !self.restricts_web_domains() {
+            return None;
+        }
+        let host = url
+            .host_str()
+            .unwrap_or("")
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let matches = |entry: &String| {
+            let domain = entry.trim().trim_end_matches('.').to_ascii_lowercase();
+            !domain.is_empty() && (host == domain || host.ends_with(&format!(".{domain}")))
+        };
+        let (rule_id, description) = if self.blocked_domains.iter().any(matches) {
+            (
+                "domain.blocklist",
+                format!("domain '{host}' is blocked by policy"),
+            )
+        } else if host.is_empty()
+            || (!self.allowed_domains.is_empty() && !self.allowed_domains.iter().any(matches))
+        {
+            (
+                "domain.not_in_allowlist",
+                format!("domain '{host}' is not in allowed_domains policy"),
+            )
+        } else {
+            return None;
+        };
+        Some(GuardrailViolation {
+            rule_id: rule_id.to_owned(),
+            category: GuardrailCategory::DomainPolicy,
+            action: GuardrailAction::Block,
+            description,
+            matched_excerpt: Some(host),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardrailEvaluation {
     pub allowed: bool,
@@ -327,40 +372,13 @@ pub fn evaluate_tool_execution_guardrails(
         }
     }
 
-    // Domain allowlist / blocklist for web_fetch
     if tool_name == "web_fetch"
         && let Some(raw_url) = arguments.get("url").and_then(serde_json::Value::as_str)
         && let Ok(parsed) = url::Url::parse(raw_url)
-        && let Some(host) = parsed.host_str()
+        && let Some(violation) = policy.web_domain_violation(&parsed)
     {
-        let host_lower = host.to_ascii_lowercase();
-        if policy.blocked_domains.iter().any(|d| {
-            host_lower == d.to_ascii_lowercase()
-                || host_lower.ends_with(&format!(".{}", d.to_ascii_lowercase()))
-        }) {
-            eval.violations.push(GuardrailViolation {
-                rule_id: "domain.blocklist".to_owned(),
-                category: GuardrailCategory::DomainPolicy,
-                action: GuardrailAction::Block,
-                description: format!("domain '{host}' is blocked by policy"),
-                matched_excerpt: Some(host.to_owned()),
-            });
-            eval.allowed = false;
-        } else if !policy.allowed_domains.is_empty()
-            && !policy.allowed_domains.iter().any(|d| {
-                host_lower == d.to_ascii_lowercase()
-                    || host_lower.ends_with(&format!(".{}", d.to_ascii_lowercase()))
-            })
-        {
-            eval.violations.push(GuardrailViolation {
-                rule_id: "domain.not_in_allowlist".to_owned(),
-                category: GuardrailCategory::DomainPolicy,
-                action: GuardrailAction::Block,
-                description: format!("domain '{host}' is not in allowed_domains policy"),
-                matched_excerpt: Some(host.to_owned()),
-            });
-            eval.allowed = false;
-        }
+        eval.allowed = false;
+        eval.violations.push(violation);
     }
 
     eval
@@ -384,6 +402,31 @@ fn apply_action(action: GuardrailAction, eval: &mut GuardrailEvaluation) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_domains_use_label_boundaries_and_blocklist_precedence() {
+        let mut policy = GuardrailPolicy {
+            allowed_domains: vec!["Example.ORG.".to_owned()],
+            blocked_domains: vec!["internal.example.org".to_owned()],
+            ..Default::default()
+        };
+        let violation = |p: &GuardrailPolicy, url: &str| {
+            p.web_domain_violation(&url::Url::parse(url).unwrap())
+                .map(|v| v.rule_id)
+        };
+        assert_eq!(violation(&policy, "https://sub.example.org/"), None);
+        assert_eq!(violation(&policy, "https://example.org./"), None);
+        assert_eq!(
+            violation(&policy, "https://notexample.org/").as_deref(),
+            Some("domain.not_in_allowlist")
+        );
+        assert_eq!(
+            violation(&policy, "https://test.internal.example.org./").as_deref(),
+            Some("domain.blocklist")
+        );
+        policy.enabled = false;
+        assert_eq!(violation(&policy, "https://internal.example.org/"), None);
+    }
 
     #[test]
     fn redacts_secrets_and_flags_prompt_injection() {

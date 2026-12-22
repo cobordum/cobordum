@@ -19,7 +19,7 @@
 ;          relative to the initial generation-0 config.
 ;   (7c) Eval-Gate No Regression & Zero Contract Violations:
 ;        - decide_generation_promotion NEVER promotes (Promoted or
-;          ConvergedTargetReached) a candidate with candidate_score < base_score
+;          ConvergedTargetReached) a candidate with candidate_score <= base_score
 ;          OR contract_violations > 0.
 ;   (7d) Recursive Learning Strict Termination:
 ;        - For any valid RecursiveLearningPolicy (1 <= max_recursion_depth <= 5),
@@ -204,7 +204,8 @@
 (declare-fun cand_store_access (StoreId) MemoryStoreAccess)
 (declare-fun cand_has_mcp (McpServerId) Bool)
 
-; Exact acceptance conditions of verify_no_permission_weakening(base, cand)
+; Necessary acceptance conditions of verify_no_permission_weakening(base, cand).
+; Ignoring exact equality of other capabilities over-approximates accepted candidates.
 (assert (forall ((t ToolId))
   (=> (cand_has_tool t) (base_has_tool t))))
 
@@ -353,11 +354,11 @@
      (contract_violations Int)) GenerationOutcome
   (ite (> contract_violations 0)
        GoRolledBack
-  (ite (and (>= cand_score target_score) (>= cand_score base_score))
+  (ite (and (>= cand_score target_score) (> cand_score base_score))
        GoConvergedTargetReached
   (ite (< (- cand_score base_score) 0)
        GoRolledBack
-  (ite (< (- cand_score base_score) min_delta)
+  (ite (or (= cand_score base_score) (< (- cand_score base_score) min_delta))
        GoConvergedNoMarginalGain
        GoPromoted))))
 )
@@ -374,10 +375,10 @@
 ; =============================================================================
 ; THEOREM 7c: Eval-Gate No Regression & Zero Contract Violations
 ; decide_generation_promotion NEVER promotes a candidate (neither GoPromoted
-; nor GoConvergedTargetReached) when candidate_score < base_score OR when
+; nor GoConvergedTargetReached) when candidate_score <= base_score OR when
 ; contract_violations > 0.
 ; =============================================================================
-(echo "THEOREM 7c_eval_gate_no_regression: Eval-gate never promotes a candidate with score regression or any contract violation")
+(echo "THEOREM 7c_eval_gate_no_regression: Eval-gate never promotes a candidate without a strict gain or with any contract violation")
 (push)
 (declare-const max_depth Int)
 (declare-const min_delta Int)
@@ -395,9 +396,9 @@
            (decide_generation_promotion
              target_score min_delta base_score cand_score contract_violations)))
 
-; Negated safety: promoted despite regression or contract violation
+; Negated safety: promoted without a strict gain or despite a contract violation
 (assert (outcome_promotes outcome))
-(assert (or (< cand_score base_score)
+(assert (or (<= cand_score base_score)
             (> contract_violations 0)))
 (check-sat)
 (pop)

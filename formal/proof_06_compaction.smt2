@@ -1,230 +1,147 @@
-; =============================================================================
-; Proof 06: Cobordum Context Compaction Boundary Planner
-; =============================================================================
-; Verifies:
-;   (6a) Cumulative Continuity: start == prior_summarized_through + 1, and
-;        consecutive compaction plans have zero gaps and zero overlaps.
-;   (6b) Verbatim Opening Protection: When opening_requires_verbatim = true,
-;        no valid compaction plan summarizes opening_seq (end < opening_seq),
-;        including after atomic-group boundary snapping.
-;   (6c) Atomic Group Preservation:
-;        - Single atomic (tool_call, tool_result) group is never split:
-;          !(atomic_group_start <= end < atomic_group_end).
-;        - Universal disjoint-groups theorem: for ANY collection of pairwise
-;          disjoint atomic (tool_call, tool_result) groups, snapping `end`
-;          back before a straddled group never splits ANY group in the trace
-;          and preserves verbatim opening protection.
-; =============================================================================
-
+; Proof 06. compaction.rs::plan_compaction and validate_compaction_plan.
+; A group [lo, hi] is a closed interval. A cut AFTER lo through hi-1
+; separates its endpoints. This applies to the prior cut as well as the new
+; one. Callers must supply the intervals to protect, including open calls.
 (set-logic ALL)
+(define-fun max-seq () Int 9223372036854775807)
+(define-fun max-tokens () Int 18446744073709551615)
+(declare-datatype Group ((Interval (lo Int) (hi Int))))
+(declare-datatype Scope ((Window (prior Int) (opening Int) (verbatim Bool) (focus Group))))
+(define-fun splits ((g Group) (cut Int)) Bool (<= (lo g) cut (- (hi g) 1)))
+(define-fun prior-ok ((p Int) (g Group)) Bool
+  (and (<= 0 p) (< p max-seq) (<= (lo g) (hi g)) (not (splits g p))))
+(define-fun start ((s Scope)) Int (+ (prior s) 1))
+(define-fun valid ((s Scope) (first Int) (last Int)) Bool
+  (and (prior-ok (prior s) (focus s))
+       (= first (start s)) (<= first last max-seq)
+       (=> (verbatim s) (< last (opening s)))
+       (not (splits (focus s) last))))
 
-; -----------------------------------------------------------------------------
-; 1. Compaction Boundary Planner Specification (Single Atomic Group)
-; -----------------------------------------------------------------------------
-(define-fun min_int ((a Int) (b Int)) Int
-  (ite (<= a b) a b)
-)
+; Pick one arbitrary group as focus. blocked means some OTHER group would
+; be split. For an empty list use [0,0], which never blocks any boundary.
+; The proof permits blocked to vary freely per event, so it also covers
+; shared starts, overlaps, nesting, and groups ending at i64::MAX.
+(declare-datatype Best ((NoneYet) (Pick (last-seq Int) (distance Int))))
+(define-fun gap ((count Int) (target Int)) Int
+  (ite (< count target) (- target count) (- count target)))
+(define-fun consider ((s Scope) (old Best) (event Int) (safe Bool) (blocked Bool)
+                      (cumulative Int) (target Int)) Best
+  (let ((d (gap cumulative target)))
+    (ite (and (>= event (start s)) safe
+              (not (and (verbatim s) (>= event (opening s))))
+              (not (splits (focus s) event)) (not blocked)
+              (or (= old NoneYet) (< d (distance old))))
+         (Pick event d) old)))
+(define-fun invariant ((s Scope) (best Best)) Bool
+  (or (= best NoneYet)
+      (and (valid s (start s) (last-seq best)) (<= 0 (distance best) max-tokens))))
 
-; Step 1: Compute start boundary from prior_summarized_through
-(define-fun plan_start ((prior_summarized_through Int)) Int
-  (+ prior_summarized_through 1)
-)
+; Finite adapter for the Rust probe. Three events, two groups, any flags
+; and costs. -1 denotes rejection. Only unsummarized costs enter the checked
+; total. Unsafe events still contribute tokens to the prefix distance.
+(define-fun plan-three ((s Scope) (other Group)
+                        (a Int) (b Int) (c Int) (sa Bool) (sb Bool) (sc Bool)
+                        (retain Int)) Int
+  (let ((x (ite (<= (start s) 1) a 0)))
+  (let ((y (+ x (ite (<= (start s) 2) b 0))))
+  (let ((z (+ y (ite (<= (start s) 3) c 0))))
+  (let ((target (ite (> z retain) (- z retain) 0)))
+  (let ((one (consider s NoneYet 1 sa (splits other 1) x target)))
+  (let ((two (consider s one 2 sb (splits other 2) y target)))
+  (let ((best (consider s two 3 sc (splits other 3) z target)))
+    (ite (and (prior-ok (prior s) (focus s)) (prior-ok (prior s) other)
+              (<= z max-tokens) (distinct best NoneYet))
+         (last-seq best) (- 1))))))))))
 
-; Step 2: Apply verbatim opening cap to raw target end
-(define-fun apply_opening_cap
-    ((raw_end Int) (opening_seq Int) (opening_requires_verbatim Bool)) Int
-  (ite opening_requires_verbatim
-       (min_int raw_end (- opening_seq 1))
-       raw_end)
-)
-
-; Predicate: does candidate `end` split atomic group [g_start, g_end]?
-; A split occurs iff g_start <= end < g_end (group starts inside summarized prefix
-; but finishes outside it).
-(define-fun splits_group ((end_seq Int) (g_start Int) (g_end Int)) Bool
-  (and (<= g_start end_seq) (< end_seq g_end))
-)
-
-; Step 3: Snap end boundary backward to g_start - 1 if it would split [g_start, g_end]
-(define-fun apply_atomic_snap ((capped_end Int) (g_start Int) (g_end Int)) Int
-  (ite (splits_group capped_end g_start g_end)
-       (- g_start 1)
-       capped_end)
-)
-
-; Complete single-group boundary planner relation
-(define-fun valid_compaction_plan
-    ((prior_summarized_through Int)
-     (raw_end Int)
-     (latest_seq Int)
-     (opening_seq Int)
-     (opening_requires_verbatim Bool)
-     (atomic_group_start Int)
-     (atomic_group_end Int)
-     (start_seq Int)
-     (end_seq Int)) Bool
-  (and
-    (>= prior_summarized_through 0)
-    (<= raw_end latest_seq)
-    (< atomic_group_start atomic_group_end)
-    (= start_seq (plan_start prior_summarized_through))
-    (= end_seq
-       (apply_atomic_snap
-         (apply_opening_cap raw_end opening_seq opening_requires_verbatim)
-         atomic_group_start
-         atomic_group_end))
-    ; A compaction plan is emitted only when the resulting span is non-empty
-    (<= start_seq end_seq)
-  )
-)
-
-; =============================================================================
-; THEOREM 6a-1: Cumulative Continuity (Single Plan)
-; Every valid compaction plan strictly satisfies start == prior_summarized_through + 1.
-; =============================================================================
-(echo "THEOREM 6a_cumulative_continuity: Every valid compaction plan satisfies start == prior_summarized_through + 1")
+(echo "THEOREM 6a_cumulative_continuity: Every valid plan starts at the next representable sequence and advances")
 (push)
-(declare-const prior Int)
-(declare-const raw_end Int)
-(declare-const latest_seq Int)
-(declare-const opening_seq Int)
-(declare-const opening_verbatim Bool)
-(declare-const g_start Int)
-(declare-const g_end Int)
-(declare-const start_seq Int)
-(declare-const end_seq Int)
-(assert (valid_compaction_plan
-          prior raw_end latest_seq opening_seq opening_verbatim
-          g_start g_end start_seq end_seq))
-; Negated continuity: start != prior + 1 or end < start
-(assert (or (not (= start_seq (+ prior 1)))
-            (< end_seq start_seq)))
+(declare-const s Scope)
+(declare-const first Int)
+(declare-const last Int)
+(assert (valid s first last))
+(assert (or (distinct first (+ (prior s) 1))
+            (not (<= 1 first last max-seq))
+            (<= last (prior s))))
 (check-sat)
 (pop)
 
-; =============================================================================
-; THEOREM 6a-2: Consecutive Compaction Zero-Gap & Zero-Overlap
-; When compaction plan 2 runs after plan 1 (with prior_2 = end_1), plan 2
-; begins immediately after plan 1 with zero gap and zero overlap, and strictly
-; advances the summarized watermark (end_2 > end_1).
-; =============================================================================
-(echo "THEOREM 6a_consecutive_no_gap_no_overlap: Consecutive compaction plans have zero gap, zero overlap, and strictly advance")
+(echo "THEOREM 6a_consecutive_no_gap_no_overlap: Consecutive plans neither skip, repeat nor wrap a sequence")
 (push)
-(declare-const prior1 Int)
-(declare-const raw1 Int) (declare-const latest1 Int)
-(declare-const open1 Int) (declare-const verb1 Bool)
-(declare-const gs1 Int) (declare-const ge1 Int)
-(declare-const start1 Int) (declare-const end1 Int)
-
-(declare-const raw2 Int) (declare-const latest2 Int)
-(declare-const open2 Int) (declare-const verb2 Bool)
-(declare-const gs2 Int) (declare-const ge2 Int)
-(declare-const start2 Int) (declare-const end2 Int)
-
-(assert (valid_compaction_plan prior1 raw1 latest1 open1 verb1 gs1 ge1 start1 end1))
-(assert (valid_compaction_plan end1 raw2 latest2 open2 verb2 gs2 ge2 start2 end2))
-
-; Negated continuity across rounds: gap, overlap, or non-advancing watermark
-(assert (or (not (= start2 (+ end1 1)))
-            (<= start2 end1)
-            (<= end2 end1)))
+(declare-const a Scope)
+(declare-const b Scope)
+(declare-const x Int)
+(declare-const y Int)
+(declare-const z Int)
+(declare-const w Int)
+(assert (valid a x y))
+(assert (= (prior b) y))
+(assert (valid b z w))
+(assert (or (distinct z (+ y 1)) (<= z y) (<= w y) (>= y max-seq)))
 (check-sat)
 (pop)
 
-; =============================================================================
-; THEOREM 6b: Verbatim Opening Protection
-; When opening_requires_verbatim = true, no valid compaction plan summarizes
-; opening_seq (end < opening_seq always holds, even after atomic snapping).
-; =============================================================================
-(echo "THEOREM 6b_verbatim_opening_protection: When opening_requires_verbatim=true, end < opening_seq always holds")
+(echo "THEOREM 6b_verbatim_opening_protection: Scanning any event preserves the protected opening cutoff")
 (push)
-(declare-const prior Int)
-(declare-const raw_end Int)
-(declare-const latest_seq Int)
-(declare-const opening_seq Int)
-(declare-const g_start Int)
-(declare-const g_end Int)
-(declare-const start_seq Int)
-(declare-const end_seq Int)
-(assert (valid_compaction_plan
-          prior raw_end latest_seq opening_seq true
-          g_start g_end start_seq end_seq))
-; Negated verbatim protection: plan reaches or passes opening_seq
-(assert (>= end_seq opening_seq))
+(declare-const s Scope)
+(declare-const old Best)
+(declare-const next Best)
+(declare-const event Int)
+(declare-const safe Bool)
+(declare-const blocked Bool)
+(declare-const cumulative Int)
+(declare-const target Int)
+(assert (verbatim s))
+(assert (or (= old NoneYet) (< (last-seq old) (opening s))))
+(assert (= next (consider s old event safe blocked cumulative target)))
+(assert (and (distinct next NoneYet) (>= (last-seq next) (opening s))))
 (check-sat)
 (pop)
 
-; =============================================================================
-; THEOREM 6c-1: Atomic Group Preservation (Single Group)
-; No valid compaction plan splits an atomic (tool_call, tool_result) group:
-; !(atomic_group_start <= end < atomic_group_end).
-; =============================================================================
-(echo "THEOREM 6c_atomic_group_single: No valid compaction plan splits an atomic (tool_call, tool_result) group")
+(echo "THEOREM 6c_atomic_group_single: Neither edge of an accepted interval may split an atomic group")
 (push)
-(declare-const prior Int)
-(declare-const raw_end Int)
-(declare-const latest_seq Int)
-(declare-const opening_seq Int)
-(declare-const opening_verbatim Bool)
-(declare-const atomic_group_start Int)
-(declare-const atomic_group_end Int)
-(declare-const start_seq Int)
-(declare-const end_seq Int)
-(assert (valid_compaction_plan
-          prior raw_end latest_seq opening_seq opening_verbatim
-          atomic_group_start atomic_group_end start_seq end_seq))
-; Negated atomic preservation: end falls strictly inside [atomic_group_start, atomic_group_end)
-(assert (splits_group end_seq atomic_group_start atomic_group_end))
+(declare-const s Scope)
+(declare-const first Int)
+(declare-const last Int)
+(assert (valid s first last))
+(assert (or (and (< (lo (focus s)) first) (<= first (hi (focus s))))
+            (and (<= (lo (focus s)) last) (< last (hi (focus s))))))
 (check-sat)
 (pop)
 
-; =============================================================================
-; THEOREM 6c-2: Universal Disjoint Atomic Groups Preservation
-; For ANY collection of pairwise disjoint atomic (tool_call, tool_result) groups,
-; if the planner snaps `end` back before whichever group straddles `capped_end`
-; (or keeps `capped_end` if none straddles), then NO group in the entire trace
-; is split AND verbatim opening protection is preserved!
-; =============================================================================
-(echo "THEOREM 6c_atomic_groups_universal_disjoint: Snapping before a straddled group preserves ALL disjoint atomic groups and verbatim opening")
+; Historical ID retained. No disjointness hypothesis is needed. This is a
+; base case and inductive step for each focus interval, for arbitrary-length
+; scans. Any accepted prefix total is at most the checked u64 grand total.
+; The chosen member minimizes distance, breaking ties in input order.
+(echo "THEOREM 6c_atomic_groups_universal_disjoint: Every scan step preserves all groups and keeps the first nearest safe prefix")
 (push)
-(declare-sort GroupId 0)
-(declare-fun grp_start (GroupId) Int)
-(declare-fun grp_end (GroupId) Int)
-
-; Well-formedness: every atomic group spans at least 2 messages (call -> result)
-(assert (forall ((g GroupId)) (< (grp_start g) (grp_end g))))
-
-; Pairwise disjointness of atomic tool batches
-(assert (forall ((g1 GroupId) (g2 GroupId))
-  (=> (not (= g1 g2))
-      (or (< (grp_end g1) (grp_start g2))
-          (< (grp_end g2) (grp_start g1))))))
-
-(declare-const raw_end Int)
-(declare-const opening_seq Int)
-(declare-const opening_verbatim Bool)
-(declare-const capped_end Int)
-(declare-const final_end Int)
-
-(assert (= capped_end (apply_opening_cap raw_end opening_seq opening_verbatim)))
-
-; Multi-group planner snapping rule:
-; Either some group g_hit straddles capped_end and final_end snaps to grp_start(g_hit) - 1,
-; OR no group straddles capped_end and final_end = capped_end.
-(assert (or
-  (exists ((g_hit GroupId))
-    (and (splits_group capped_end (grp_start g_hit) (grp_end g_hit))
-         (= final_end (- (grp_start g_hit) 1))))
-  (and (forall ((g GroupId)) (not (splits_group capped_end (grp_start g) (grp_end g))))
-       (= final_end capped_end))
-))
-
-; Negated universal safety:
-; Either SOME group g_bad is split by final_end, OR verbatim opening protection is violated
-(declare-const g_bad GroupId)
-(assert (or
-  (splits_group final_end (grp_start g_bad) (grp_end g_bad))
-  (and opening_verbatim (>= final_end opening_seq))
-))
+(declare-const s Scope)
+(declare-const old Best)
+(declare-const next Best)
+(declare-const event Int)
+(declare-const safe Bool)
+(declare-const blocked Bool)
+(declare-const previous Int)
+(declare-const added Int)
+(declare-const total Int)
+(declare-const target Int)
+(define-fun cumulative () Int (+ previous added))
+(define-fun cost () Int (abs (- cumulative target)))
+(define-fun admissible () Bool
+  (and safe (not blocked) (valid s (start s) event)))
+(assert (prior-ok (prior s) (focus s)))
+(assert (<= event max-seq))
+(assert (and (<= 0 previous) (<= 0 added) (<= cumulative total max-tokens) (<= 0 target total)))
+(assert (invariant s old))
+(assert (= next (consider s old event safe blocked cumulative target)))
+(assert (or (not (invariant s NoneYet))
+            (not (invariant s next))
+            (and (not admissible) (distinct next old))
+            (and admissible
+                 (or (= next NoneYet)
+                     (> (distance next) cost)
+                     (and (distinct old NoneYet)
+                          (or (> (distance next) (distance old))
+                              (and (= (distance old) cost) (distinct next old))))
+                     (and (distinct next old) (distinct next (Pick event cost)))))))
 (check-sat)
 (pop)

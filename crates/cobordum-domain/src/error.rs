@@ -15,6 +15,8 @@ pub enum ErrorCode {
     NotFound,
     PathNotFound,
     Conflict,
+    PendingWork,
+    NotWakeCapable,
     AgentBacklogFull,
     FileContentConflict,
     FileReadOnly,
@@ -47,6 +49,8 @@ impl ErrorCode {
             Self::Forbidden | Self::CsrfCheckFailed | Self::ContractViolation => 403,
             Self::NotFound | Self::PathNotFound => 404,
             Self::Conflict
+            | Self::PendingWork
+            | Self::NotWakeCapable
             | Self::AgentBacklogFull
             | Self::FileContentConflict
             | Self::FileReadOnly
@@ -84,6 +88,9 @@ pub struct DomainError {
     pub issues: Vec<ValidationIssue>,
     pub current_digest: Option<String>,
     pub retry_after_seconds: Option<u64>,
+    /// A retryable upstream failure was positively identified by the adapter.
+    /// A protocol error or a truncated stream may already have incurred work.
+    pub transient: bool,
 }
 
 impl DomainError {
@@ -94,6 +101,7 @@ impl DomainError {
             issues: Vec::new(),
             current_digest: None,
             retry_after_seconds: None,
+            transient: code == ErrorCode::RateLimited,
         }
     }
 

@@ -50,6 +50,31 @@ impl ContractBrokerService {
         turn_tool_calls_so_far: u32,
         consecutive_tool_errors: u32,
     ) -> DomainResult<BrokerDecision> {
+        self.evaluate_and_report_grant(
+            contract,
+            intent,
+            permission_mode,
+            human_approved,
+            turn_tool_calls_so_far,
+            consecutive_tool_errors,
+            &mut Vec::new(),
+        )
+        .await
+    }
+
+    /// Keep evaluation evidence and the broker verdict tied to the same
+    /// guardrail evaluation, including blocked requests and audit-only rules.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn evaluate_and_report_grant(
+        &self,
+        contract: &SandboxContract,
+        intent: &ExecutionIntent,
+        permission_mode: ToolPermissionMode,
+        human_approved: bool,
+        turn_tool_calls_so_far: u32,
+        consecutive_tool_errors: u32,
+        triggered_guardrails: &mut Vec<String>,
+    ) -> DomainResult<BrokerDecision> {
         // 1. Evaluate Guardrails (dangerous commands, loop breakers, domain policies)
         let gr = evaluate_tool_execution_guardrails(
             &self.deps.config.default_guardrails,
@@ -60,6 +85,7 @@ impl ContractBrokerService {
             intent.taint,
         );
         for v in &gr.violations {
+            triggered_guardrails.push(v.rule_id.clone());
             let cat = serde_json::to_string(&v.category)
                 .unwrap_or_default()
                 .trim_matches('"')
@@ -99,7 +125,14 @@ impl ContractBrokerService {
                 .await;
             return Ok(BrokerDecision::Denied { reason });
         }
-        if gr.require_approval && !human_approved {
+        // A guardrail may strengthen an allow decision. A denied call
+        // must never leave the worker waiting for an unusable approval.
+        let now = self.deps.clock.now();
+        let verdict = evaluate_contract(contract, intent, permission_mode, human_approved, now);
+        if gr.require_approval
+            && !human_approved
+            && !matches!(verdict, ContractVerdict::Deny { .. })
+        {
             let reason = gr
                 .violations
                 .iter()
@@ -128,10 +161,6 @@ impl ContractBrokerService {
                 .await;
             return Ok(BrokerDecision::RequireHumanApproval { reason });
         }
-
-        // 2. Evaluate SandboxContract + Permission Lattice + Taint Containment
-        let now = self.deps.clock.now();
-        let verdict = evaluate_contract(contract, intent, permission_mode, human_approved, now);
 
         match verdict {
             ContractVerdict::Allow {
@@ -255,30 +284,71 @@ impl ContractBrokerService {
         artifact_ids: Vec<cobordum_domain::public_id::PublicId>,
         duration_ms: u64,
     ) -> DomainResult<ExecutionResultReceipt> {
-        let (redacted, mut redacted_secret_count) =
-            redact_exec_secrets(raw_output, &contract.exec_only_secret_redactions);
-        let redacted_structured = structured_data.map(|v| {
-            let (rv, cnt) = redact_json_secrets(v, &contract.exec_only_secret_redactions);
-            redacted_secret_count += cnt;
-            rv
-        });
-        let truncated = redacted.len() > contract.max_result_bytes;
-        let bounded: String = if truncated {
-            let mut end = contract.max_result_bytes.min(redacted.len());
-            while end > 0 && !redacted.is_char_boundary(end) {
-                end -= 1;
-            }
-            redacted[..end].to_owned()
-        } else {
-            redacted
-        };
+        let (text, structured, removed) =
+            Self::redact_output(contract, raw_output, structured_data);
+        self.seal_redacted_receipt(
+            contract,
+            grant,
+            succeeded,
+            text,
+            structured,
+            artifact_ids,
+            duration_ms,
+            removed,
+            false,
+        )
+    }
 
+    /// The runtime needs the full redacted result before deciding what can
+    /// be persisted in an artifact. Never truncate before these checks.
+    pub(crate) fn redact_output(
+        contract: &SandboxContract,
+        raw_output: &str,
+        structured_data: Option<serde_json::Value>,
+    ) -> (String, Option<serde_json::Value>, usize) {
+        let (redacted, mut removed) =
+            redact_exec_secrets(raw_output, &contract.exec_only_secret_redactions);
+        let structured = structured_data.map(|value| {
+            let (value, n) = redact_json_secrets(value, &contract.exec_only_secret_redactions);
+            removed += n;
+            value
+        });
+        (redacted, structured, removed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn seal_redacted_receipt(
+        &self,
+        contract: &SandboxContract,
+        grant: &ExecutionGrant,
+        succeeded: bool,
+        mut output_text: String,
+        mut structured_data: Option<serde_json::Value>,
+        artifact_ids: Vec<cobordum_domain::public_id::PublicId>,
+        duration_ms: u64,
+        redacted_secret_count: usize,
+        mut truncated: bool,
+    ) -> DomainResult<ExecutionResultReceipt> {
+        // This last check also protects direct users of seal_execution_receipt.
+        // Count both representations against the same contract budget.
+        let limit = contract.max_result_bytes;
+        if output_text.len() > limit {
+            output_text.truncate(output_text.floor_char_boundary(limit));
+            truncated = true;
+        }
+        if structured_data
+            .as_ref()
+            .is_some_and(|v| v.to_string().len() > limit - output_text.len())
+        {
+            structured_data = None;
+            truncated = true;
+        }
         let mut receipt = ExecutionResultReceipt {
             grant_id: grant.grant_id,
             tool_call_id: grant.tool_call_id,
             succeeded,
-            output_text: bounded,
-            structured_data: redacted_structured,
+            output_text,
+            structured_data,
             artifact_ids,
             redacted_secret_count,
             truncated,

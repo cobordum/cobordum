@@ -1,5 +1,6 @@
+mod validation;
 use crate::error::{DomainError, DomainResult};
-use crate::permission::{ToolPermission, ToolPermissionMode};
+use crate::permission::ToolPermission;
 use crate::public_id::PublicId;
 use crate::tool_catalog;
 use chrono::{DateTime, Utc};
@@ -30,6 +31,38 @@ pub enum CacheRetention {
 #[serde(deny_unknown_fields)]
 pub struct ModelReasoningConfig {
     pub effort: String,
+}
+
+fn validate_model_settings(
+    provider: Option<&str>,
+    name: Option<&str>,
+    context_window_tokens: Option<u32>,
+    default_max_output_tokens: Option<u32>,
+    reasoning: Option<&ModelReasoningConfig>,
+) -> DomainResult<()> {
+    if let Some(provider) = provider {
+        crate::identity::validate_provider_name(provider)
+            .map_err(|_| DomainError::validation("invalid model.provider_config"))?;
+    }
+    if let Some(name) = name
+        && (name.is_empty() || name != name.trim() || name.chars().any(char::is_control))
+    {
+        return Err(DomainError::validation("invalid model.name"));
+    }
+    if reasoning.is_some_and(|r| r.effort.trim().is_empty()) {
+        return Err(DomainError::validation(
+            "model.reasoning.effort cannot be blank",
+        ));
+    }
+    crate::model_limits::ModelLimits {
+        context_window_tokens,
+        options: crate::model_limits::ModelOptions {
+            default_max_output_tokens,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+    .validate()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,12 +142,43 @@ pub struct ToolConfigEntry {
 #[serde(deny_unknown_fields)]
 pub struct McpAuthConfig {
     #[serde(rename = "type")]
-    pub auth_type: String, // bearer | oauth | sigv4
+    pub auth_type: String, // bearer | oauth
     pub secret_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
+}
+
+impl McpAuthConfig {
+    pub fn credential_kind(&self) -> DomainResult<crate::secret::SecretKind> {
+        use crate::secret::SecretKind;
+        let kind = match self.auth_type.as_str() {
+            "bearer" => SecretKind::Generic,
+            "oauth" => SecretKind::OauthTokenSet,
+            "sigv4" => return Err(DomainError::validation("MCP SigV4 signing is unsupported")),
+            _ => {
+                return Err(DomainError::validation(
+                    "MCP auth type must be bearer or oauth",
+                ));
+            }
+        };
+        if self.region.is_some() || self.service.is_some() {
+            return Err(DomainError::validation(
+                "MCP bearer and OAuth auth do not accept service or region",
+            ));
+        }
+        // Keep support for existing project secret names, but never reinterpret
+        // a malformed secret ID as a name.
+        if self.secret_id.trim().is_empty()
+            || self.secret_id != self.secret_id.trim()
+            || (self.secret_id.starts_with("sec_")
+                && PublicId::parse(crate::public_id::IdKind::Secret, &self.secret_id).is_err())
+        {
+            return Err(DomainError::validation("invalid MCP secret reference"));
+        }
+        Ok(kind)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,8 +188,8 @@ pub struct McpToolOverride {
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<ToolPermission>,
-    #[serde(default)]
-    pub deferred: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_mode: Option<bool>,
 }
@@ -146,6 +210,68 @@ pub struct McpServerConfig {
     pub code_mode: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tools: BTreeMap<String, McpToolOverride>,
+}
+
+impl McpServerConfig {
+    fn validate(&self, key: &str) -> DomainResult<()> {
+        // The server component must not contain the "__" dispatch separator.
+        use validation::valid_name;
+        if !valid_name(key, 32, false) {
+            return Err(DomainError::validation("invalid MCP server key"));
+        }
+        if self.url.len() > 2048
+            || !url::Url::parse(&self.url).is_ok_and(|url| {
+                matches!(url.scheme(), "https" | "http")
+                    && url.has_host()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.fragment().is_none()
+                    && url.port() != Some(0)
+            })
+        {
+            return Err(DomainError::validation("invalid MCP server URL"));
+        }
+        if let Some(auth) = &self.auth {
+            auth.credential_kind()?;
+        }
+        if let Some(permission) = &self.permission {
+            permission.validate("mcp")?;
+        }
+        for (name, entry) in &self.tools {
+            if !valid_name(name, 64, true) {
+                return Err(DomainError::validation("invalid MCP tool name"));
+            }
+            if let Some(permission) = &entry.permission {
+                permission.validate("mcp")?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn tool_enabled(&self, name: &str) -> bool {
+        self.tools
+            .get(name)
+            .and_then(|tool| tool.enabled)
+            .or(self.default_enabled)
+            .unwrap_or(true)
+    }
+
+    pub fn tool_deferred(&self, name: &str) -> bool {
+        self.tools
+            .get(name)
+            .and_then(|tool| tool.deferred)
+            .unwrap_or(self.deferred)
+    }
+
+    /// Check the inherited setting and all explicit overrides before
+    /// deciding whether server discovery or tool_search is necessary.
+    pub fn has_enabled_tools(&self, deferred: bool) -> bool {
+        (self.default_enabled.unwrap_or(true) && self.deferred == deferred)
+            || self
+                .tools
+                .keys()
+                .any(|name| self.tool_enabled(name) && self.tool_deferred(name) == deferred)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,6 +411,9 @@ pub struct AgentConfigRecord {
     pub id: PublicId,
     pub org_id: PublicId,
     pub project_id: PublicId,
+    /// Stable binding through configured-model renames. Legacy and unmanaged configs omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_model_id: Option<PublicId>,
     pub source: String,
     pub source_format: ConfigSourceFormat,
     pub effective_definition_hash: String,
@@ -309,7 +438,17 @@ pub fn compile_agent_config(
 /// Validates an already-deserialized `AgentConfigDefinition`, injects Cobordum's implicit default tools,
 /// and computes the canonical SHA-256 effective definition hash.
 pub fn compile_agent_config_definition(
+    def: AgentConfigDefinition,
+) -> DomainResult<CompiledAgentConfig> {
+    compile_with_swarm_peers(def, None)
+}
+
+/// During swarm validation sibling profile IDs do not yet exist. Keep the
+/// symbolic keys in the preview only. At launch the service binds them to
+/// this run's preallocated profile IDs and recompiles the concrete config.
+pub(crate) fn compile_with_swarm_peers(
     mut def: AgentConfigDefinition,
+    peers: Option<&[String]>,
 ) -> DomainResult<CompiledAgentConfig> {
     if let Some(v) = &def.version
         && v != "v1"
@@ -322,11 +461,13 @@ pub fn compile_agent_config_definition(
     if def.instruction.is_empty() {
         return Err(DomainError::validation("instruction cannot be empty"));
     }
-    if def.model.provider_config.trim().is_empty() || def.model.name.trim().is_empty() {
-        return Err(DomainError::validation(
-            "model.provider_config and model.name are required",
-        ));
-    }
+    validate_model_settings(
+        Some(&def.model.provider_config),
+        Some(&def.model.name),
+        def.model.context_window_tokens,
+        def.model.default_max_output_tokens,
+        def.model.reasoning.as_ref(),
+    )?;
     if let Some(depth) = def.max_depth
         && !(1..=MAX_SUBAGENT_DEPTH).contains(&depth)
     {
@@ -334,47 +475,24 @@ pub fn compile_agent_config_definition(
             "max_depth must be between 1 and {MAX_SUBAGENT_DEPTH}"
         )));
     }
+    def.validate_references()?;
+    if let Some(keys) = peers {
+        def.agents = Some(PeerAgentsConfig {
+            agent_ids: keys.to_vec(),
+            ..Default::default()
+        });
+    }
     if let Some(subagents) = &def.subagents {
         for (key, sub) in subagents {
-            if key.trim().is_empty() {
-                return Err(DomainError::validation("subagent key cannot be empty"));
-            }
-            match sub.kind.as_str() {
-                "self" => {}
-                "profile" => {
-                    if sub
-                        .profile
-                        .as_deref()
-                        .map(str::trim)
-                        .unwrap_or("")
-                        .is_empty()
-                    {
-                        return Err(DomainError::validation(format!(
-                            "subagent '{key}' of type 'profile' requires a non-empty profile"
-                        )));
-                    }
-                }
-                other => {
-                    return Err(DomainError::validation(format!(
-                        "subagent '{key}' has invalid type '{other}' (expected 'self' or 'profile')"
-                    )));
-                }
-            }
             if let Some(model_override) = &sub.model {
-                if let Some(provider_cfg) = &model_override.provider_config
-                    && provider_cfg.trim().is_empty()
-                {
-                    return Err(DomainError::validation(format!(
-                        "subagent '{key}' model.provider_config override cannot be empty"
-                    )));
-                }
-                if let Some(model_name) = &model_override.name
-                    && model_name.trim().is_empty()
-                {
-                    return Err(DomainError::validation(format!(
-                        "subagent '{key}' model.name override cannot be empty"
-                    )));
-                }
+                validate_model_settings(
+                    model_override.provider_config.as_deref(),
+                    model_override.name.as_deref(),
+                    model_override.context_window_tokens,
+                    model_override.default_max_output_tokens,
+                    model_override.reasoning.as_ref(),
+                )
+                .map_err(|e| DomainError::validation(format!("subagent '{key}': {}", e.message)))?;
             }
         }
     }
@@ -385,103 +503,35 @@ pub fn compile_agent_config_definition(
         ));
     }
 
-    // Validate machine_sources & env var rules (reject COBORDUM_* prefix)
     let mut has_machines = false;
     let mut has_pools = false;
-    if let Some(sources) = &def.machine_sources {
-        for ms in sources {
-            has_machines = true;
-            match (&ms.machine_name, &ms.machine_pool_name) {
-                (Some(_), Some(_)) | (None, None) => {
-                    return Err(DomainError::validation(
-                        "each machine_source must specify exactly one of machine_name or machine_pool_name",
-                    ));
-                }
-                (Some(_), None) => {
-                    if ms.max_machines.is_some()
-                        || ms.initial_num_machines.is_some()
-                        || ms.delete_after_idle_minutes.is_some()
-                        || ms.machine_cpu.is_some()
-                        || ms.machine_memory_mb.is_some()
-                    {
-                        return Err(DomainError::validation(
-                            "pool sizing fields are forbidden on BYO machine_name sources",
-                        ));
-                    }
-                }
-                (None, Some(_)) => {
-                    has_pools = true;
-                    let max_m = ms.max_machines.unwrap_or(1);
-                    let init_m = ms
-                        .initial_num_machines
-                        .unwrap_or(if max_m == 0 { 0 } else { 1 });
-                    if init_m > max_m {
-                        return Err(DomainError::validation(
-                            "initial_num_machines cannot exceed max_machines",
-                        ));
-                    }
-                }
-            }
-            for k in ms.env_overlay.keys().chain(ms.secret_env_overlay.keys()) {
-                validate_env_var_name(k)?;
-            }
+    let mut machine_names = BTreeSet::new();
+    for machine in def.machine_sources.iter_mut().flatten() {
+        machine.validate()?;
+        if !machine_names.insert((
+            machine.machine_name.clone(),
+            machine.machine_pool_name.clone(),
+        )) {
+            return Err(DomainError::validation("duplicate machine source"));
         }
+        has_machines = true;
+        has_pools |= machine.machine_pool_name.is_some();
     }
 
-    // Validate explicit tools & compute effective tool map
     let mut effective_tools = def.tools.clone().unwrap_or_default();
     let mut any_deferred = false;
     for (name, entry) in &effective_tools {
-        if name.starts_with("mcp__") {
-            return Err(DomainError::validation(
-                "tools map cannot contain mcp__ prefixed keys; configure under mcp:",
-            ));
-        }
-        if let Some(perm) = &entry.permission {
-            perm.validate(name)?;
-        }
-        if entry.tool_type == ConfigToolType::Custom {
-            if name == "tool_search" || name == "call_deferred_tool" || name.starts_with("int__") {
-                return Err(DomainError::validation(format!(
-                    "custom tool cannot use reserved name '{name}'"
-                )));
-            }
-            if entry
-                .description
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .is_empty()
-            {
-                return Err(DomainError::validation(format!(
-                    "custom tool '{name}' requires a non-empty description"
-                )));
-            }
-            if entry.input_schema.is_none() {
-                return Err(DomainError::validation(format!(
-                    "custom tool '{name}' requires input_schema"
-                )));
-            }
-        }
-        if entry.enabled.unwrap_or(true) && entry.deferred {
-            if name == "tool_search" {
-                return Err(DomainError::validation("tool_search cannot be deferred"));
-            }
-            any_deferred = true;
-        }
+        entry.validate_declaration(name)?;
+        any_deferred |= entry.enabled.unwrap_or(true) && entry.deferred;
     }
 
     if let Some(mcp_map) = &def.mcp {
-        for srv in mcp_map.values() {
-            if srv.default_enabled.unwrap_or(true) && srv.deferred {
-                any_deferred = true;
-            }
-            for t in srv.tools.values() {
-                if t.enabled.unwrap_or(srv.default_enabled.unwrap_or(true)) && t.deferred {
-                    any_deferred = true;
-                }
-            }
+        for (key, server) in mcp_map {
+            server.validate(key)?;
         }
+        any_deferred |= mcp_map
+            .values()
+            .any(|server| server.has_enabled_tools(true));
     }
 
     // Apply exact Cobordum implicit default tool injection rules (9 rules)
@@ -543,10 +593,7 @@ pub fn compile_agent_config_definition(
             .or_insert_with(|| ToolConfigEntry {
                 tool_type: ConfigToolType::BuiltIn,
                 enabled: Some(true),
-                permission: Some(ToolPermission {
-                    mode: ToolPermissionMode::AlwaysAllow,
-                    parameters: serde_json::json!({}),
-                }),
+                permission: Some(ToolPermission::default()),
                 deferred: false,
                 code_mode: None,
                 description: None,
@@ -677,6 +724,49 @@ pub fn validate_env_var_name(name: &str) -> DomainResult<()> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_invalid_mcp_names_endpoints_auth_and_permissions() {
+        let compile = |key: &str, server: serde_json::Value| {
+            let config = serde_json::json!({
+                "instruction":"Test",
+                "model":{"provider_config":"local", "name":"test"},
+                "mcp":{(key):server}
+            });
+            compile_agent_config(&config.to_string(), ConfigSourceFormat::Json)
+        };
+        let url = "https://example.invalid/mcp";
+        for key in ["", "one__two", "server*", "1name"] {
+            assert!(
+                compile(key, serde_json::json!({"url":url})).is_err(),
+                "{key}"
+            );
+        }
+        for server in [
+            serde_json::json!({"url":"invalid"}),
+            serde_json::json!({"url":"https://user@example.invalid/mcp"}),
+            serde_json::json!({"url":"file:///tmp/test"}),
+            serde_json::json!({"url":url, "auth":{"type":"bearer","secret_id":" "}}),
+            serde_json::json!({"url":url, "auth":{"type":"basic","secret_id":"token"}}),
+            serde_json::json!({"url":url, "auth":{"type":"oauth","secret_id":"token","service":"other"}}),
+            serde_json::json!({"url":url, "auth":{"type":"sigv4","secret_id":"token","region":"eu","service":"test"}}),
+            serde_json::json!({"url":url, "permission":{"mode":"always_allow","parameters":{"ignored":true}}}),
+            serde_json::json!({"url":url, "tools":{"*":{"enabled":true}}}),
+            serde_json::json!({"url":url, "tools":{"test":{"permission":{"mode":"always_ask","parameters":[]}}}}),
+        ] {
+            assert!(compile("good-1", server.clone()).is_err(), "{server}");
+        }
+        assert!(
+            compile(
+                "good-1",
+                serde_json::json!({
+                    "url":url, "auth":{"type":"bearer","secret_id":"project-token"},
+                    "tools":{"get_info":{"permission":{"mode":"always_allow"}}}
+                })
+            )
+            .is_ok()
+        );
+    }
 
     #[test]
     fn compiles_yaml_and_injects_implicit_tools() {
@@ -852,6 +942,36 @@ subagents:
             );
         }
         assert!(recompiled.effective_tools.contains_key("get_current_time"));
+    }
+
+    #[test]
+    fn invalid_model_settings_fail_before_an_agent_or_child_is_launched() {
+        use serde_json::json;
+        for field in [
+            json!({"reasoning":{"effort":"  "}}),
+            json!({"context_window_tokens":1}),
+            json!({"context_window_tokens":2147483648u32}),
+            json!({"default_max_output_tokens":0}),
+            json!({"default_max_output_tokens":2147483648u32}),
+            json!({"name":" padded"}),
+            json!({"provider_config":"padded "}),
+        ] {
+            let mut cfg = json!({
+                "instruction":"Test",
+                "model":{"provider_config":"local", "name":"demo"}
+            });
+            let mut parent = cfg.clone();
+            for (key, value) in field.as_object().unwrap() {
+                parent["model"][key] = value.clone();
+            }
+            cfg["subagents"] = json!({"child":{"type":"self", "model":field}});
+            for invalid in [cfg, parent] {
+                assert!(
+                    compile_agent_config(&invalid.to_string(), ConfigSourceFormat::Json).is_err(),
+                    "{invalid}"
+                );
+            }
+        }
     }
 
     #[test]

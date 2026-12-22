@@ -124,35 +124,30 @@
 (declare-fun has_proj_membership (Principal OrgId ProjectId) Bool)
 (declare-fun raw_proj_role (Principal OrgId ProjectId) ProjectRole)
 
-; Effective org membership enforces the OrgApiKey non-owner constraint:
-; An OrgApiKey cannot hold OrgOwner even if a corrupted membership row exists.
+; Concrete membership policy, also called by the compiled Rust comparison.
+; Neither machine daemons nor API keys with a corrupt owner row are members.
+(define-fun effective_member ((k PrincipalKind) (member Bool) (role OrgRole)) Bool
+  (and member (distinct k PkMachineDaemon)
+       (not (and (= k PkOrgApiKey) (= role OrgOwner)))))
+
+(define-fun grant_project ((role OrgRole) (assigned Bool) (pr ProjectRole) (a Action)) Bool
+  (ite (or (= role OrgOwner) (= role OrgAdmin))
+       (project_role_grants ProjAdmin a)
+       (and assigned (project_role_grants pr a))))
+
 (define-fun has_effective_org_role ((p Principal) (o OrgId)) Bool
-  (and (has_org_membership p o)
-       (not (and (= (principal_kind p) PkOrgApiKey)
-                 (= (raw_org_role p o) OrgOwner))))
-)
+  (effective_member (principal_kind p) (has_org_membership p o) (raw_org_role p o)))
 
 (define-fun can_org ((p Principal) (o OrgId) (a Action)) Bool
   (and (has_effective_org_role p o)
-       (org_role_grants (raw_org_role p o) a))
-)
+       (org_role_grants (raw_org_role p o) a)))
 
-; Effective project authorization:
-; 1. Project must belong to org `o`
-; 2. Principal must hold a valid effective org membership in `o`
-; 3. If org role is Owner or Admin, inherits ProjAdmin in `o`'s projects
-; 4. If org role is Member, MUST have an explicit project_membership in (o, proj)
+; The resource lookup must establish the project's organization independently.
 (define-fun can_project ((p Principal) (o OrgId) (proj ProjectId) (a Action)) Bool
-  (and
-    (= (project_org proj) o)
-    (has_effective_org_role p o)
-    (ite (or (= (raw_org_role p o) OrgOwner)
-             (= (raw_org_role p o) OrgAdmin))
-         (project_role_grants ProjAdmin a)
-         (and (has_proj_membership p o proj)
-              (project_role_grants (raw_proj_role p o proj) a)))
-  )
-)
+  (and (= (project_org proj) o)
+       (has_effective_org_role p o)
+       (grant_project (raw_org_role p o) (has_proj_membership p o proj)
+                      (raw_proj_role p o proj) a)))
 
 ; -----------------------------------------------------------------------------
 ; 4. Membership Mutation State Transition Model (Last-Owner Protection)
@@ -219,13 +214,15 @@
 ; An OrgApiKey principal can NEVER satisfy org.own (e.g., DELETE /orgs/{id}
 ; or inviting/modifying an owner), regardless of raw DB role.
 ; =============================================================================
-(echo "THEOREM 3b_api_key_non_owner: An OrgApiKey principal can never satisfy org.own")
+(echo "THEOREM 3b_api_key_non_owner: API keys cannot own and machine daemons have no API permissions")
 (push)
 (declare-const p Principal)
 (declare-const o OrgId)
-(assert (= (principal_kind p) PkOrgApiKey))
-; Negated safety: OrgApiKey achieves org.own
-(assert (can_org p o ActOrgOwn))
+(declare-const proj ProjectId)
+(declare-const act Action)
+(assert (or (and (= (principal_kind p) PkOrgApiKey) (can_org p o ActOrgOwn))
+            (and (= (principal_kind p) PkMachineDaemon)
+                 (or (can_org p o act) (can_project p o proj act)))))
 (check-sat)
 (pop)
 

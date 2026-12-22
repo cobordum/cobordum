@@ -1,575 +1,259 @@
-; =============================================================================
-; Proof 01: Cobordum Agent Execution State Machine & SelectNext Priority Scheduler
-; =============================================================================
-; Verifies:
-;   (1a) Determinism & Totality of SelectNext priority relation
-;   (1b) Inductive Mutual Exclusion: pending_tool_output vs pending_output_limit
-;   (1c) Priority Dominance: Incomplete ToolBatch preempts Steering & Model 1..7
-;   (1d) Crash-Recovery Non-Reexecution of completed / lease-reaped tool calls
-;   (1e) Monotonic stop_sequence & permanent exclusion of canceled tool batches
-; =============================================================================
-
+; Proof 01. execution.rs::select_next, select_model_candidate and ToolCallState.
+; Project a validated ExecutionView onto the fields read during selection.
+; Opening lists are empty/nonempty. Dates are ordered integer instants.
+; The async worker has separate queue, lease and interaction rules. The
+; event relation below is a specification of head updates, not a SQL trace.
 (set-logic ALL)
 
-; -----------------------------------------------------------------------------
-; 1. WorkKind and AgentExecutionState
-; -----------------------------------------------------------------------------
-(declare-datatypes ((WorkKind 0)) (
-  (
-    (WorkArchived)
-    (WorkToolBatch)
-    (WorkSteering)
-    (WorkModelC1_ToolOutput)
-    (WorkModelC2_OutputLimit)
-    (WorkModelC3_InitialPrompt)
-    (WorkModelC4_SteeringReply)
-    (WorkModelC5_QueuedReply)
-    (WorkModelC6_Compaction)
-    (WorkModelC7_Resume)
-    (WorkQueuedInput)
-    (WorkIdle)
-  )
-))
+(declare-datatype Turn ((NoTurn) (TurnAt (first-opening Int) (first-content Int)
+                                        (semantic Int) (turn-open Bool))))
+(declare-datatype ContextState ((Started) (Succeeded) (Failed) (Canceled)))
+(declare-datatype Recovery ((NoRecovery) (Retry) (Compact) (ReduceCompactionSource)))
+(declare-datatype Context ((NoContext) (ContextAt (ctx-seq Int) (ctx-open Bool)
+                                (state ContextState) (recovery Recovery) (retry-at Int))))
+(declare-datatype Ref ((NoRef) (RefAt (seq Int) (opened Bool))))
+(declare-datatype Batch ((NoBatch)
+                         (Incomplete (pending-seq Int) (runnable Bool))
+                         (Finished (done-seq Int) (batch-open Bool) (done-at Int))))
+(declare-datatype Head ((Heads (stop Int) (batch Batch) (limit Ref))))
+(declare-datatype View ((ViewOf (archived Bool) (head Head)
+                             (max-normal Int) (max-context Int) (turn Turn)
+                             (normal Context) (compaction Context)
+                             (config Ref) (checkpoint Ref) (steering Bool) (queued Bool))))
 
-(declare-datatypes ((AgentExecutionState 0)) (
-  (
-    (mk-state
-      (st_archived Bool)
-      (st_has_incomplete_batch Bool)
-      (st_batch_seq Int)
-      (st_stop_sequence Int)
-      (st_latest_seq Int)
-      (st_has_steering_input Bool)
-      (st_pending_tool_output Bool)
-      (st_pending_output_limit Bool)
-      (st_pending_initial_prompt Bool)
-      (st_pending_steering_reply Bool)
-      (st_pending_queued_reply Bool)
-      (st_pending_compaction Bool)
-      (st_pending_resume Bool)
-      (st_has_queued_input Bool)
-    )
-  )
-))
+; This is one validate_view condition. The remaining shape checks are
+; preconditions on the real views used by examples/proof_cases/execution.rs.
+(define-fun exclusive ((h Head)) Bool
+  (or (= (batch h) NoBatch) (= (limit h) NoRef)))
+(define-fun active-batch ((h Head)) Bool
+  (and ((_ is Incomplete) (batch h)) (<= (stop h) (pending-seq (batch h)))))
+(define-fun fresh-ref ((v View) (r Ref)) Bool
+  (and (distinct r NoRef) (opened r) (> (seq r) (max-normal v))
+       (<= (stop (head v)) (seq r))))
+; In Rust, or() comes before filter(). A present but ineligible compaction
+; context shadows the normal context, including a pending normal retry.
+(define-fun preferred ((v View)) Context
+  (ite (= (compaction v) NoContext) (normal v) (compaction v)))
+(define-fun governs ((h Head) (c Context)) Bool
+  (and (distinct c NoContext) (<= (stop h) (ctx-seq c))
+       (or (= (state c) Started)
+           (and (= (state c) Failed) (distinct (recovery c) NoRecovery)))))
 
-; Active incomplete tool batch predicate:
-; A tool batch is only eligible if it has not been overtaken by stop_sequence.
-(define-fun active_incomplete_batch ((s AgentExecutionState)) Bool
-  (and (st_has_incomplete_batch s)
-       (<= (st_stop_sequence s) (st_batch_seq s)))
-)
+(declare-datatype Task ((Archive) (ToolBatch) (Steering)
+                        (Initial) (RetryModel) (Semantic) (Config) (Tools) (OutputLimit)
+                        (Checkpoint) (Queued) (Idle)))
+(define-fun eligible ((v View) (t Task)) Bool
+  (let ((h (head v)) (u (turn v)) (c (preferred v)) (b (batch (head v))))
+    (or (and (= t Archive) (archived v))
+        (and (= t ToolBatch) (active-batch h))
+        (and (= t Steering) (steering v))
+        (and (distinct u NoTurn)
+             (or (and (= t Initial) (< (max-context v) (first-opening u))
+                      (<= (stop h) (first-opening u)) (turn-open u))
+                 (and (= t RetryModel) (governs h c) (<= (semantic u) (ctx-seq c))
+                      (= (state c) Failed) (= (recovery c) Retry) (ctx-open c))
+                 (and (= t Semantic) (governs h c) (> (semantic u) (ctx-seq c)) (ctx-open c))
+                 (and (= t Config) (fresh-ref v (config v)) (> (first-content u) 0)
+                      (>= (seq (config v)) (first-content u)))
+                 (and (= t Tools) ((_ is Finished) b) (<= (stop h) (done-seq b)) (batch-open b))
+                 (and (= t OutputLimit) (fresh-ref v (limit h)))
+                 (and (= t Checkpoint) (fresh-ref v (checkpoint v)))))
+        (and (= t Queued) (queued v))
+        (= t Idle))))
 
-(define-fun any_model_candidate ((s AgentExecutionState)) Bool
-  (or (st_pending_tool_output s)
-      (st_pending_output_limit s)
-      (st_pending_initial_prompt s)
-      (st_pending_steering_reply s)
-      (st_pending_queued_reply s)
-      (st_pending_compaction s)
-      (st_pending_resume s))
-)
+; Relational specification. An independently ordered executable version
+; below must return a witness for every input, including conflicting flags.
+(define-fun rank ((t Task)) Int
+  (match t ((Archive 0) (ToolBatch 1) (Steering 2)
+            (Initial 3) (RetryModel 4) (Semantic 5) (Config 6) (Tools 7)
+            (OutputLimit 8) (Checkpoint 9) (Queued 10) (Idle 11))))
+(define-fun selected ((v View) (t Task)) Bool
+  (and (eligible v t)
+       (forall ((other Task)) (=> (eligible v other) (<= (rank t) (rank other))))))
+(define-fun winner ((v View)) Task
+  (ite (eligible v Archive) Archive
+  (ite (eligible v ToolBatch) ToolBatch
+  (ite (eligible v Steering) Steering
+  (ite (eligible v Initial) Initial
+  (ite (eligible v RetryModel) RetryModel
+  (ite (eligible v Semantic) Semantic
+  (ite (eligible v Config) Config
+  (ite (eligible v Tools) Tools
+  (ite (eligible v OutputLimit) OutputLimit
+  (ite (eligible v Checkpoint) Checkpoint
+  (ite (eligible v Queued) Queued Idle))))))))))))
 
-(define-fun is_model_work ((w WorkKind)) Bool
-  (or (= w WorkModelC1_ToolOutput)
-      (= w WorkModelC2_OutputLimit)
-      (= w WorkModelC3_InitialPrompt)
-      (= w WorkModelC4_SteeringReply)
-      (= w WorkModelC5_QueuedReply)
-      (= w WorkModelC6_Compaction)
-      (= w WorkModelC7_Resume))
-)
+; A blocked tool batch and a future model deadline still hold priority.
+; Return all fields of SelectionResult, including the logical ready time.
+(declare-datatype Time ((NoTime) (At (instant Int))))
+(declare-datatype ModelKind ((Start) (Resume) (Continue)))
+(declare-datatype Work ((NoWork) (Tool) (AdmitAllSteering) (AdmitOneQueued)
+                         (Model (origin Task) (kind ModelKind) (ready-at Int))))
+(declare-datatype Wait ((NoWait) (WaitIdle) (WaitBatch) (WaitDeadline) (WaitArchived)))
+(declare-datatype Result ((Select (work Work) (wait Wait) (incomplete Bool)
+                                  (continuable Bool) (logical-ready Time))))
+(define-fun dispatch ((v View) (t Task) (now Int)) Result
+  (ite (= t Archive) (Select NoWork WaitArchived false false NoTime)
+  (ite (= t ToolBatch)
+       (ite (runnable (batch (head v)))
+            (Select Tool NoWait true true (At now))
+            (Select NoWork WaitBatch true true NoTime))
+  (ite (= t Steering) (Select AdmitAllSteering NoWait false false (At now))
+  (ite (= t Queued) (Select AdmitOneQueued NoWait false false (At now))
+  (ite (= t Idle) (Select NoWork WaitIdle false false NoTime)
+       (let ((at (ite (= t RetryModel) (retry-at (preferred v))
+                 (ite (= t Tools) (done-at (batch (head v))) now)))
+             (k (ite (= t RetryModel) Resume
+                (ite (or (= t Tools) (= t OutputLimit)) Continue Start))))
+         (ite (> at now)
+              (Select NoWork WaitDeadline false true (At at))
+              (Select (Model t k at) NoWait false true (At at))))))))))
+(define-fun select-next ((v View) (now Int)) Result (dispatch v (winner v) now))
 
-; Relational specification of SelectNext priority hierarchy:
-; Archived > Incomplete ToolBatch > Steering Input > Model Candidates 1..7 > Queued Input > Idle
-(define-fun select_next_rel ((s AgentExecutionState) (w WorkKind)) Bool
-  (or
-    ; Priority 1: Archived
-    (and (= w WorkArchived)
-         (st_archived s))
+; Head changes. Fresh event numbers are assumed to come from an increasing
+; sequence allocator. No integer wraparound or progress at i64::MAX is assumed.
+; Unrelated events and observations may stutter. A canceled batch may remain
+; observable, so exclusion must follow from stop, even without deleting it.
+(define-fun batch-seq ((b Batch)) Int
+  (ite (= b NoBatch) 0 (ite ((_ is Incomplete) b) (pending-seq b) (done-seq b))))
+(define-fun in-range ((n Int)) Bool (<= 0 n 9223372036854775807))
+(define-fun ordered ((h Head)) Bool
+  (and (in-range (stop h)) (in-range (batch-seq (batch h)))
+       (=> (distinct (limit h) NoRef) (in-range (seq (limit h))))))
+(define-fun fresh ((h Head) (n Int)) Bool
+  (and (in-range n) (> n (stop h)) (> n (batch-seq (batch h)))
+       (or (= (limit h) NoRef) (> n (seq (limit h))))))
+(declare-datatype Event ((Calls (calls-seq Int) (can-run Bool))
+                         (HitLimit (limit-seq Int) (limit-open Bool))
+                         (FinishBatch (finished-open Bool) (finished-at Int))
+                         (FinalText) (Cancel (stop-at Int)) (Other)))
+(define-fun initial ((h Head)) Bool (= h (Heads 0 NoBatch NoRef)))
+(define-fun step ((h Head) (e Event) (n Head)) Bool
+  (or (and ((_ is Calls) e) (fresh h (calls-seq e))
+           (= n (Heads (stop h) (Incomplete (calls-seq e) (can-run e)) NoRef)))
+      (and ((_ is HitLimit) e) (fresh h (limit-seq e))
+           (= n (Heads (stop h) NoBatch (RefAt (limit-seq e) (limit-open e)))))
+      (and ((_ is FinishBatch) e) (active-batch h)
+           (= n (Heads (stop h)
+                       (Finished (pending-seq (batch h)) (finished-open e) (finished-at e))
+                       (limit h))))
+      (and (= e FinalText) (= n (Heads (stop h) NoBatch NoRef)))
+      (and ((_ is Cancel) e) (fresh h (stop-at e))
+           (= n (Heads (stop-at e) (batch h) NoRef)))
+      (and (= e Other) (= n h))))
 
-    ; Priority 2: Active Incomplete ToolBatch
-    (and (= w WorkToolBatch)
-         (not (st_archived s))
-         (active_incomplete_batch s))
+; execution.rs::ToolCallState. Succeeded, Failed, Denied and Canceled are
+; outcomes on Completed. Reaping here means a successful interruption write,
+; not merely seeing an expired lease. A rejected update leaves the row alone.
+(declare-datatype ToolState ((TcAwaitingAuthorization) (TcAwaitingPermission)
+                            (TcReady) (TcRunning) (TcWaiting) (TcCompleted)))
+(define-fun terminal ((s ToolState)) Bool (= s TcCompleted))
+(define-fun can-transition ((s ToolState) (n ToolState)) Bool
+  (or (and (= s TcAwaitingAuthorization)
+           (or (= n TcAwaitingPermission) (= n TcReady) (= n TcCompleted)))
+      (and (= s TcAwaitingPermission) (or (= n TcReady) (= n TcCompleted)))
+      (and (= s TcReady) (or (= n TcRunning) (= n TcCompleted)))
+      (and (= s TcRunning) (or (= n TcWaiting) (= n TcCompleted)))
+      (and (= s TcWaiting) (= n TcCompleted))))
+(define-fun interrupt ((s ToolState)) ToolState (ite (= s TcRunning) TcCompleted s))
 
-    ; Priority 3: Steering Input admission
-    (and (= w WorkSteering)
-         (not (st_archived s))
-         (not (active_incomplete_batch s))
-         (st_has_steering_input s))
-
-    ; Priority 4.1: Model Candidate 1 (pending_tool_output)
-    (and (= w WorkModelC1_ToolOutput)
-         (not (st_archived s))
-         (not (active_incomplete_batch s))
-         (not (st_has_steering_input s))
-         (st_pending_tool_output s))
-
-    ; Priority 4.2: Model Candidate 2 (pending_output_limit)
-    (and (= w WorkModelC2_OutputLimit)
-         (not (st_archived s))
-         (not (active_incomplete_batch s))
-         (not (st_has_steering_input s))
-         (not (st_pending_tool_output s))
-         (st_pending_output_limit s))
-
-    ; Priority 4.3: Model Candidate 3 (pending_initial_prompt)
-    (and (= w WorkModelC3_InitialPrompt)
-         (not (st_archived s))
-         (not (active_incomplete_batch s))
-         (not (st_has_steering_input s))
-         (not (st_pending_tool_output s))
-         (not (st_pending_output_limit s))
-         (st_pending_initial_prompt s))
-
-    ; Priority 4.4: Model Candidate 4 (pending_steering_reply)
-    (and (= w WorkModelC4_SteeringReply)
-         (not (st_archived s))
-         (not (active_incomplete_batch s))
-         (not (st_has_steering_input s))
-         (not (st_pending_tool_output s))
-         (not (st_pending_output_limit s))
-         (not (st_pending_initial_prompt s))
-         (st_pending_steering_reply s))
-
-    ; Priority 4.5: Model Candidate 5 (pending_queued_reply)
-    (and (= w WorkModelC5_QueuedReply)
-         (not (st_archived s))
-         (not (active_incomplete_batch s))
-         (not (st_has_steering_input s))
-         (not (st_pending_tool_output s))
-         (not (st_pending_output_limit s))
-         (not (st_pending_initial_prompt s))
-         (not (st_pending_steering_reply s))
-         (st_pending_queued_reply s))
-
-    ; Priority 4.6: Model Candidate 6 (pending_compaction)
-    (and (= w WorkModelC6_Compaction)
-         (not (st_archived s))
-         (not (active_incomplete_batch s))
-         (not (st_has_steering_input s))
-         (not (st_pending_tool_output s))
-         (not (st_pending_output_limit s))
-         (not (st_pending_initial_prompt s))
-         (not (st_pending_steering_reply s))
-         (not (st_pending_queued_reply s))
-         (st_pending_compaction s))
-
-    ; Priority 4.7: Model Candidate 7 (pending_resume)
-    (and (= w WorkModelC7_Resume)
-         (not (st_archived s))
-         (not (active_incomplete_batch s))
-         (not (st_has_steering_input s))
-         (not (st_pending_tool_output s))
-         (not (st_pending_output_limit s))
-         (not (st_pending_initial_prompt s))
-         (not (st_pending_steering_reply s))
-         (not (st_pending_queued_reply s))
-         (not (st_pending_compaction s))
-         (st_pending_resume s))
-
-    ; Priority 5: Queued Input admission
-    (and (= w WorkQueuedInput)
-         (not (st_archived s))
-         (not (active_incomplete_batch s))
-         (not (st_has_steering_input s))
-         (not (any_model_candidate s))
-         (st_has_queued_input s))
-
-    ; Priority 6: Idle
-    (and (= w WorkIdle)
-         (not (st_archived s))
-         (not (active_incomplete_batch s))
-         (not (st_has_steering_input s))
-         (not (any_model_candidate s))
-         (not (st_has_queued_input s)))
-  )
-)
-
-; -----------------------------------------------------------------------------
-; 2. Agent Execution State Machine Transitions
-; -----------------------------------------------------------------------------
-(declare-datatypes ((StateEvent 0)) (
-  (
-    (EvModelToolCalls)
-    (EvModelOutputLimit)
-    (EvToolBatchFinished)
-    (EvModelFinalText)
-    (EvAdmitSteering)
-    (EvAdmitQueued)
-    (EvCancel)
-    (EvArchive)
-    (EvRequestCompaction)
-    (EvRequestResume)
-  )
-))
-
-(define-fun init_state ((s AgentExecutionState)) Bool
-  (and (= (st_archived s) false)
-       (= (st_has_incomplete_batch s) false)
-       (= (st_batch_seq s) 0)
-       (= (st_stop_sequence s) 0)
-       (= (st_latest_seq s) 1)
-       (= (st_has_steering_input s) false)
-       (= (st_pending_tool_output s) false)
-       (= (st_pending_output_limit s) false)
-       (= (st_pending_initial_prompt s) true)
-       (= (st_pending_steering_reply s) false)
-       (= (st_pending_queued_reply s) false)
-       (= (st_pending_compaction s) false)
-       (= (st_pending_resume s) false)
-       (= (st_has_queued_input s) false))
-)
-
-(define-fun mutual_excl_inv ((s AgentExecutionState)) Bool
-  (not (and (st_pending_tool_output s) (st_pending_output_limit s)))
-)
-
-(define-fun seq_ordering_inv ((s AgentExecutionState)) Bool
-  (and (>= (st_stop_sequence s) 0)
-       (>= (st_batch_seq s) 0)
-       (>= (st_latest_seq s) (st_batch_seq s)))
-)
-
-(define-fun state_step ((s AgentExecutionState) (ev StateEvent) (s2 AgentExecutionState)) Bool
-  (and
-    ; Stop sequence is never decremented in any valid transition; each event specifies exact update.
-    (or
-      ; Model emitted tool calls -> starts an incomplete batch, clears both pending flags
-      (and (= ev EvModelToolCalls)
-           (not (st_archived s))
-           (= (st_archived s2) false)
-           (= (st_has_incomplete_batch s2) true)
-           (= (st_batch_seq s2) (+ (st_latest_seq s) 1))
-           (= (st_latest_seq s2) (+ (st_latest_seq s) 1))
-           (= (st_stop_sequence s2) (st_stop_sequence s))
-           (= (st_pending_tool_output s2) false)
-           (= (st_pending_output_limit s2) false))
-
-      ; Model hit output token limit -> sets pending_output_limit, clears pending_tool_output
-      (and (= ev EvModelOutputLimit)
-           (not (st_archived s))
-           (= (st_archived s2) false)
-           (= (st_has_incomplete_batch s2) false)
-           (= (st_batch_seq s2) (st_batch_seq s))
-           (= (st_latest_seq s2) (+ (st_latest_seq s) 1))
-           (= (st_stop_sequence s2) (st_stop_sequence s))
-           (= (st_pending_tool_output s2) false)
-           (= (st_pending_output_limit s2) true))
-
-      ; Incomplete tool batch completed -> sets pending_tool_output, clears pending_output_limit
-      (and (= ev EvToolBatchFinished)
-           (not (st_archived s))
-           (active_incomplete_batch s)
-           (= (st_archived s2) false)
-           (= (st_has_incomplete_batch s2) false)
-           (= (st_batch_seq s2) (st_batch_seq s))
-           (= (st_latest_seq s2) (+ (st_latest_seq s) 1))
-           (= (st_stop_sequence s2) (st_stop_sequence s))
-           (= (st_pending_tool_output s2) true)
-           (= (st_pending_output_limit s2) false))
-
-      ; Model returned final text -> clears both pending_tool_output and pending_output_limit
-      (and (= ev EvModelFinalText)
-           (not (st_archived s))
-           (= (st_archived s2) false)
-           (= (st_has_incomplete_batch s2) (st_has_incomplete_batch s))
-           (= (st_batch_seq s2) (st_batch_seq s))
-           (= (st_latest_seq s2) (+ (st_latest_seq s) 1))
-           (= (st_stop_sequence s2) (st_stop_sequence s))
-           (= (st_pending_tool_output s2) false)
-           (= (st_pending_output_limit s2) false))
-
-      ; Steering input admitted -> preserves mutual exclusion flags
-      (and (= ev EvAdmitSteering)
-           (not (st_archived s))
-           (st_has_steering_input s)
-           (= (st_archived s2) false)
-           (= (st_has_incomplete_batch s2) (st_has_incomplete_batch s))
-           (= (st_batch_seq s2) (st_batch_seq s))
-           (= (st_latest_seq s2) (+ (st_latest_seq s) 1))
-           (= (st_stop_sequence s2) (st_stop_sequence s))
-           (= (st_has_steering_input s2) false)
-           (= (st_pending_steering_reply s2) true)
-           (= (st_pending_tool_output s2) (st_pending_tool_output s))
-           (= (st_pending_output_limit s2) (st_pending_output_limit s)))
-
-      ; Queued input admitted -> preserves mutual exclusion flags
-      (and (= ev EvAdmitQueued)
-           (not (st_archived s))
-           (st_has_queued_input s)
-           (= (st_archived s2) false)
-           (= (st_has_incomplete_batch s2) (st_has_incomplete_batch s))
-           (= (st_batch_seq s2) (st_batch_seq s))
-           (= (st_latest_seq s2) (+ (st_latest_seq s) 1))
-           (= (st_stop_sequence s2) (st_stop_sequence s))
-           (= (st_has_queued_input s2) false)
-           (= (st_pending_queued_reply s2) true)
-           (= (st_pending_tool_output s2) (st_pending_tool_output s))
-           (= (st_pending_output_limit s2) (st_pending_output_limit s)))
-
-      ; Cancel -> strictly advances stop_sequence past max(stop_sequence, latest_seq, batch_seq)
-      (and (= ev EvCancel)
-           (not (st_archived s))
-           (= (st_archived s2) false)
-           (= (st_has_incomplete_batch s2) (st_has_incomplete_batch s))
-           (= (st_batch_seq s2) (st_batch_seq s))
-           (> (st_stop_sequence s2) (st_stop_sequence s))
-           (> (st_stop_sequence s2) (st_latest_seq s))
-           (> (st_stop_sequence s2) (st_batch_seq s))
-           (= (st_latest_seq s2) (st_stop_sequence s2))
-           (= (st_pending_tool_output s2) false)
-           (= (st_pending_output_limit s2) false))
-
-      ; Archive -> terminal archived state
-      (and (= ev EvArchive)
-           (= (st_archived s2) true)
-           (= (st_has_incomplete_batch s2) (st_has_incomplete_batch s))
-           (= (st_batch_seq s2) (st_batch_seq s))
-           (= (st_latest_seq s2) (st_latest_seq s))
-           (= (st_stop_sequence s2) (st_stop_sequence s))
-           (= (st_pending_tool_output s2) (st_pending_tool_output s))
-           (= (st_pending_output_limit s2) (st_pending_output_limit s)))
-
-      ; Compaction requested -> preserves mutual exclusion flags
-      (and (= ev EvRequestCompaction)
-           (not (st_archived s))
-           (= (st_archived s2) false)
-           (= (st_has_incomplete_batch s2) (st_has_incomplete_batch s))
-           (= (st_batch_seq s2) (st_batch_seq s))
-           (= (st_latest_seq s2) (st_latest_seq s))
-           (= (st_stop_sequence s2) (st_stop_sequence s))
-           (= (st_pending_compaction s2) true)
-           (= (st_pending_tool_output s2) (st_pending_tool_output s))
-           (= (st_pending_output_limit s2) (st_pending_output_limit s)))
-
-      ; Resume requested -> preserves mutual exclusion flags
-      (and (= ev EvRequestResume)
-           (not (st_archived s))
-           (= (st_archived s2) false)
-           (= (st_has_incomplete_batch s2) (st_has_incomplete_batch s))
-           (= (st_batch_seq s2) (st_batch_seq s))
-           (= (st_latest_seq s2) (st_latest_seq s))
-           (= (st_stop_sequence s2) (st_stop_sequence s))
-           (= (st_pending_resume s2) true)
-           (= (st_pending_tool_output s2) (st_pending_tool_output s))
-           (= (st_pending_output_limit s2) (st_pending_output_limit s)))
-    )
-  )
-)
-
-; -----------------------------------------------------------------------------
-; 3. Tool Call Lifecycle & Crash-Recovery Model
-; -----------------------------------------------------------------------------
-(declare-datatypes ((ToolCallState 0)) (
-  (
-    (TcPendingPermission)
-    (TcReady)
-    (TcRunning)
-    (TcSucceeded)
-    (TcFailed)
-    (TcDenied)
-    (TcCanceled)
-    (TcInterruptedAfterReap)
-  )
-))
-
-(declare-datatypes ((ToolCallEvent 0)) (
-  (
-    (TeApprove)
-    (TeDeny)
-    (TeClaimLease)
-    (TeCompleteSuccess)
-    (TeCompleteFailure)
-    (TeCancel)
-    (TeLeaseReap)
-    (TeCrashRecover)
-  )
-))
-
-(define-fun is_terminal_or_reaped ((tc ToolCallState)) Bool
-  (or (= tc TcSucceeded)
-      (= tc TcFailed)
-      (= tc TcDenied)
-      (= tc TcCanceled)
-      (= tc TcInterruptedAfterReap))
-)
-
-(define-fun is_executable_state ((tc ToolCallState)) Bool
-  (or (= tc TcReady)
-      (= tc TcRunning))
-)
-
-(define-fun tool_step ((tc ToolCallState) (ev ToolCallEvent) (tc2 ToolCallState)) Bool
-  (or
-    ; Approval transitions PendingPermission -> Ready
-    (and (= ev TeApprove) (= tc TcPendingPermission) (= tc2 TcReady))
-    ; Denial transitions PendingPermission -> Denied
-    (and (= ev TeDeny) (= tc TcPendingPermission) (= tc2 TcDenied))
-    ; Lease claim transitions Ready -> Running
-    (and (= ev TeClaimLease) (= tc TcReady) (= tc2 TcRunning))
-    ; Completion transitions Running -> Succeeded / Failed
-    (and (= ev TeCompleteSuccess) (= tc TcRunning) (= tc2 TcSucceeded))
-    (and (= ev TeCompleteFailure) (= tc TcRunning) (= tc2 TcFailed))
-    ; Cancellation from non-terminal states -> Canceled
-    (and (= ev TeCancel)
-         (or (= tc TcPendingPermission) (= tc TcReady) (= tc TcRunning))
-         (= tc2 TcCanceled))
-    ; Lease reap after worker crash/timeout: Running -> InterruptedAfterReap (never Ready!)
-    (and (= ev TeLeaseReap) (= tc TcRunning) (= tc2 TcInterruptedAfterReap))
-    ; Crash recovery scan: non-terminal Ready stays Ready; Running transitions to InterruptedAfterReap;
-    ; terminal or already-reaped states strictly remain unchanged (absorbing).
-    (and (= ev TeCrashRecover) (= tc TcPendingPermission) (= tc2 TcPendingPermission))
-    (and (= ev TeCrashRecover) (= tc TcReady) (= tc2 TcReady))
-    (and (= ev TeCrashRecover) (= tc TcRunning) (= tc2 TcInterruptedAfterReap))
-    (and (= ev TeCrashRecover) (is_terminal_or_reaped tc) (= tc2 tc))
-  )
-)
-
-; =============================================================================
-; THEOREM 1a-1: Determinism of SelectNext
-; Identical state views can NEVER yield two distinct WorkKinds.
-; =============================================================================
-(echo "THEOREM 1a_determinism: SelectNext is deterministic (identical views never yield distinct WorkKinds)")
+(echo "THEOREM 1a_determinism: Equal views and clocks cannot choose distinct tasks or results")
 (push)
-(declare-const s1 AgentExecutionState)
-(declare-const s2 AgentExecutionState)
-(declare-const w1 WorkKind)
-(declare-const w2 WorkKind)
-(assert (= s1 s2))
-(assert (select_next_rel s1 w1))
-(assert (select_next_rel s2 w2))
-; Negated safety property: distinct WorkKinds selected
-(assert (not (= w1 w2)))
+(declare-const v View)
+(declare-const t Task)
+(declare-const u Task)
+(declare-const now Int)
+(assert (selected v t))
+(assert (selected v u))
+(assert (or (distinct t u) (distinct (dispatch v t now) (dispatch v u now))))
 (check-sat)
 (pop)
 
-; =============================================================================
-; THEOREM 1a-2: Totality of SelectNext
-; Every state view selects at least one WorkKind (no scheduler deadlock).
-; =============================================================================
-(echo "THEOREM 1a_totality: SelectNext is total (every state view maps to a WorkKind)")
+(echo "THEOREM 1a_totality: The executable selector always witnesses the priority relation")
 (push)
-(declare-const s AgentExecutionState)
-; Negated totality: no WorkKind is selected
-(assert (not (or
-  (select_next_rel s WorkArchived)
-  (select_next_rel s WorkToolBatch)
-  (select_next_rel s WorkSteering)
-  (select_next_rel s WorkModelC1_ToolOutput)
-  (select_next_rel s WorkModelC2_OutputLimit)
-  (select_next_rel s WorkModelC3_InitialPrompt)
-  (select_next_rel s WorkModelC4_SteeringReply)
-  (select_next_rel s WorkModelC5_QueuedReply)
-  (select_next_rel s WorkModelC6_Compaction)
-  (select_next_rel s WorkModelC7_Resume)
-  (select_next_rel s WorkQueuedInput)
-  (select_next_rel s WorkIdle))))
+(declare-const v View)
+(assert (not (selected v (winner v))))
 (check-sat)
 (pop)
 
-; =============================================================================
-; THEOREM 1b-1: Mutual Exclusion Base Case
-; Initial state never has both pending_tool_output and pending_output_limit.
-; =============================================================================
-(echo "THEOREM 1b_mutual_exclusion_base: Initial state satisfies !(pending_tool_output && pending_output_limit)")
+(echo "THEOREM 1b_mutual_exclusion_base: Initial heads are in range and exclude simultaneous batch and output limit")
 (push)
-(declare-const s0 AgentExecutionState)
-(assert (init_state s0))
-(assert (not (mutual_excl_inv s0)))
+(declare-const h Head)
+(assert (initial h))
+(assert (not (and (ordered h) (exclusive h))))
 (check-sat)
 (pop)
 
-; =============================================================================
-; THEOREM 1b-2: Mutual Exclusion Inductive Step
-; Every valid state transition preserves !(pending_tool_output && pending_output_limit).
-; =============================================================================
-(echo "THEOREM 1b_mutual_exclusion_inductive: All state transitions preserve !(pending_tool_output && pending_output_limit)")
+(echo "THEOREM 1b_mutual_exclusion_inductive: Every head update preserves batch and output-limit exclusion")
 (push)
-(declare-const s AgentExecutionState)
-(declare-const s2 AgentExecutionState)
-(declare-const ev StateEvent)
-(assert (mutual_excl_inv s))
-(assert (state_step s ev s2))
-; Negated safety property: successor violates mutual exclusion
-(assert (not (mutual_excl_inv s2)))
+(declare-const h Head)
+(declare-const n Head)
+(declare-const e Event)
+(assert (exclusive h))
+(assert (step h e n))
+(assert (not (exclusive n)))
 (check-sat)
 (pop)
 
-; =============================================================================
-; THEOREM 1c: Priority Dominance of Incomplete ToolBatch
-; When !archived and an incomplete tool batch exists with stop_sequence <= batch_seq,
-; neither Steering admission nor any Model call (candidates 1..7) can be selected.
-; =============================================================================
-(echo "THEOREM 1c_priority_dominance: Active incomplete ToolBatch preempts Steering and all Model candidates 1..7")
+(echo "THEOREM 1c_priority_dominance: An active incomplete batch must run or wait ahead of steering, model and queue")
 (push)
-(declare-const s AgentExecutionState)
-(declare-const w WorkKind)
-(assert (not (st_archived s)))
-(assert (st_has_incomplete_batch s))
-(assert (<= (st_stop_sequence s) (st_batch_seq s)))
-(assert (select_next_rel s w))
-; Negated safety property: Steering or any Model candidate is selected
-(assert (or (= w WorkSteering) (is_model_work w)))
+(declare-const v View)
+(declare-const now Int)
+(assert (not (archived v)))
+(assert (active-batch (head v)))
+(assert (or (distinct (winner v) ToolBatch)
+            (distinct (select-next v now)
+                      (ite (runnable (batch (head v)))
+                           (Select Tool NoWait true true (At now))
+                           (Select NoWork WaitBatch true true NoTime)))))
 (check-sat)
 (pop)
 
-; =============================================================================
-; THEOREM 1d: Crash-Recovery Non-Reexecution (Inductive + Safety)
-; A tool call in terminal completed (succeeded/failed/denied/canceled) or
-; interrupted-after-lease-reap state can NEVER transition back to ready or running,
-; and remains permanently within terminal/reaped states across arbitrary recovery steps.
-; =============================================================================
-(echo "THEOREM 1d_crash_recovery_non_reexecution: Completed or lease-reaped tool calls can never return to ready or running")
+(echo "THEOREM 1d_crash_recovery_non_reexecution: A committed interruption is terminal and no completed call admits another transition")
 (push)
-(declare-const tc0 ToolCallState)
-(declare-const tc1 ToolCallState)
-(declare-const ev1 ToolCallEvent)
-(assert (is_terminal_or_reaped tc0))
-(assert (tool_step tc0 ev1 tc1))
-; Negated safety + inductive closure: either transitions to ready/running OR escapes terminal/reaped set
-(assert (or (is_executable_state tc1)
-            (not (is_terminal_or_reaped tc1))))
+(declare-const s ToolState)
+(declare-const target ToolState)
+(assert (or (= s TcRunning) (terminal s)))
+(assert (or (and (= s TcRunning) (not (can-transition s (interrupt s))))
+            (not (terminal (interrupt s)))
+            (can-transition (interrupt s) target)))
 (check-sat)
 (pop)
 
-; =============================================================================
-; THEOREM 1e-1: Monotonic stop_sequence
-; Every state transition preserves stop_sequence(s') >= stop_sequence(s).
-; =============================================================================
-(echo "THEOREM 1e_stop_sequence_monotonic: stop_sequence is monotonically non-decreasing across all transitions")
+(echo "THEOREM 1e_stop_sequence_monotonic: Every update preserves the sequence bounds and never decreases stop")
 (push)
-(declare-const s AgentExecutionState)
-(declare-const s2 AgentExecutionState)
-(declare-const ev StateEvent)
-(assert (seq_ordering_inv s))
-(assert (state_step s ev s2))
-; Negated monotonicity
-(assert (< (st_stop_sequence s2) (st_stop_sequence s)))
+(declare-const h Head)
+(declare-const n Head)
+(declare-const e Event)
+(assert (ordered h))
+(assert (step h e n))
+(assert (or (not (ordered n)) (< (stop n) (stop h))))
 (check-sat)
 (pop)
 
-; =============================================================================
-; THEOREM 1e-2: Canceled Batch Never Reselected
-; After EvCancel advances stop_sequence > batch_seq, the canceled batch is never
-; selected again (neither immediately nor after any subsequent transition keeping batch_seq).
-; =============================================================================
-(echo "THEOREM 1e_canceled_batch_never_reselected: After EvCancel advances stop_sequence > batch_seq, canceled batch is never selected")
+; Base: cancellation establishes id < stop. Step: start with ANY later
+; head satisfying this inequality, including after a replacement batch.
+; Other represents immediate observation. Neither an incomplete batch nor
+; a completed-tools continuation may be selected with the canceled ID.
+(echo "THEOREM 1e_canceled_batch_never_reselected: Cancellation establishes an inductive cutoff on both tool dispatch and continuation")
 (push)
-(declare-const s0 AgentExecutionState)
-(declare-const s1 AgentExecutionState)
-(declare-const s2 AgentExecutionState)
-(declare-const ev_later StateEvent)
-(declare-const canceled_batch_seq Int)
-(assert (seq_ordering_inv s0))
-(assert (= (st_batch_seq s0) canceled_batch_seq))
-; Cancellation occurs
-(assert (state_step s0 EvCancel s1))
-; Optional arbitrary later transition that does not start a new batch
-(assert (or (= s2 s1)
-            (and (state_step s1 ev_later s2)
-                 (= (st_batch_seq s2) canceled_batch_seq))))
-; Negated safety property: SelectNext selects the canceled tool batch
-(assert (select_next_rel s2 WorkToolBatch))
+(declare-const old Head)
+(declare-const canceled Head)
+(declare-const cutoff Int)
+(declare-const id Int)
+(declare-const later Head)
+(declare-const e Event)
+(declare-const v View)
+(assert (ordered old))
+(assert (active-batch old))
+(assert (= id (batch-seq (batch old))))
+(assert (step old (Cancel cutoff) canceled))
+(assert (ordered later))
+(assert (< id (stop later)))
+(assert (step later e (head v)))
+(assert (or (>= id (stop canceled))
+            (>= id (stop (head v)))
+            (and (= id (batch-seq (batch (head v))))
+                 (or (= (winner v) ToolBatch) (= (winner v) Tools)))))
 (check-sat)
 (pop)

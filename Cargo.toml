@@ -13,7 +13,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.94"
 license = "Apache-2.0"
 
 [profile.release]
@@ -37,8 +37,11 @@ todo = "warn"
 [workspace.dependencies]
 # Pure / Domain
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Preserve numeric configuration values when a saved factory is restored and rehashed.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 serde_yaml = "0.9"
+unicode-normalization = "0.1"
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 thiserror = "2"
 uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -56,7 +59,7 @@ hkdf = "0.13"
 subtle = "2"
 zeroize = { version = "1", features = ["derive"] }
 ipnet = "2"
-rust_decimal = { version = "1", features = ["serde-with-str"] }
+rust_decimal = "1"
 
 # Async & Ports
 async-trait = "0.1"
@@ -75,16 +78,19 @@ argon2 = "0.6"
 rand = "0.10"
 
 # Persistence, HTTP, WS, CLI, Archives, Observability
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres", "chrono", "uuid", "json"] }
-axum = { version = "0.8", features = ["ws", "multipart", "macros"] }
-tower-http = { version = "0.6", features = ["trace", "cors", "limit", "fs", "compression-gzip", "request-id", "set-header"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "multipart"] }
+flate2 = "1"
+tar = { version = "0.4.47", default-features = false }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres"] }
+axum = { version = "0.8", features = ["ws", "multipart"] }
+tower-http = { version = "0.6", features = ["trace", "cors", "limit"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 dashmap = "6"
 clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 prometheus = "0.14"
+protobuf = "3"
 
 # Testing & Property-Based Verification
 proptest = "1"

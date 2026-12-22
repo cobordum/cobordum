@@ -27,9 +27,11 @@ use cobordum_app::Application;
 use cobordum_app::auth_org_service::KIND_USER;
 use cobordum_app::context::{AppConfig, AppDeps};
 use cobordum_app::open_factory_service::{
-    BenchmarkRunRequest, OpenFactoryRunRequest, OpenFactoryRunStatus,
+    BenchmarkRunRequest, BenchmarkTaskStatus, FactoryProgress, FactoryRunView,
+    OpenFactoryRunRequest, OpenFactoryRunStatus,
 };
 use cobordum_domain::agent_config::ConfigSourceFormat;
+use cobordum_domain::error::ErrorCode;
 use cobordum_domain::eval::{EvalAssertion, EvalCase};
 use cobordum_domain::learning::RecursiveLearningPolicy;
 use cobordum_domain::open_factory::{OpenFactoryBundle, compile_open_factory};
@@ -44,36 +46,36 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-async fn discover_local_ollama_model() -> Option<(String, String)> {
+async fn discover_local_ollama_model() -> (String, String) {
     let base =
         std::env::var("OLLAMA_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".to_owned());
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
         .build()
-        .ok()?;
+        .expect("build Ollama client");
     let resp: serde_json::Value = client
         .get(format!("{}/api/tags", base.trim_end_matches('/')))
         .send()
         .await
-        .ok()?
+        .expect("live tests require Ollama. Start Ollama or set OLLAMA_BASE_URL")
+        .error_for_status()
+        .expect("Ollama rejected model discovery")
         .json()
         .await
-        .ok()?;
-    let models = resp.get("models")?.as_array()?;
-    // Prefer fastest tool-capable model (`inkling-2-mini:latest`) if available
-    for preferred in ["inkling-2-mini:latest", "qwen4:latest"] {
-        if models
-            .iter()
-            .any(|m| m.get("name").and_then(serde_json::Value::as_str) == Some(preferred))
-        {
-            return Some((base, preferred.to_owned()));
-        }
-    }
-    let first = models
-        .first()?
-        .get("name")
-        .and_then(serde_json::Value::as_str)?;
-    Some((base, first.to_owned()))
+        .expect("parse Ollama model catalog");
+    let names: Vec<_> = resp["models"]
+        .as_array()
+        .expect("Ollama catalog must contain a models array")
+        .iter()
+        .filter_map(|m| m["name"].as_str())
+        .filter(|name| !name.trim().is_empty())
+        .collect();
+    let model = ["inkling-2-mini:latest", "qwen4:latest"]
+        .into_iter()
+        .find(|name| names.contains(name))
+        .or_else(|| names.first().copied())
+        .expect("live tests require at least one model installed in Ollama");
+    (base, model.to_owned())
 }
 
 async fn boot_live_server(
@@ -159,11 +161,9 @@ async fn boot_live_server(
 }
 
 #[tokio::test]
+#[ignore = "requires a running Ollama with an installed model"]
 async fn e2e_ollama_direct_tool_calling_and_dual_sandbox_pqc_contract() {
-    let Some((ollama_url, model_name)) = discover_local_ollama_model().await else {
-        eprintln!("SKIPPING live Ollama E2E: local Ollama not reachable at 127.0.0.1:11434");
-        return;
-    };
+    let (ollama_url, model_name) = discover_local_ollama_model().await;
     eprintln!("Running live Ollama E2E against {ollama_url} with model '{model_name}'");
 
     let (addr, metrics_addr, _app, pat, org_id, project_id) =
@@ -314,11 +314,9 @@ tools:
 }
 
 #[tokio::test]
+#[ignore = "requires a running Ollama with an installed model"]
 async fn e2e_ollama_eval_suite_and_self_recursive_learning() {
-    let Some((ollama_url, model_name)) = discover_local_ollama_model().await else {
-        eprintln!("SKIPPING live Ollama eval/learning E2E: local Ollama not reachable");
-        return;
-    };
+    let (ollama_url, model_name) = discover_local_ollama_model().await;
     let (addr, _metrics_addr, _app, pat, org_id, project_id) =
         boot_live_server(SandboxIsolationMode::Direct).await;
     let base = format!("http://{addr}");
@@ -486,13 +484,9 @@ model:
 }
 
 #[tokio::test]
+#[ignore = "requires a running Ollama with an installed model"]
 async fn e2e_ollama_swarm_yaml_and_agent_eval() {
-    let Some((ollama_url, model_name)) = discover_local_ollama_model().await else {
-        eprintln!(
-            "SKIPPING live Ollama swarm & eval E2E: local Ollama not reachable at 127.0.0.1:11434"
-        );
-        return;
-    };
+    let (ollama_url, model_name) = discover_local_ollama_model().await;
     eprintln!(
         "Running live Ollama Swarm YAML + Agent Eval E2E against {ollama_url} with model '{model_name}'"
     );
@@ -798,13 +792,9 @@ fn load_live_open_factory_bundle(model_name: &str) -> OpenFactoryBundle {
 }
 
 #[tokio::test]
+#[ignore = "requires a running Ollama with an installed model"]
 async fn e2e_ollama_open_factory_blueprint_gate_and_scorers() {
-    let Some((ollama_url, model_name)) = discover_local_ollama_model().await else {
-        eprintln!(
-            "SKIPPING live Ollama Open Factory blueprint E2E: local Ollama not reachable at 127.0.0.1:11434"
-        );
-        return;
-    };
+    let (ollama_url, model_name) = discover_local_ollama_model().await;
     eprintln!(
         "Running live Ollama Open Factory Blueprint + Gate + Scorers E2E against {ollama_url} with model '{model_name}'"
     );
@@ -844,7 +834,7 @@ async fn e2e_ollama_open_factory_blueprint_gate_and_scorers() {
     let bundle = load_live_open_factory_bundle(&model_name);
     let compiled = compile_open_factory(&bundle).unwrap();
 
-    // Phase 1: Start directly at `spec` to deterministically exercise the `plan_approval` human gate pause!
+    // Pin the original request and scorer policy before pausing at plan_approval.
     let paused = app
         .open_factory
         .run_factory(
@@ -855,11 +845,12 @@ async fn e2e_ollama_open_factory_blueprint_gate_and_scorers() {
             &bundle,
             OpenFactoryRunRequest {
                 message: Some(
-                    "Design a concise readiness summary endpoint exposing DB status without leaking secrets."
+                    "Design, implement, review, and verify a concise readiness summary endpoint exposing DB status without leaking secrets. Return 'pass' on review if solid."
                         .to_owned(),
                 ),
                 stage: Some("spec".to_owned()),
-                run_scorers: false,
+                run_scorers: true,
+                max_transitions: Some(12),
                 ..OpenFactoryRunRequest::default()
             },
         )
@@ -879,29 +870,19 @@ async fn e2e_ollama_open_factory_blueprint_gate_and_scorers() {
     assert_eq!(gate.gate, "plan_approval");
     assert!(gate.interaction_id.encode().starts_with("int_"));
 
-    // Phase 2: Resume with `spec:plan_approval = approved` -> executes `delivery_loop` -> `verify` + live scorers!
-    let mut gate_answers = BTreeMap::new();
-    gate_answers.insert("spec:plan_approval".to_owned(), "approved".to_owned());
-
+    // Drop the input files and compiled graph. Only the persisted state
+    // and this visit's interaction ID can drive the rest of the live run.
+    drop(compiled);
+    drop(bundle);
     let completed_res = app
         .open_factory
-        .run_factory(
+        .resume_factory(
             &ctx,
             org_id,
             project_id,
-            &compiled,
-            &bundle,
-            OpenFactoryRunRequest {
-                message: Some(
-                    "Design, implement, review, and verify a concise readiness summary endpoint exposing DB status without leaking secrets. Return 'pass' on review if solid."
-                        .to_owned(),
-                ),
-                stage: Some("spec".to_owned()),
-                gate_answers,
-                run_scorers: true,
-                max_transitions: Some(12),
-                ..OpenFactoryRunRequest::default()
-            },
+            paused.run_id,
+            gate.interaction_id,
+            "approved",
         )
         .await;
     let completed = match completed_res {
@@ -943,6 +924,36 @@ async fn e2e_ollama_open_factory_blueprint_gate_and_scorers() {
         completed.total_latency_ms
     );
     assert_eq!(completed.status, OpenFactoryRunStatus::Completed);
+    assert_eq!(completed.run_id, paused.run_id);
+    assert!(completed.pending_gate.is_none());
+    assert_eq!(
+        serde_json::to_value(&completed.stages[..paused.stages.len()]).unwrap(),
+        serde_json::to_value(&paused.stages).unwrap(),
+    );
+    let replay = app
+        .open_factory
+        .resume_factory(
+            &ctx,
+            org_id,
+            project_id,
+            paused.run_id,
+            gate.interaction_id,
+            "approved",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(replay).unwrap(),
+        serde_json::to_value(&completed).unwrap()
+    );
+    let audits = app.deps.audit_log.list(Some(org_id), 0, 500).await.unwrap();
+    assert_eq!(
+        audits
+            .iter()
+            .filter(|e| e.action == "open_factory.gate_resolved")
+            .count(),
+        1
+    );
     assert_eq!(completed.sandbox_mode, SandboxIsolationMode::DualSandbox);
     assert!(completed.total_input_tokens > 0);
     assert!(completed.total_output_tokens > 0);
@@ -966,13 +977,9 @@ async fn e2e_ollama_open_factory_blueprint_gate_and_scorers() {
 }
 
 #[tokio::test]
+#[ignore = "requires a running Ollama with an installed model"]
 async fn e2e_ollama_open_factory_benchmark_suite() {
-    let Some((ollama_url, model_name)) = discover_local_ollama_model().await else {
-        eprintln!(
-            "SKIPPING live Ollama Open Factory benchmark E2E: local Ollama not reachable at 127.0.0.1:11434"
-        );
-        return;
-    };
+    let (ollama_url, model_name) = discover_local_ollama_model().await;
     eprintln!(
         "Running live Ollama Open Factory Benchmark Suite E2E against {ollama_url} with model '{model_name}'"
     );
@@ -1089,12 +1096,63 @@ async fn e2e_ollama_open_factory_benchmark_suite() {
             cfg.configuration_name
         );
         assert_eq!(cfg.tasks[0].task_slug, "add-health-check");
-        assert_eq!(cfg.tasks[0].run_status, OpenFactoryRunStatus::Completed);
+        let task = &cfg.tasks[0];
+        if task.run_status == BenchmarkTaskStatus::Failed {
+            // A live reviewer may request another revision on every visit.
+            // A persisted transition-limit failure must get no credit or grader calls.
+            assert_eq!(task.error_code, Some(ErrorCode::ContractViolation));
+            assert_eq!(
+                task.correctness_rationale,
+                "blueprint stage transition budget exhausted (12 >= 12)"
+            );
+            assert!(!task.passed && task.score == 0.0 && cfg.passed_tasks == 0);
+            assert!(task.scorers.is_empty() && task.final_output.is_empty());
+            assert!(task.pending_gate.is_none() && task.paused_tool_interaction.is_none());
+            assert!(matches!(
+                app.open_factory
+                    .inspect_factory_run(&ctx, org_id, project_id, task.run_id)
+                    .await
+                    .unwrap(),
+                FactoryRunView::Progress {
+                    state: FactoryProgress::Failed {
+                        error_code: ErrorCode::ContractViolation
+                    },
+                    ..
+                }
+            ));
+            eprintln!(
+                "  [config={}] transition limit reached",
+                cfg.configuration_name
+            );
+            continue;
+        }
+        assert_eq!(task.run_status, BenchmarkTaskStatus::Completed);
+        assert!(task.error_code.is_none());
+        let FactoryRunView::Report(saved) = app
+            .open_factory
+            .inspect_factory_run(&ctx, org_id, project_id, task.run_id)
+            .await
+            .unwrap()
+        else {
+            panic!("completed task has no durable run report");
+        };
+        assert_eq!(saved.status, OpenFactoryRunStatus::Completed);
+        assert_eq!(saved.final_output, task.final_output);
         assert_eq!(
-            cfg.tasks[0].scorers.len(),
-            2,
-            "expected both spec and task scorers to execute for config '{}'",
-            cfg.configuration_name
+            serde_json::to_value(&saved.scorers).unwrap(),
+            serde_json::to_value(&task.scorers).unwrap()
+        );
+        // A direct fix can legitimately bypass the specification stage.
+        let with_spec = saved.stages.iter().any(|s| s.stage == "spec");
+        assert_eq!(task.scorers.len(), 1 + usize::from(with_spec));
+        assert!(
+            task.scorers
+                .iter()
+                .any(|s| s.scorer_slug == "task-delivery")
+        );
+        assert_eq!(
+            task.scorers.iter().any(|s| s.scorer_slug == "spec-quality"),
+            with_spec,
         );
         assert!(!cfg.tasks[0].final_output.trim().is_empty());
     }

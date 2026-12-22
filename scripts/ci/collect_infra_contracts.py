@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -15,6 +16,7 @@ from typing import Any, Dict, List
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from evidence_lib import (  # noqa: E402
+    EXPECTED_EXAMPLES,
     build_suite_envelope,
     detect_git_metadata,
     make_artifact_record,
@@ -43,6 +45,39 @@ def resolve_kustomize_cmd() -> List[str]:
 
 def split_yaml_docs(rendered: str) -> List[str]:
     return [doc for doc in re.split(r"(?m)^---\s*$", rendered) if doc.strip()]
+
+
+def check_overlay_roles(name: str, docs: List[str]) -> List[str]:
+    """Check role, zone and secret bindings in Kustomize's normalized YAML output."""
+    violations: List[str] = []
+    if name == "local-kind":
+        if any("monitoring.coreos.com/" in doc for doc in docs):
+            violations.append("local-kind requires optional Prometheus Operator CRDs")
+        seed = re.search(r'''(?m)^  COBORDUM_PQC_SIGNING_SEED_B64: ["']?([A-Za-z0-9+/=]+)["']?$''', "\n".join(docs))
+        try:
+            if not seed or len(base64.b64decode(seed.group(1), validate=True)) != 32:
+                violations.append("local-kind needs one shared 32-byte development signing seed")
+        except ValueError:
+            violations.append("invalid development signing seed encoding")
+    if name == "production":
+        for role in ("llm", "exec"):
+            worker = f"cobordum-{role}-worker"
+            deployments = [
+                doc for doc in docs
+                if "kind: Deployment" in doc.splitlines() and f"  name: {worker}" in doc.splitlines()
+            ]
+            if len(deployments) != 1:
+                violations.append(f"expected exactly one {worker} Deployment")
+                continue
+            doc = deployments[0]
+            secret_refs = re.findall(r"(?m)^\s*- secretRef:\n\s+name: (\S+)$", doc)
+            if (
+                secret_refs != [f"cobordum-{role}-secrets"]
+                or f"        cobordum.io/zone: {role}-sandbox" not in doc.splitlines()
+                or f"        - {role}-worker" not in doc.splitlines()
+            ):
+                violations.append(f"incorrect zone, command or secret binding for {worker}")
+    return violations
 
 
 def check_per_workload_hardening(docs: List[str]) -> tuple[bool, List[str]]:
@@ -117,7 +152,9 @@ def main() -> int:
             )
             ingress_count = len(re.findall(r"(?m)^kind:\s*Ingress\s*$", out))
             httproute_count = len(re.findall(r"(?m)^kind:\s*HTTPRoute\s*$", out))
-            hardened_ok, hardening_violations = check_per_workload_hardening(docs)
+            _, hardening_violations = check_per_workload_hardening(docs)
+            hardening_violations.extend(check_overlay_roles(name, docs))
+            hardened_ok = not hardening_violations
 
             routing_exposes_metrics = False
             for doc in docs:
@@ -157,7 +194,8 @@ def main() -> int:
             if name == "production":
                 dual_sandbox = bool(re.search(r'COBORDUM_SANDBOX_MODE:\s*"?dual"?', out))
                 no_direct_worker = not any(
-                    re.search(r"(?m)^kind:\s*Deployment\s*$", d) and re.search(r"(?m)^\s*name:\s*cobordum-worker\s*$", d)
+                    re.search(r"(?m)^kind:\s*(Deployment|HorizontalPodAutoscaler)\s*$", d)
+                    and re.search(r"(?m)^  name: cobordum-worker\s*$", d)
                     for d in docs
                 )
                 info["dual_sandbox"] = dual_sandbox
@@ -167,7 +205,7 @@ def main() -> int:
                     errors.append("production overlay missing COBORDUM_SANDBOX_MODE=dual")
                 if not no_direct_worker:
                     k8s_ok = False
-                    errors.append("production overlay did not remove direct cobordum-worker Deployment")
+                    errors.append("production overlay did not remove the direct worker Deployment and HPA")
 
             overlay_metrics[name] = info
 
@@ -210,16 +248,7 @@ def main() -> int:
     ex_t0 = time.perf_counter()
     examples_validated: List[Dict[str, Any]] = []
     ex_ok = True
-    example_expectations = [
-        ("examples/agent-assistant.yaml", "agent"),
-        ("examples/agent-multi-instance-triage.yaml", "agent"),
-        ("examples/agent-factory-worker.yaml", "agent"),
-        ("examples/swarm-research-review.yaml", "swarm"),
-        ("examples/swarm-software-factory.yaml", "swarm"),
-        ("examples/swarm-modular-factory.yaml", "swarm"),
-        ("examples/open-factory", "factory"),
-    ]
-    for rel_file, expected_kind in example_expectations:
+    for rel_file, expected_kind in EXPECTED_EXAMPLES.items():
         fpath = root / rel_file
         rc, out, err, dur = run_cmd([args.cobordum_bin, "validate", "--json", str(fpath)], cwd=root)
         if rc != 0:
@@ -254,7 +283,7 @@ def main() -> int:
     checks.append(
         {
             "id": "examples_manifest_validation",
-            "status": "PASS" if ex_ok and len(examples_validated) == len(example_expectations) else "FAIL",
+            "status": "PASS" if ex_ok and len(examples_validated) == len(EXPECTED_EXAMPLES) else "FAIL",
             "duration_ms": round((time.perf_counter() - ex_t0) * 1000.0, 2),
             "details": {"count": len(examples_validated)},
         }

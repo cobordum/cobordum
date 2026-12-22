@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 from pathlib import Path
@@ -15,12 +14,14 @@ from evidence_lib import (  # noqa: E402
     SCHEMA_VERSION,
     compute_manifest_fingerprint,
     detect_git_metadata,
+    read_json,
     redact_secrets,
     repo_root,
     sha256_file,
     utc_now_iso,
     write_json,
 )
+from verify_evidence import verify_manifest  # noqa: E402
 
 
 def rel_or_name(path: Path, bundle_root: Path) -> str:
@@ -38,7 +39,11 @@ def main() -> int:
     parser.add_argument("--git-sha", default=None)
     parser.add_argument("--git-ref", default=None)
     parser.add_argument("--workflow-run-id", default=os.environ.get("GITHUB_RUN_ID", "local"))
+    parser.add_argument("--expected-binary-targets", default="")
+    parser.add_argument("--local-checkout", choices=("clean", "modified", "unknown"))
     args = parser.parse_args()
+    if args.local_checkout and args.mode != "local":
+        parser.error("--local-checkout applies only to local evidence")
 
     root = repo_root()
     git_sha, git_ref = detect_git_metadata(root, args.git_sha, args.git_ref)
@@ -47,7 +52,6 @@ def main() -> int:
     bundle_root = output_manifest.parent
 
     suite_entries: List[Dict[str, Any]] = []
-    all_pass = True
 
     if input_dir.is_dir():
         for json_path in sorted(input_dir.rglob("*.json")):
@@ -55,11 +59,10 @@ def main() -> int:
                 continue
             rel_file = rel_or_name(json_path, bundle_root)
             try:
-                data = json.loads(json_path.read_text(encoding="utf-8"))
+                data = read_json(json_path)
                 if not isinstance(data, dict):
                     raise ValueError("Suite JSON root must be an object")
             except Exception as exc:
-                all_pass = False
                 suite_entries.append(
                     {
                         "suite": json_path.stem,
@@ -81,8 +84,6 @@ def main() -> int:
                 checks = []
             checks_passed = sum(1 for c in checks if isinstance(c, dict) and c.get("status") == "PASS")
             status = str(data.get("status", "FAIL"))
-            if status != "PASS":
-                all_pass = False
 
             suite_entries.append(
                 {
@@ -99,13 +100,10 @@ def main() -> int:
             )
 
     suite_entries.sort(key=lambda s: s["suite"])
-    if not suite_entries:
-        all_pass = False
-
     manifest: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "mode": args.mode,
-        "verdict": "PASS" if all_pass else "FAIL",
+        "verdict": "PASS",
         "git_sha": git_sha,
         "git_ref": git_ref,
         "workflow_run_id": args.workflow_run_id,
@@ -113,7 +111,18 @@ def main() -> int:
         "suite_count": len(suite_entries),
         "suites": suite_entries,
     }
+    if args.mode == "local":
+        manifest["local_checkout"] = args.local_checkout or "unknown"
     manifest["manifest_fingerprint_sha256"] = compute_manifest_fingerprint(manifest)
+    violations = verify_manifest(
+        manifest, bundle_root, mode=args.mode,
+        expected_binary_targets=[t.strip() for t in args.expected_binary_targets.split(",") if t.strip()],
+    )
+    if violations:
+        # Keep collecting diagnostics, but never publish a PASS before the gate checks the bundle.
+        manifest["verdict"] = "FAIL"
+        manifest["verification_errors"] = [redact_secrets(v) for v in violations]
+        manifest["manifest_fingerprint_sha256"] = compute_manifest_fingerprint(manifest)
     write_json(output_manifest, manifest)
     print(
         f"[collect_evidence] mode={args.mode} verdict={manifest['verdict']} "
