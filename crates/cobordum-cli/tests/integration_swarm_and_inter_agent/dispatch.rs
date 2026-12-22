@@ -144,6 +144,53 @@ async fn retry_usage_uses_successful_attempt_window() {
 }
 
 #[tokio::test]
+async fn an_unusable_answer_is_charged_and_counts_toward_the_budget() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let app = build_app_with_async_mock_configured(
+        SandboxIsolationMode::Direct,
+        move |_| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            async {
+                let mut error = DomainError::new(ErrorCode::UpstreamUnavailable, "invalid answer");
+                error.billed_usage = Some(Box::new(text_resp("charged").usage));
+                Err(error)
+            }
+        },
+        |_| {},
+    )
+    .await;
+    let (ctx, _, org, project) = setup_user_org_project(&app).await;
+    let (root, _) = configured_agent(&app, &ctx, org, project).await;
+    app.platform
+        .create_budget(
+            &ctx,
+            org,
+            BudgetScope::Org,
+            None,
+            None,
+            None,
+            BudgetInterval::Lifetime,
+            "0.000025",
+        )
+        .await
+        .unwrap();
+    let first = request(&app, &ctx, &root, "first").await.unwrap_err();
+    assert_eq!(first.message, "invalid answer");
+    let spent = app
+        .platform
+        .budgets_with_usage(&ctx, org, None)
+        .await
+        .unwrap();
+    assert_eq!(spent[0].1.normalize().to_string(), "0.000025");
+    assert_eq!(
+        request(&app, &ctx, &root, "stop").await.unwrap_err().code,
+        ErrorCode::BudgetReached
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn overlapping_calls_finish_then_deny_the_next_admission() {
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();

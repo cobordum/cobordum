@@ -14,7 +14,12 @@ pub(super) struct PendingArtifact {
 }
 
 impl PendingArtifact {
-    fn new(text: String, content_type: &'static str, limit: usize) -> (String, Self) {
+    fn new(
+        text: String,
+        content_type: &'static str,
+        limit: usize,
+        taint: TaintLevel,
+    ) -> (String, Self) {
         let id = PublicId::new(IdKind::Artifact);
         let suffix = format!(
             "\n\n[Output truncated: full {} bytes saved to /artifacts/{id}]",
@@ -31,7 +36,7 @@ impl PendingArtifact {
                 id,
                 bytes: Bytes::from(text),
                 content_type,
-                taint: TaintLevel::Trusted,
+                taint,
             },
         )
     }
@@ -96,7 +101,7 @@ fn text_block(text: String) -> ContentBlock {
 impl TerminalBlocks {
     /// Custom callers can supply several independent blocks. Keep excluded
     /// blocks excluded. In particular never copy them to a readable artifact.
-    pub(super) fn bound_visible(&mut self) -> DomainResult<()> {
+    pub(super) fn bound_visible(&mut self, taint: TaintLevel) -> DomainResult<()> {
         let visible = self.blocks.iter().filter(|b| !hidden(b));
         // Count the separators that model_result_text inserts too.
         let size = visible
@@ -129,7 +134,7 @@ impl TerminalBlocks {
             ),
         };
         let (preview, spill) =
-            PendingArtifact::new(body, content_type, MAX_TOOL_RESULT_INLINE_BYTES);
+            PendingArtifact::new(body, content_type, MAX_TOOL_RESULT_INLINE_BYTES, taint);
         self.blocks.retain(hidden);
         self.blocks.insert(0, text_block(preview));
         self.spill = Some(spill);
@@ -205,8 +210,7 @@ impl ToolOutput {
             structured = None;
         }
         let (text, spill) = if text.len() > limit {
-            let (preview, mut spill) = PendingArtifact::new(text, "text/plain", limit);
-            spill.taint = level;
+            let (preview, spill) = PendingArtifact::new(text, "text/plain", limit, level);
             (preview, Some(spill))
         } else {
             (text, None)
@@ -367,13 +371,14 @@ mod tests {
         let mut blocks = payload.clone();
         blocks.insert(1, hidden.clone());
         let mut result = TerminalBlocks::from(blocks);
-        result.bound_visible()?;
+        result.bound_visible(TaintLevel::Internal)?;
         assert_eq!(result.blocks.len(), 2);
         assert_eq!(result.blocks[1], hidden);
         let Some(spill) = result.spill else {
             panic!("missing structured artifact")
         };
         assert_eq!(spill.content_type, "application/json");
+        assert_eq!(spill.taint, TaintLevel::Internal);
         let visible: Vec<ContentBlock> = serde_json::from_slice(&spill.bytes)
             .map_err(|e| DomainError::internal(e.to_string()))?;
         assert_eq!(visible, payload);

@@ -91,6 +91,9 @@ pub struct DomainError {
     /// A retryable upstream failure was positively identified by the adapter.
     /// A protocol error or a truncated stream may already have incurred work.
     pub transient: bool,
+    /// What the model provider charged for a completed response that could not
+    /// be used.
+    pub billed_usage: Option<Box<crate::events::ModelUsage>>,
 }
 
 impl DomainError {
@@ -102,6 +105,7 @@ impl DomainError {
             current_digest: None,
             retry_after_seconds: None,
             transient: code == ErrorCode::RateLimited,
+            billed_usage: None,
         }
     }
 

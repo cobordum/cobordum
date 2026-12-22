@@ -942,6 +942,53 @@ async fn incomplete_or_malformed_grades_fail_even_at_threshold_zero_and_cannot_t
 }
 
 #[tokio::test]
+async fn an_unusable_judge_answer_is_charged() {
+    let app = build_app_with_async_mock_configured(
+        SandboxIsolationMode::Direct,
+        |req| async move {
+            if !req.system_instruction.contains("rubric judge") {
+                return Ok(text_resp("prediction"));
+            }
+            let mut error = DomainError::new(ErrorCode::UpstreamUnavailable, "invalid answer");
+            error.billed_usage = Some(Box::new(text_resp("charged").usage));
+            Err(error)
+        },
+        |_| {},
+    )
+    .await;
+    let (ctx, _, org, project) = setup_user_org_project(&app).await;
+    let (root, _) = configured_agent(&app, &ctx, org, project).await;
+    let suite = app
+        .eval_learning
+        .create_eval_suite(
+            &ctx,
+            org,
+            project,
+            "judge".into(),
+            String::new(),
+            root.current_config_id,
+            vec![rubric_case()],
+            0,
+        )
+        .await
+        .unwrap();
+    let run = app
+        .eval_learning
+        .run_eval_suite(&ctx, suite.id, None, None)
+        .await
+        .unwrap();
+    assert!(run.has_errors());
+    let agent = run.case_results[0].agent_id.unwrap().encode();
+    let usage = app
+        .deps
+        .resources
+        .list(KIND_USAGE_RECORD, None, None, Some(&agent), false)
+        .await
+        .unwrap();
+    assert_eq!(usage.len(), 2, "the turn and its judge");
+}
+
+#[tokio::test]
 async fn interrupted_turn_cannot_pass_negative_assertions_or_trigger_a_judge() {
     let (_, app) = build_app_with_mock(SandboxIsolationMode::Direct, |req| {
         assert!(!req.system_instruction.contains("rubric judge"));

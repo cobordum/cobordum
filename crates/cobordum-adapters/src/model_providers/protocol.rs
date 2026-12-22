@@ -131,6 +131,14 @@ impl PendingCall {
     }
 }
 
+/// The provider charges for a completed response even if it is unusable.
+pub(super) fn billed(mut error: DomainError, usage: ModelUsage) -> DomainError {
+    if usage != ModelUsage::default() {
+        error.billed_usage = Some(Box::new(usage));
+    }
+    error
+}
+
 fn parse_arguments(input: &str) -> DomainResult<Value> {
     serde_json::from_str::<Value>(input)
         .ok()
@@ -238,6 +246,15 @@ impl Draft {
     }
 
     pub(super) fn finish(
+        self,
+        req: &ModelInvokeRequest,
+        reason: ModelOutputStopReason,
+    ) -> DomainResult<ModelInvokeResponse> {
+        let usage = self.usage.clone();
+        self.assemble(req, reason).map_err(|e| billed(e, usage))
+    }
+
+    fn assemble(
         mut self,
         req: &ModelInvokeRequest,
         reason: ModelOutputStopReason,
@@ -520,6 +537,17 @@ pub(super) fn parse_anthropic_json(
     draft.finish(req, reason)
 }
 
+pub(super) fn responses_usage(raw: &Value) -> ModelUsage {
+    let u = &raw["usage"];
+    ModelUsage {
+        input_tokens_total: u["input_tokens"].as_u64().unwrap_or_default(),
+        output_tokens_total: u["output_tokens"].as_u64().unwrap_or_default(),
+        reasoning_output_tokens: u["output_tokens_details"]["reasoning_tokens"].as_u64(),
+        cache_read_input_tokens: u["input_tokens_details"]["cached_tokens"].as_u64(),
+        ..Default::default()
+    }
+}
+
 pub(super) fn responses_snapshot(raw: &Value) -> DomainResult<(Draft, ModelOutputStopReason)> {
     reject_provider_error(raw, "openai-responses")?;
     let mut draft = Draft::default();
@@ -528,14 +556,7 @@ pub(super) fn responses_snapshot(raw: &Value) -> DomainResult<(Draft, ModelOutpu
     if !matches!(status, Some("completed" | "incomplete")) {
         return Err(upstream("missing or unsuccessful Responses status"));
     }
-    let u = &raw["usage"];
-    draft.usage = ModelUsage {
-        input_tokens_total: u["input_tokens"].as_u64().unwrap_or_default(),
-        output_tokens_total: u["output_tokens"].as_u64().unwrap_or_default(),
-        reasoning_output_tokens: u["output_tokens_details"]["reasoning_tokens"].as_u64(),
-        cache_read_input_tokens: u["input_tokens_details"]["cached_tokens"].as_u64(),
-        ..Default::default()
-    };
+    draft.usage = responses_usage(raw);
     draft.text(&raw["output_text"]);
     let has_text = draft.has_text();
     if let Some(output) = raw.get("output") {
@@ -591,7 +612,7 @@ pub(super) fn parse_openai_responses_json(
     raw: &Value,
     req: &ModelInvokeRequest,
 ) -> DomainResult<ModelInvokeResponse> {
-    let (draft, reason) = responses_snapshot(raw)?;
+    let (draft, reason) = responses_snapshot(raw).map_err(|e| billed(e, responses_usage(raw)))?;
     if raw.get("output").is_none()
         && !raw["output_text"].is_string()
         && reason == ModelOutputStopReason::EndTurn

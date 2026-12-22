@@ -203,7 +203,16 @@ impl AgentRuntimeService {
         }
         let prior = tx.lock(KIND_DAEMON_PROCESS_ARTIFACT, &pid).await?;
         let art = self
-            .stage_artifact(&mut *tx, &agent, content_type, Some(filename), bytes)
+            .stage_artifact_with_id(
+                &mut *tx,
+                &agent,
+                PublicId::new(IdKind::Artifact),
+                content_type,
+                Some(filename),
+                bytes,
+                // Like the output of the process that wrote the file.
+                TaintLevel::Untrusted,
+            )
             .await?;
         let next = StoredResource {
             id: pid,

@@ -238,6 +238,57 @@ async fn errors_inside_successful_http_responses_are_not_empty_answers() {
 }
 
 #[tokio::test]
+async fn an_unusable_completed_response_reports_its_usage() {
+    let tokens = json!({"input_tokens":7,"output_tokens":3});
+    let chat = |choice: Value| json!({"choices":[choice],"usage":{"prompt_tokens":7,"completion_tokens":3}});
+    let call = vec![function("one", json!("{"))];
+    let responses = json!({
+        "status":"completed","output":[response_item("one", json!("{"))],"usage":tokens
+    });
+    let conflict = json!({"status":"completed","output":[],"usage":tokens});
+    let item = json!({"type":"function_call","call_id":"one","name":"run","arguments":""});
+    for (fmt, stream, wire) in [
+        (
+            Chat,
+            false,
+            chat(json!({"finish_reason":"tool_calls","message":{"tool_calls":call}})).to_string(),
+        ),
+        (
+            Chat,
+            true,
+            sse(&[chat(json!({"finish_reason":"stop","delta":{"tool_calls":[
+                {"index":0,"id":"one","function":{"name":"run","arguments":"{}"}}
+            ]}}))])
+                + "data: [DONE]\n\n",
+        ),
+        (Responses, false, responses.to_string()),
+        (
+            Responses,
+            true,
+            sse(&[
+                json!({"type":"response.output_item.added","output_index":0,"item":item}),
+                json!({"type":"response.completed","response":conflict}),
+            ]),
+        ),
+        (
+            Messages,
+            false,
+            json!({"stop_reason":"tool_use","content":[],"usage":tokens}).to_string(),
+        ),
+    ] {
+        let error = invoke(fmt, stream, wire).await.unwrap_err();
+        let usage = error.billed_usage.expect("reported usage");
+        assert_eq!(
+            (usage.input_tokens_total, usage.output_tokens_total),
+            (7, 3),
+            "{fmt:?} {stream}"
+        );
+    }
+    let failed = invoke(Chat, false, "{}").await.unwrap_err();
+    assert!(failed.billed_usage.is_none());
+}
+
+#[tokio::test]
 async fn invalid_tool_arguments_never_become_an_executable_empty_object() {
     for args in [
         json!("{"),

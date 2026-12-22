@@ -1,8 +1,8 @@
 //! Byte-bounded NDJSON and SSE decoders. Only protocol terminal events end
 //! a successful stream, a transport EOF cannot complete an outstanding call.
 use super::protocol::{
-    Draft, PendingCall, calls_in, chat_choice, chat_reason, messages_reason, reject_provider_error,
-    responses_snapshot, string, upstream,
+    Draft, PendingCall, billed, calls_in, chat_choice, chat_reason, messages_reason,
+    reject_provider_error, responses_snapshot, responses_usage, string, upstream,
 };
 use super::*;
 use serde_json::Value;
@@ -417,7 +417,16 @@ pub(super) async fn parse_openai_responses_sse_stream(
     })
     .await?;
     let obj = final_obj.ok_or_else(|| upstream("missing terminal Responses object"))?;
-    let (mut snapshot, mut reason) = responses_snapshot(&obj)?;
+    responses_result(&obj, draft, pending, req).map_err(|e| billed(e, responses_usage(&obj)))
+}
+
+fn responses_result(
+    obj: &Value,
+    draft: Draft,
+    pending: BTreeMap<usize, ResponseCall>,
+    req: &ModelInvokeRequest,
+) -> DomainResult<ModelInvokeResponse> {
+    let (mut snapshot, mut reason) = responses_snapshot(obj)?;
     snapshot.refused |= draft.refused;
     if obj["status"] == "completed" && !snapshot.refused {
         for (idx, mut entry) in pending {

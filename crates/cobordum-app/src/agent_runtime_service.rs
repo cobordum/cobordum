@@ -1053,7 +1053,7 @@ impl AgentRuntimeService {
                         "runtime lease lost before model dispatch",
                     ));
                 }
-                // Only a successful attempt records spend. Retries can
+                // Only an attempt with reported usage records spend. Retries can
                 // straddle the UTC day, week or month boundary.
                 let started_at = self.deps.clock.now();
                 let invoke_outcome = tokio::select! {
@@ -1067,13 +1067,13 @@ impl AgentRuntimeService {
                         break;
                     }
                     Some(Ok(r)) => {
-                        model_res_opt = Some(Ok((r, root_profile, started_at)));
+                        model_res_opt = Some((Ok(r), root_profile, started_at));
                         break;
                     }
                     Some(Err(err)) => {
                         let Some(backoff) = model_retry_delay(&mcc_id.encode(), attempt, &err)
                         else {
-                            model_res_opt = Some(Err(err));
+                            model_res_opt = Some((Err(err), root_profile, started_at));
                             break;
                         };
                         let sleep_ms = backoff.num_milliseconds() as u64;
@@ -1096,7 +1096,7 @@ impl AgentRuntimeService {
                     }
                 }
             }
-            let Some(model_res) = model_res_opt else {
+            let Some((model_res, root_profile, model_started_at)) = model_res_opt else {
                 return Ok(TurnRunSummary {
                     turn_id,
                     final_response,
@@ -1112,46 +1112,37 @@ impl AgentRuntimeService {
                 });
             };
 
-            let (mut model_resp, root_profile, model_started_at) = match model_res {
-                Ok((r, profile, started)) => {
-                    self.deps.metrics.record_model_call(
-                        &compiled.definition.model.provider_config,
-                        &compiled.definition.model.name,
-                        r.usage.input_tokens_total,
-                        r.usage.output_tokens_total,
-                        call_start.elapsed().as_secs_f64(),
-                        true,
-                    );
-                    (r, profile, started)
-                }
-                Err(err) => {
-                    self.deps.metrics.record_model_call(
-                        &compiled.definition.model.provider_config,
-                        &compiled.definition.model.name,
-                        0,
-                        0,
-                        call_start.elapsed().as_secs_f64(),
-                        false,
-                    );
-                    return Err(err);
-                }
+            // Charge a completed provider call even if its answer is invalid
+            // or cancellation arrives before delivery.
+            let billed = match &model_res {
+                Ok(response) => Some(&response.usage),
+                Err(error) => error.billed_usage.as_deref(),
             };
-
-            // Charge a completed provider call even if cancellation arrives before delivery.
-            total_input_tokens =
-                total_input_tokens.saturating_add(model_resp.usage.input_tokens_total);
-            total_output_tokens =
-                total_output_tokens.saturating_add(model_resp.usage.output_tokens_total);
-            self.record_usage(
-                agent,
-                &model.provider_config,
-                &model.name,
-                &model_resp.usage,
-                &selected,
-                root_profile,
-                model_started_at,
-            )
-            .await?;
+            let (input_tokens, output_tokens) =
+                billed.map_or((0, 0), |u| (u.input_tokens_total, u.output_tokens_total));
+            self.deps.metrics.record_model_call(
+                &compiled.definition.model.provider_config,
+                &compiled.definition.model.name,
+                input_tokens,
+                output_tokens,
+                call_start.elapsed().as_secs_f64(),
+                model_res.is_ok(),
+            );
+            total_input_tokens = total_input_tokens.saturating_add(input_tokens);
+            total_output_tokens = total_output_tokens.saturating_add(output_tokens);
+            if let Some(usage) = billed {
+                self.record_usage(
+                    agent,
+                    &model.provider_config,
+                    &model.name,
+                    usage,
+                    &selected,
+                    root_profile,
+                    model_started_at,
+                )
+                .await?;
+            }
+            let mut model_resp = model_res?;
 
             // C1: Re-check cancelled/archived after LLM returns before emitting output or running tools.
             if self
@@ -1860,13 +1851,14 @@ impl AgentRuntimeService {
                                 || art.id.encode().starts_with(prefix)
                                 || art.filename.as_deref().is_some_and(|f| f.contains(prefix))
                             {
-                                entries.push(serde_json::json!({
+                                let entry = serde_json::json!({
                                     "path": full,
                                     "filename": art.filename,
                                     "content_type": art.content_type,
                                     "size_bytes": art.size_bytes,
                                     "digest": art.digest,
-                                }));
+                                });
+                                entries.push((entry, art.taint));
                             }
                         }
                     }
@@ -1891,11 +1883,14 @@ impl AgentRuntimeService {
                             .list_memory_files(store.id, sub_prefix)
                             .await?
                         {
-                            entries.push(serde_json::json!({
-                                "path": format!("/memory/{}/{}", store.name, f.path),
-                                "size_bytes": f.size_bytes,
-                                "digest": f.digest,
-                            }));
+                            entries.push((
+                                serde_json::json!({
+                                    "path": format!("/memory/{}/{}", store.name, f.path),
+                                    "size_bytes": f.size_bytes,
+                                    "digest": f.digest,
+                                }),
+                                TaintLevel::Trusted,
+                            ));
                         }
                     }
                 } else if let Some(stores) = &compiled.definition.memory_stores {
@@ -1910,25 +1905,37 @@ impl AgentRuntimeService {
                                 .list_memory_files(store.id, None)
                                 .await?
                             {
-                                entries.push(serde_json::json!({
-                                    "path": format!("/memory/{}/{}", store.name, f.path),
-                                    "size_bytes": f.size_bytes,
-                                    "digest": f.digest,
-                                }));
+                                entries.push((
+                                    serde_json::json!({
+                                        "path": format!("/memory/{}/{}", store.name, f.path),
+                                        "size_bytes": f.size_bytes,
+                                        "digest": f.digest,
+                                    }),
+                                    TaintLevel::Trusted,
+                                ));
                             }
                         }
                     }
                 }
                 let total = entries.len();
-                let paged: Vec<serde_json::Value> =
-                    entries.into_iter().skip(offset).take(limit).collect();
+                // A process on a machine chooses the names of the files it uploads.
+                let mut taint = TaintLevel::Trusted;
+                let paged: Vec<serde_json::Value> = entries
+                    .into_iter()
+                    .skip(offset)
+                    .take(limit)
+                    .map(|(entry, level)| {
+                        taint = taint.join(level);
+                        entry
+                    })
+                    .collect();
                 let val = serde_json::json!({
                     "entries": paged,
                     "total": total,
                     "offset": offset,
                     "limit": limit,
                 });
-                Ok((val.to_string(), Some(val), TaintLevel::Trusted))
+                Ok((val.to_string(), Some(val), taint))
             }
             "storage_read" => {
                 let path = tc

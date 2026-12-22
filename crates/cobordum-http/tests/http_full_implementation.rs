@@ -1973,6 +1973,14 @@ async fn round1_security_regressions_c2_c4_h1_h4_h5_m1_m4_m5_l2() {
     assert_eq!(up["path"], format!("/artifacts/{art_id}"));
     assert_eq!(up["size_bytes"], payload.len());
     assert_eq!(up["digest"], digest);
+    let stored = app
+        .deps
+        .resources
+        .get(cobordum_app::agent_runtime_service::KIND_ARTIFACT, art_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.payload["taint"], "untrusted");
     let dl = client
         .get(format!(
             "{base}/api/v1/daemon/processes/{}/file",

@@ -788,7 +788,7 @@ impl AgentRuntimeService {
             Err(err) => return Err(err),
         };
         result.blocks = blocks;
-        result.bound_visible()?;
+        result.bound_visible(tc.taint)?;
         let blocks = &result.blocks;
         advance(tc, ToolCallState::Completed)?;
         tc.outcome = Some(outcome);

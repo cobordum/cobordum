@@ -308,18 +308,25 @@ impl AgentRuntimeService {
             .authorize_model_dispatch(&agent, &selected, provider_config, name, binding, &mut req)
             .await?;
         let started_at = self.deps.clock.now();
-        let response = self.deps.model_provider.invoke(req).await?;
-        self.record_usage(
-            &agent,
-            provider_config,
-            name,
-            &response.usage,
-            &selected,
-            scope,
-            started_at,
-        )
-        .await?;
-        Ok(response)
+        let result = self.deps.model_provider.invoke(req).await;
+        // A completed call is charged even if its answer is invalid.
+        let billed = match &result {
+            Ok(response) => Some(&response.usage),
+            Err(error) => error.billed_usage.as_deref(),
+        };
+        if let Some(usage) = billed {
+            self.record_usage(
+                &agent,
+                provider_config,
+                name,
+                usage,
+                &selected,
+                scope,
+                started_at,
+            )
+            .await?;
+        }
+        result
     }
 
     /// Preparing history, discovering tools and waiting to retry may take
