@@ -858,7 +858,10 @@ impl AgentRuntimeService {
         let mut triggered_guardrails = Vec::new();
         let (opening_input, open_seq) = self
             .admit_input(agent, opening_input, owner, true, &mut triggered_guardrails)
-            .await?;
+            .await?
+            .ok_or_else(|| {
+                DomainError::contract_violation("inbound message blocked by guardrail policy")
+            })?;
         let mut current_taint = agent.taint_level;
 
         let mut invoked_tools = Vec::new();

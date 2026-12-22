@@ -198,7 +198,7 @@ Model candidate priority order (strictly evaluated 1 through 7):
 6. **`ModelOrigin::OutputLimit` (`Continue`)**: Prior model call hit `max_tokens` (`output_limit.event_sequence > max_normal_input_sequence`).
 7. **`ModelOrigin::Checkpoint` (`Start`)**: Compaction checkpoint completed and is ready to resume normal generation.
 
-A worker checks the exact lease generation before it commits a queue claim. The claim, any increase to the agent’s taint level and the sanitized input event commit together. A guardrail denial consumes the input without adding it to model history. A canceled owner can close its interrupted turn, but cannot publish a context checkpoint or start another provider attempt.
+A worker checks the exact lease generation before it commits a queue claim. The claim, any increase to the agent’s taint level and the sanitized input event commit together. A guardrail denial consumes the input without adding it to model history. A denied opening message fails its turn. A denied steering message is recorded in the audit log and the running turn continues. A canceled owner can close its interrupted turn, but cannot publish a context checkpoint or start another provider attempt.
 
 Steering joins the current turn at a model boundary after all earlier tool results are durable. Before each transient retry, the worker takes one more snapshot of pending steering inputs. If it admits any, it rebuilds history from the event log, refits the request to the same remaining token allowance and rechecks dispatch policy. Ordinary queued messages wait for the next turn. No retry performs the preceding tools again.
 

@@ -1439,6 +1439,70 @@ async fn incomplete_responses_never_authorize_parsed_tools() {
 }
 
 #[tokio::test]
+async fn blocked_steering_is_consumed_without_ending_the_turn() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let (signal, wait) = (entered.clone(), resume.clone());
+    let app = build_app_with_async_mock_configured(
+        SandboxIsolationMode::Direct,
+        move |req| {
+            let (signal, wait) = (signal.clone(), wait.clone());
+            async move {
+                assert!(!format!("{:?}", req.messages).contains("blocked input"));
+                if matches!(req.messages.last(), Some(ModelChatMessage::Tool { .. })) {
+                    return Ok(text_resp("done"));
+                }
+                signal.notify_one();
+                wait.notified().await;
+                Ok(tool_call_resp("time", "get_current_time", json!({})))
+            }
+        },
+        |deps| {
+            deps.config.queue_only_async = true;
+            deps.config.default_guardrails.custom_blocked_patterns = vec!["blocked input".into()];
+        },
+    )
+    .await;
+    let (ctx, _, org, project) = setup_user_org_project(&app).await;
+    let (agent, _) = launch(&app, &ctx, org, project, "", None).await;
+    let send = |text, mode| {
+        app.agent_runtime.send_input(
+            &ctx,
+            org,
+            project,
+            agent.id,
+            new_msg(text),
+            mode,
+            None,
+            false,
+        )
+    };
+    send("start", AgentInputDeliveryMode::Queued).await.unwrap();
+    let steer = async {
+        entered.notified().await;
+        let (input, _) = send("blocked input", AgentInputDeliveryMode::Steering)
+            .await
+            .unwrap();
+        resume.notify_one();
+        input.id
+    };
+    let (summary, steering) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(run_next(&app, agent.id), steer)
+    })
+    .await
+    .unwrap();
+    assert_eq!(summary.final_response, "done");
+    assert!(inputs(&app, "received").await.is_empty());
+    let entries = app.deps.audit_log.list(Some(org), 0, 500).await.unwrap();
+    let blocked: Vec<_> = entries
+        .iter()
+        .filter(|e| e.action == "guardrail.input_blocked")
+        .collect();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].details["input_id"], json!(steering));
+}
+
+#[tokio::test]
 async fn cancel_during_model_invocation_ignores_steering_and_drains_queued_work() {
     let entered = Arc::new(tokio::sync::Notify::new());
     let calls = Arc::new(AtomicUsize::new(0));
