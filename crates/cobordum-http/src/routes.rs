@@ -722,9 +722,11 @@ fi
 
 chmod 0755 "${{TMPDIR_WORK}}/${{ARTIFACT}}"
 TARGET_PATH="${{INSTALL_DIR%/}}/${{BIN_NAME}}"
+mkdir -p "$INSTALL_DIR" 2>/dev/null || true
 if [ -w "$INSTALL_DIR" ]; then
   mv "${{TMPDIR_WORK}}/${{ARTIFACT}}" "$TARGET_PATH"
 elif command -v sudo >/dev/null 2>&1; then
+  sudo mkdir -p "$INSTALL_DIR"
   sudo mv "${{TMPDIR_WORK}}/${{ARTIFACT}}" "$TARGET_PATH"
 else
   echo "Cannot write to ${{INSTALL_DIR}} and sudo is unavailable" >&2

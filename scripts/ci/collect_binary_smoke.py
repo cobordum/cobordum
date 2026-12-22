@@ -92,8 +92,9 @@ def smoke_daemon_installer(script: str, daemon_bin: Path, work: Path, api_url: s
     host = os.uname()
     arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}[host.machine]
     asset = f"cobordum-daemon-{host.sysname.lower()}-{arch}"
-    release, install, state, temp = (work / name for name in ("release", "bin", "state", "tmp"))
-    for path in (release, install, temp):
+    release, install, state, temp = (work / name for name in ("release", "new/bin", "state", "tmp"))
+    # The installer creates its target, which a new Mac does not have.
+    for path in (release, temp):
         path.mkdir()
     installer = work / "installer.sh"
     installer.write_text(script, encoding="utf-8")
