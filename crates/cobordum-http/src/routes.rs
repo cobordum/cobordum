@@ -940,6 +940,12 @@ struct PasswordResetRequestReq {
     email: String,
 }
 
+/// Bound the resets still running after their responses.
+static PASSWORD_RESETS: Semaphore = Semaphore::const_new(64);
+
+/// Only a registered address stores a token and waits for the mail provider.
+/// Do that work after the response, so that neither its status nor its
+/// latency reveals whether the account exists.
 async fn auth_password_reset_request(
     State(app): State<Application>,
     Json(req): Json<PasswordResetRequestReq>,
@@ -952,7 +958,18 @@ async fn auth_password_reset_request(
         "too many password reset requests; try again later",
     )
     .await?;
-    let _ = app.auth_org.request_password_reset(&email).await?;
+    if !app.deps.config.password_reset_enabled {
+        return Err(DomainError::forbidden("password reset is disabled").into());
+    }
+    let permit = PASSWORD_RESETS
+        .try_acquire()
+        .map_err(|_| DomainError::rate_limited("password reset is busy; try again later", 5))?;
+    tokio::spawn(async move {
+        let _permit = permit;
+        if let Err(err) = app.auth_org.request_password_reset(&email).await {
+            tracing::error!(%err, "password reset request failed");
+        }
+    });
     Ok((
         StatusCode::ACCEPTED,
         Json(serde_json::json!({"status": "ok"})),

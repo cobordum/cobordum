@@ -22,7 +22,7 @@ use cobordum_ports::storage::{ResourceFilter, ResourceWritePort, StoredResource}
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use subtle::ConstantTimeEq;
 
 mod accounts;
@@ -89,6 +89,8 @@ pub struct ProjectGrant {
 pub struct AuthOrgService {
     deps: Arc<AppDeps>,
     audit: AuditService,
+    /// Checked in place of a missing password. See `check_password`.
+    decoy_hash: Arc<OnceLock<String>>,
 }
 
 impl std::fmt::Debug for AuthOrgService {
@@ -99,7 +101,11 @@ impl std::fmt::Debug for AuthOrgService {
 
 impl AuthOrgService {
     pub fn new(deps: Arc<AppDeps>, audit: AuditService) -> Self {
-        Self { deps, audit }
+        Self {
+            deps,
+            audit,
+            decoy_hash: Arc::default(),
+        }
     }
 
     /// Single-use codes keep their expiry for routine maintenance, but

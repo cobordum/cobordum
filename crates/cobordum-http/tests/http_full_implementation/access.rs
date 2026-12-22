@@ -1076,3 +1076,92 @@ async fn anonymous_limits_follow_the_account_and_reject_unbounded_identifiers() 
         .list(KIND_DEVICE_FLOW, None, None, None, true);
     assert!(flows.await.unwrap().is_empty());
 }
+
+/// A mail provider that never answers.
+struct StalledEmail;
+
+#[async_trait::async_trait]
+impl cobordum_ports::observability::EmailPort for StalledEmail {
+    async fn send_email(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> cobordum_domain::error::DomainResult<()> {
+        std::future::pending().await
+    }
+}
+
+#[derive(Default)]
+struct CountingHasher(std::sync::atomic::AtomicUsize);
+
+impl cobordum_ports::crypto::PasswordHasherPort for CountingHasher {
+    fn hash_password(&self, password: &str) -> cobordum_domain::error::DomainResult<String> {
+        Argon2idPasswordHasher.hash_password(password)
+    }
+    fn verify_password(
+        &self,
+        password: &str,
+        hash: &str,
+    ) -> cobordum_domain::error::DomainResult<bool> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Argon2idPasswordHasher.verify_password(password, hash)
+    }
+}
+
+#[tokio::test]
+async fn login_and_password_reset_do_not_reveal_which_accounts_exist() {
+    let store = Arc::new(UnifiedSqlStore::connect("sqlite::memory:").await.unwrap());
+    let hasher = Arc::new(CountingHasher::default());
+    let (addr, app) = spawn_server_with(true, store, |deps| {
+        deps.email = Arc::new(StalledEmail);
+        deps.password_hasher = hasher.clone();
+    })
+    .await;
+    let (known, _) = user(&app, "known@example.org").await;
+    let client = reqwest::Client::new();
+    let post = |path: &str, body: Value| {
+        client
+            .post(format!("http://{addr}/api/auth/{path}"))
+            .timeout(std::time::Duration::from_secs(10))
+            .json(&body)
+            .send()
+    };
+    let mut replies = Vec::new();
+    for email in ["known@example.org", "unknown@example.org"] {
+        let before = hasher.0.load(std::sync::atomic::Ordering::SeqCst);
+        let login = post("login", json!({"email": email, "password": "wrong"}))
+            .await
+            .unwrap();
+        assert_eq!(login.status(), 401);
+        let checks = hasher.0.load(std::sync::atomic::Ordering::SeqCst) - before;
+        assert_eq!(checks, 1, "{email} must cost one password check");
+        let login: Value = login.json().await.unwrap();
+        let reset = post("password-reset/request", json!({"email": email}))
+            .await
+            .expect("the response must not wait for the mail provider");
+        assert_eq!(reset.status(), 202);
+        replies.push((
+            login["code"].clone(),
+            login["error"].clone(),
+            reset.text().await.unwrap(),
+        ));
+    }
+    assert_eq!(replies[0], replies[1]);
+    // The request for the known account is still carried out.
+    let id = known.principal_id.encode();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let audit = app.audit.list(None, 0, 100).await.unwrap();
+            if audit.iter().any(|entry| {
+                entry.action == "auth.password_reset_requested"
+                    && entry.resource_id.as_ref() == Some(&id)
+            }) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}

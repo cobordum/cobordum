@@ -1,6 +1,41 @@
 use super::*;
+use tokio::sync::Semaphore;
+
+/// Each check fills 19 MiB of memory and a CPU core. An anonymous caller can
+/// request one for any address, so bound them per process.
+static PASSWORD_CHECKS: Semaphore = Semaphore::const_new(4);
+const PASSWORD_CHECK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl AuthOrgService {
+    /// Take the same path whether or not the account has a password, or the
+    /// response time reveals which addresses are registered.
+    async fn check_password(&self, password: &str, hash: Option<String>) -> DomainResult<bool> {
+        let permit = tokio::time::timeout(PASSWORD_CHECK_WAIT, PASSWORD_CHECKS.acquire())
+            .await
+            .map_err(|_| DomainError::rate_limited("sign-in is busy; try again later", 5))?
+            .map_err(|e| DomainError::internal(e.to_string()))?;
+        let service = self.clone();
+        let password = password.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let hasher = &service.deps.password_hasher;
+            if let Some(hash) = hash {
+                return hasher.verify_password(&password, &hash);
+            }
+            let decoy = match service.decoy_hash.get() {
+                Some(hash) => hash,
+                None => {
+                    let hash = hasher.hash_password("no account uses this password")?;
+                    service.decoy_hash.get_or_init(|| hash)
+                }
+            };
+            hasher.verify_password(&password, decoy)?;
+            Ok(false)
+        })
+        .await
+        .map_err(|e| DomainError::internal(e.to_string()))?
+    }
+
     pub async fn signup_request(&self, raw_email: &str) -> DomainResult<String> {
         if !self.deps.config.signup_enabled {
             return Err(DomainError::forbidden("signup is disabled"));
@@ -81,6 +116,8 @@ impl AuthOrgService {
             .ok_or_else(|| DomainError::unauthorized("invalid or expired verification token"))
     }
 
+    /// The result and duration depend on whether the account exists. Never
+    /// expose either to an anonymous caller.
     pub async fn request_password_reset(&self, raw_email: &str) -> DomainResult<Option<String>> {
         if !self.deps.config.password_reset_enabled {
             return Err(DomainError::forbidden("password reset is disabled"));
@@ -308,29 +345,26 @@ impl AuthOrgService {
     }
 
     pub async fn login(&self, raw_email: &str, password: &str) -> DomainResult<AuthSessionTokens> {
+        let invalid = || DomainError::unauthorized("invalid email or password");
         let email = normalize_email(raw_email)?;
-        let Some(user_rec) = self
+        let user = self
             .deps
             .resources
             .find_by_name(KIND_USER, None, None, &email)
-            .await?
-        else {
-            return Err(DomainError::unauthorized("invalid email or password"));
+            .await?;
+        // Look up a credential even for an unknown address.
+        let id = user.as_ref().map_or("", |row| row.id.as_str());
+        let credential = self.deps.resources.get(KIND_CREDENTIAL, id).await?;
+        let hash = credential
+            .as_ref()
+            .and_then(|row| row.payload["password_hash"].as_str())
+            .filter(|hash| !hash.is_empty())
+            .map(str::to_owned);
+        let verified = self.check_password(password, hash).await?;
+        let (Some(user_rec), Some(cred_rec)) = (user, credential) else {
+            return Err(invalid());
         };
-        let Some(cred_rec) = self
-            .deps
-            .resources
-            .get(KIND_CREDENTIAL, &user_rec.id)
-            .await?
-        else {
-            return Err(DomainError::unauthorized("invalid email or password"));
-        };
-        let hash = cred_rec
-            .payload
-            .get("password_hash")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        if !self.deps.password_hasher.verify_password(password, hash)? {
+        if !verified {
             let _ = self
                 .audit
                 .record(
@@ -345,7 +379,7 @@ impl AuthOrgService {
                     serde_json::json!({}),
                 )
                 .await;
-            return Err(DomainError::unauthorized("invalid email or password"));
+            return Err(invalid());
         }
         let uid = PublicId::parse(IdKind::User, &user_rec.id)?;
         let mut tx = self.deps.resources.begin_resource_write().await?;
@@ -354,7 +388,7 @@ impl AuthOrgService {
             || cred_rec.state.as_deref() != Some("active")
             || tx.lock(KIND_CREDENTIAL, &account.id).await?.as_ref() != Some(&cred_rec)
         {
-            return Err(DomainError::unauthorized("invalid email or password"));
+            return Err(invalid());
         }
         let user: User = deserialize(&account)?;
         let tokens = self.issue_browser_session(&mut *tx, user.clone()).await?;

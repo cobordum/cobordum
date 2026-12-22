@@ -865,7 +865,7 @@ async fn audited_app() -> (Arc<AuditedStore>, Application) {
         rewritten: AtomicU64::new(0),
         entries_read: AtomicU64::new(0),
     });
-    let (_, app) = spawn_server_configured(true, inner, |deps| {
+    let (_, app) = spawn_server_with(true, inner, |deps| {
         deps.clock = audited.clone();
         deps.audit_log = audited.clone();
     })
@@ -969,7 +969,7 @@ async fn due_inputs_are_released_before_a_failing_audit_pass() {
         }
     }
     let store = Arc::new(UnifiedSqlStore::connect("sqlite::memory:").await.unwrap());
-    let (addr, app) = spawn_server_configured(true, store.clone(), |deps| {
+    let (addr, app) = spawn_server_with(true, store.clone(), |deps| {
         deps.audit_log = Arc::new(Unreadable(store));
     })
     .await;

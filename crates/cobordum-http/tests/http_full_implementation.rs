@@ -69,13 +69,14 @@ async fn spawn_server_with_bus(
     store: Arc<UnifiedSqlStore>,
     event_bus: Arc<dyn cobordum_ports::event_bus::EventBusPort>,
 ) -> (SocketAddr, Application) {
-    spawn_server_configured(allow_insecure, store, |deps| deps.event_bus = event_bus).await
+    spawn_server_with(allow_insecure, store, |deps| deps.event_bus = event_bus).await
 }
 
-async fn spawn_server_configured(
+/// Replace individual ports before the server starts.
+async fn spawn_server_with(
     allow_insecure: bool,
     store: Arc<UnifiedSqlStore>,
-    configure: impl FnOnce(&mut AppDeps),
+    adjust: impl FnOnce(&mut AppDeps),
 ) -> (SocketAddr, Application) {
     let ssrf = SsrfPolicy {
         allowlist: Vec::new(),
@@ -115,7 +116,7 @@ async fn spawn_server_configured(
         webhook_delivery: Arc::clone(&outbound) as _,
         otel_delivery: outbound as _,
     };
-    configure(&mut deps);
+    adjust(&mut deps);
     let app = Application::new(Arc::new(deps));
     let router = cobordum_http::build_router(app.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
