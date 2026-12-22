@@ -1899,7 +1899,8 @@ fn last_verdict(text: &str) -> Option<String> {
                 .trim_start_matches("__")
                 .trim_end_matches("__")
         })
-        .find(|word| !word.is_empty())?
+        .find(|word| !word.is_empty())
+        .unwrap_or_default()
         .to_ascii_lowercase();
     let line = value.to_ascii_lowercase();
     let line = line.trim_start_matches(|c: char| !c.is_alphanumeric());
@@ -1919,18 +1920,21 @@ fn last_verdict(text: &str) -> Option<String> {
     Some(token)
 }
 
-/// The last verdict, on the line of its heading or below it.
+/// The last verdict, on the line of its heading or below it. Empty if the
+/// heading has no word: then the text around it must not decide either.
 fn last_verdict_value(text: &str) -> Option<&str> {
-    let mut below = None;
-    for line in text.lines().rev().filter(|line| !line.trim().is_empty()) {
-        if let Some(value) = last_directive(line, "verdict") {
+    let readable = |text: &&str| text.contains(char::is_alphanumeric);
+    let mut below = "";
+    // Skips code fences and rules too.
+    for line in text.lines().rev().filter(readable) {
+        if let Some(value) = last_directive(line, "verdict").filter(readable) {
             return Some(value);
         }
         let label = line.trim_matches(|c: char| !c.is_alphanumeric());
-        if below.is_some() && label.eq_ignore_ascii_case("verdict") && line.contains(':') {
-            return below;
+        if label.eq_ignore_ascii_case("verdict") && line.contains(':') {
+            return Some(below);
         }
-        below = Some(line);
+        below = line;
     }
     None
 }

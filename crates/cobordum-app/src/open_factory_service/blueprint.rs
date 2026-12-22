@@ -635,7 +635,10 @@ fn only_target<'a>(edges: &[&'a CompiledBlueprintEdge]) -> Option<&'a str> {
 
 #[cfg(test)]
 mod routing_tests {
-    use super::{CompiledBlueprintEdge, DomainResult, last_verdict, next_stage_directive};
+    use super::{
+        CompiledBlueprintEdge, DomainResult, deterministic_verdict_matches, last_verdict,
+        next_stage_directive,
+    };
 
     #[test]
     fn directives_keep_the_full_stage_name_and_use_the_last_occurrence() -> DomainResult<()> {
@@ -710,6 +713,10 @@ mod routing_tests {
                 "changes_requested",
             ),
             ("## VERDICT:\nfail\n\nFixed.\nVERDICT: pass", "pass"),
+            ("Tests pass.\n**VERDICT:**\n```\nfail\n```", "fail"),
+            ("Tests pass.\n*VERDICT:*\nfail", "fail"),
+            ("Tests pass.\n***VERDICT:***\nfail", "fail"),
+            ("Tests pass.\n**VERDICT:**", ""),
             ("Tests pass.\n**VERDICT:**\n\n`fail`", "fail"),
             ("__VERDICT: pass__ - all tests green", "pass"),
             (
@@ -728,5 +735,6 @@ mod routing_tests {
         ] {
             assert_eq!(last_verdict(text).as_deref(), Some(verdict), "{text}");
         }
+        assert!(!deterministic_verdict_matches("verdict is pass", "", ""));
     }
 }
