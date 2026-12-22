@@ -1890,14 +1890,16 @@ fn directive_label(value: &str) -> &str {
 /// with spaces or hyphens. With spaces, nothing but punctuation may follow,
 /// unlike in "changes requested earlier are resolved".
 fn last_verdict(text: &str) -> Option<String> {
-    let value = last_directive(text, "verdict")?;
-    // The emphasis may enclose the whole directive and leave one marker here.
+    let value = last_directive(text, "verdict").or_else(|| verdict_on_its_own_line(text))?;
+    // Emphasis may stand alone or leave one marker at the word.
     let token = value
         .split_whitespace()
-        .next()?
-        .trim_matches(['.', ',', ';', ':', '*', '`', '\'', '"'])
-        .trim_start_matches("__")
-        .trim_end_matches("__")
+        .map(|word| {
+            word.trim_matches(['.', ',', ';', ':', '*', '`', '\'', '"'])
+                .trim_start_matches("__")
+                .trim_end_matches("__")
+        })
+        .find(|word| !word.is_empty())?
         .to_ascii_lowercase();
     let line = value.to_ascii_lowercase();
     let line = line.trim_start_matches(|c: char| !c.is_alphanumeric());
@@ -1914,7 +1916,21 @@ fn last_verdict(text: &str) -> Option<String> {
             return Some(known.to_owned());
         }
     }
-    (!token.is_empty()).then_some(token)
+    Some(token)
+}
+
+/// `VERDICT:` with the word below it.
+fn verdict_on_its_own_line(text: &str) -> Option<&str> {
+    let mut lines = text.lines().filter(|line| !line.trim().is_empty()).rev();
+    let mut below = lines.next()?;
+    for line in lines {
+        let label = line.trim_matches(|c: char| !c.is_alphanumeric());
+        if label.eq_ignore_ascii_case("verdict") && line.contains(':') {
+            return Some(below);
+        }
+        below = line;
+    }
+    None
 }
 
 /// Match the entire stage name before tolerating Markdown and case changes.

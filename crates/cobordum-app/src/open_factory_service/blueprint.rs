@@ -704,6 +704,8 @@ mod routing_tests {
             ),
             ("VERDICT: needs-spec.", "needs_spec"),
             ("**VERDICT: pass**.", "pass"),
+            ("Tests pass.\n**VERDICT: ** fail", "fail"),
+            ("Tests pass.\n**VERDICT:**\n\n`fail`", "fail"),
             ("__VERDICT: pass__ - all tests green", "pass"),
             (
                 "**VERDICT: changes_requested** - two blockers",
