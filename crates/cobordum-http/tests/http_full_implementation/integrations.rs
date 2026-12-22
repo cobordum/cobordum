@@ -113,7 +113,10 @@ impl Fixture {
         self.post(&format!("integrations/{id}/subscriptions"),json!({"agent_id":agent,"event_kinds":["message"],"conversation_kind":"channel","conversation_key":"C100"}),status).await
     }
     async fn slack(&self, id: &str, team: &str) -> usize {
-        let body=json!({"team_id":team,"event_id":id,"event":{"type":"message","channel":"C100","text":"fixture"}}).to_string();
+        self.slack_event(json!({"team_id":team,"event_id":id,"event":{"type":"message","channel":"C100","text":"fixture"}})).await
+    }
+    async fn slack_event(&self, body: Value) -> usize {
+        let body = body.to_string();
         let ts = self.app.deps.clock.now().timestamp();
         let mut mac = HmacSha256::new_from_slice(b"test-key").unwrap();
         mac.update(format!("v0:{ts}:{body}").as_bytes());
@@ -142,6 +145,70 @@ impl Fixture {
             .list(KIND_AGENT_INPUT, Some(&self.org), None, Some(agent), false)
             .await
             .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn one_slack_message_starts_one_turn() {
+    let f = Fixture::new().await;
+    let itg = f.integration("slack_thread", json!({})).await;
+    f.attach(&itg, &f.agent, 201).await;
+    let send = async |id: &str, event: Value| {
+        let mut full = json!({"channel":"C100","type":"message","text":"deploy","user":"U1"});
+        full.as_object_mut()
+            .unwrap()
+            .extend(event.as_object().unwrap().clone());
+        f.slack_event(json!({"team_id":"T1","api_app_id":"A1","event_id":id,"event":full}))
+            .await
+    };
+    // One mention arrives as two events with different IDs.
+    assert_eq!(
+        send("E1", json!({"type":"app_mention","ts":"1.1"})).await,
+        1
+    );
+    assert_eq!(send("E2", json!({"ts":"1.1"})).await, 0);
+    for (id, ignored) in [
+        (
+            "E3",
+            json!({"ts":"1.2","subtype":"message_changed","text":null}),
+        ),
+        ("E4", json!({"ts":"1.3","subtype":"message_deleted"})),
+        ("E5", json!({"ts":"1.4","subtype":"channel_join"})),
+        ("E6", json!({"ts":"1.5","text":" "})),
+        ("E7", json!({"ts":"1.6","bot_id":"B1","app_id":"A1"})),
+        (
+            "E8",
+            json!({"ts":"1.7","bot_id":"B1","bot_profile":{"app_id":"A1"}}),
+        ),
+    ] {
+        assert_eq!(send(id, ignored).await, 0, "{id}");
+    }
+    for (id, accepted) in [
+        ("E9", json!({"ts":"1.8"})),
+        ("E10", json!({"ts":"1.9","subtype":"thread_broadcast"})),
+        (
+            "E11",
+            json!({"ts":"2.0","subtype":"bot_message","bot_id":"B2","app_id":"A2"}),
+        ),
+    ] {
+        assert_eq!(send(id, accepted).await, 1, "{id}");
+    }
+    assert_eq!(f.inputs(&f.agent).await.len(), 4);
+}
+
+#[tokio::test]
+async fn canceling_the_backlog_keeps_an_answer_to_a_paused_turn() {
+    let f = Fixture::new().await;
+    let itg = f.integration("slack_thread", json!({})).await;
+    f.attach(&itg, &f.agent, 201).await;
+    assert_eq!(f.slack("E1", "T1").await, 1);
+    let resources = &f.app.deps.resources;
+    let mut row = f.inputs(&f.agent).await.pop().unwrap();
+    for (kind, status) in [("interaction_response", 409), ("content", 200)] {
+        row.payload["input_kind"] = json!(kind);
+        resources.upsert(row.clone()).await.unwrap();
+        let path = format!("agents/{}/inputs/{}/cancel", f.agent, row.id);
+        f.post(&path, json!({}), status).await;
     }
 }
 

@@ -437,6 +437,22 @@ fn slack_action_body(headers: &HeaderMap, raw: &Bytes) -> DomainResult<Value> {
     }
 }
 
+/// Edits, deletions and channel notices repeat or only describe other messages. The app's own
+/// posts must not start another turn, or an agent could answer itself.
+fn is_new_slack_message(body: &Value, event: &Value, text: &str) -> bool {
+    let subtype = event.get("subtype").and_then(Value::as_str);
+    let has_content = matches!(
+        subtype,
+        None | Some("bot_message" | "file_share" | "me_message" | "thread_broadcast")
+    );
+    let app = body.get("api_app_id").and_then(Value::as_str);
+    let author = event
+        .get("app_id")
+        .or_else(|| event.pointer("/bot_profile/app_id"))
+        .and_then(Value::as_str);
+    has_content && !text.trim().is_empty() && (app.is_none() || app != author)
+}
+
 pub(super) async fn slack_events_webhook(
     State(app): State<Application>,
     headers: HeaderMap,
@@ -476,15 +492,26 @@ pub(super) async fn slack_events_webhook(
             .get("text")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
-        // Dedup key: prefer top-level/event `event_id`, then per-message `ts` (NEVER `thread_ts`), then SHA-256 of raw body
-        let event_id = body
+        let is_message = matches!(ev_type, "app_mention" | "message");
+        if is_message && !is_new_slack_message(&body, ev, text) {
+            return Ok(Json(serde_json::json!({"ok": true, "dispatched": 0})));
+        }
+        // Slack sends `app_mention` and `message` with different event IDs for one mention, so a
+        // message is identified by its own `ts` (NEVER `thread_ts`). Otherwise prefer `event_id`,
+        // then the SHA-256 of the raw body.
+        let message_id = msg_ts.map(|ts| format!("slack:{channel}:{ts}"));
+        let provider_id = body
             .get("event_id")
             .or_else(|| ev.get("event_id"))
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
-            .or_else(|| msg_ts.map(|ts| format!("slack:{channel}:{ts}")))
-            .unwrap_or_else(|| format!("slack:sha256:{}", hex::encode(Sha256::digest(&raw_body))));
+            .map(str::to_owned);
+        let event_id = if is_message {
+            message_id.or(provider_id)
+        } else {
+            provider_id.or(message_id)
+        }
+        .unwrap_or_else(|| format!("slack:sha256:{}", hex::encode(Sha256::digest(&raw_body))));
         let mapped_kind = match ev_type {
             "app_mention" | "message" => "message",
             other => other,

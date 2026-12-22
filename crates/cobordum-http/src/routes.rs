@@ -1709,6 +1709,13 @@ async fn cancel_agent_input(
         "agent input not found",
     )
     .await?;
+    // Without its answer, a paused turn could never continue.
+    if rec.payload["input_kind"] != "content" {
+        return Err(DomainError::conflict(
+            "only content inputs can be canceled; cancel the agent to abandon a paused turn",
+        )
+        .into());
+    }
     // Race the same claim as the worker. A terminal row must survive for idempotent retries.
     // A scheduled row may be released between our read and the first compare-and-swap.
     let now = app.deps.clock.now();
