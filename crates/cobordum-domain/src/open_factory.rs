@@ -6237,6 +6237,216 @@ fn scan_direct_references(
     refs
 }
 
+/// The parts of a component that name other components. `None` means inherited.
+struct ComponentReferences {
+    extends: Option<SharedRef>,
+    runner: Option<String>,
+    workers: Option<Vec<String>>,
+}
+
+fn own_value(field: &FieldOverride<String>) -> Option<String> {
+    match field {
+        FieldOverride::Value(value) => Some(value.clone()),
+        FieldOverride::Omitted | FieldOverride::Null => None,
+    }
+}
+
+impl From<&RawWorker> for ComponentReferences {
+    fn from(raw: &RawWorker) -> Self {
+        Self {
+            extends: raw.extends.clone(),
+            runner: own_value(&raw.runner),
+            workers: raw.spawnable_by.clone(),
+        }
+    }
+}
+
+impl From<&RawAutomation> for ComponentReferences {
+    fn from(raw: &RawAutomation) -> Self {
+        let workers = raw.worker.iter().cloned().collect();
+        Self {
+            extends: raw.extends.clone(),
+            runner: own_value(&raw.runner),
+            workers: (raw.worker.is_some() || raw.stage.is_some()).then_some(workers),
+        }
+    }
+}
+
+impl From<&RawScorer> for ComponentReferences {
+    fn from(raw: &RawScorer) -> Self {
+        Self {
+            extends: raw.extends.clone(),
+            runner: own_value(&raw.runner),
+            workers: raw.target.as_ref().map(|target| match target {
+                ScorerTarget::Workers { workers } => workers.clone(),
+                ScorerTarget::Stages { .. } | ScorerTarget::Task => Vec::new(),
+            }),
+        }
+    }
+}
+
+impl LoadedImportSource {
+    fn references(
+        &self,
+        kind: SharedKind,
+        name: &str,
+        local_files: &BTreeMap<String, String>,
+    ) -> Option<ComponentReferences> {
+        let path = component_path(kind, name)?;
+        let content = self.files.get(&path)?;
+        match kind {
+            SharedKind::Workers => self
+                .raw_worker(&path, content, local_files)
+                .ok()
+                .map(|raw| (&*raw).into()),
+            SharedKind::Automations => self
+                .raw_automation(&path, content, local_files)
+                .ok()
+                .map(|raw| (&*raw).into()),
+            SharedKind::Scorers => self
+                .raw_scorer(&path, content, local_files)
+                .ok()
+                .map(|raw| (&*raw).into()),
+            _ => None,
+        }
+    }
+}
+
+fn component_path(kind: SharedKind, name: &str) -> Option<String> {
+    match kind {
+        SharedKind::Workers => Some(format!("workers/{name}/worker.md")),
+        SharedKind::Automations => Some(format!("automations/{name}/automation.md")),
+        SharedKind::Scorers => Some(format!("scorers/{name}/scorer.md")),
+        _ => None,
+    }
+}
+
+fn local_references(kind: SharedKind, path: &str, content: &str) -> Option<ComponentReferences> {
+    let overrides = path.contains("/@");
+    match kind {
+        SharedKind::Workers => parse_raw_worker(content, path, overrides, None)
+            .ok()
+            .map(|raw| (&raw).into()),
+        SharedKind::Automations => parse_raw_automation(content, path, overrides, None)
+            .ok()
+            .map(|raw| (&raw).into()),
+        SharedKind::Scorers => parse_raw_scorer(content, path, overrides, None)
+            .ok()
+            .map(|raw| (&raw).into()),
+        _ => None,
+    }
+}
+
+/// Shared components can name each other. A shared component that a local one extends is only
+/// compiled when something else names it, so these references count too. Follow only names that
+/// stay in effect: a base that a local component replaces may not be valid on its own.
+fn collect_shared_references(
+    bundle: &OpenFactoryBundle,
+    loaded_sources: &BTreeMap<String, LoadedImportSource>,
+    refs: &mut DirectReferenceIndex,
+) {
+    let files = &bundle.files;
+    let find = |kind, key: &str| {
+        let (alias, name) = key.strip_prefix('@')?.split_once('/')?;
+        loaded_sources.get(alias)?.references(kind, name, files)
+    };
+    // Record what one component names, including through its bases, and return those bases.
+    let follow = |kind, first: ComponentReferences, refs: &mut DirectReferenceIndex| {
+        let mut bases = BTreeSet::new();
+        let (mut runner, mut workers) = (None, None);
+        let mut next = Some(first);
+        while let Some(current) = next.take() {
+            runner = runner.or(current.runner);
+            workers = workers.or(current.workers);
+            if let Some(SharedRef::Import { alias, name }) = current.extends {
+                let key = format!("@{alias}/{name}");
+                if bases.insert(key.clone()) {
+                    next = find(kind, &key);
+                }
+            }
+        }
+        let shared = |name: &String| parse_shared_import_ref(name).is_some();
+        refs.runners.extend(
+            runner
+                .iter()
+                .filter(|name| shared(name))
+                .map(|name| canonicalize_component_key(name)),
+        );
+        refs.workers.extend(
+            workers
+                .iter()
+                .flatten()
+                .filter(|name| shared(name))
+                .map(|name| canonicalize_component_key(name)),
+        );
+        bases
+    };
+
+    let mut extended_workers = BTreeSet::new();
+    for kind in [
+        SharedKind::Automations,
+        SharedKind::Scorers,
+        SharedKind::Workers,
+    ] {
+        let mut extended = BTreeSet::new();
+        let mut selected = BTreeSet::new();
+        for src in loaded_sources.values() {
+            let available = src.discover_kind_names(kind);
+            let names = src.selected_names(kind, &available);
+            selected.extend(names.iter().map(|name| format!("@{}/{name}", src.alias)));
+        }
+        for (path, content) in files {
+            let Some(name) = component_name(kind, path) else {
+                continue;
+            };
+            let Some(mut own) = local_references(kind, path, content) else {
+                continue;
+            };
+            if let Some((alias, base)) = name.strip_prefix('@').and_then(|n| n.split_once('/')) {
+                // An override changes the shared component in place.
+                own.extends = Some(SharedRef::Import {
+                    alias: alias.to_owned(),
+                    name: base.to_owned(),
+                });
+                follow(kind, own, refs);
+                selected.remove(name);
+            } else {
+                extended.extend(follow(kind, own, refs));
+            }
+        }
+        for key in selected.difference(&extended) {
+            if let Some(own) = find(kind, key) {
+                follow(kind, own, refs);
+            }
+        }
+        if matches!(kind, SharedKind::Workers) {
+            extended_workers = selected.intersection(&extended).cloned().collect();
+        }
+    }
+    // Compiling a worker because it is named can bring in the workers that it names.
+    while let Some(key) = extended_workers
+        .iter()
+        .find(|key| refs.workers.contains(*key))
+        .cloned()
+    {
+        extended_workers.remove(&key);
+        if let Some(own) = find(SharedKind::Workers, &key) {
+            follow(SharedKind::Workers, own, refs);
+        }
+    }
+}
+
+fn component_name(kind: SharedKind, path: &str) -> Option<&str> {
+    let (prefix, suffix) = match kind {
+        SharedKind::Workers => ("workers/", "/worker.md"),
+        SharedKind::Automations => ("automations/", "/automation.md"),
+        SharedKind::Scorers => ("scorers/", "/scorer.md"),
+        _ => return None,
+    };
+    let name = path.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    (name.starts_with('@') || !name.contains('/')).then_some(name)
+}
+
 // =============================================================================
 // 11. Skills Discovery
 // =============================================================================
@@ -6692,12 +6902,13 @@ fn compile_factory(
     }
 
     // Pre-scan direct references to `<alias>/<name>` across Factory resources (SPEC §4.1)
-    let direct_refs = scan_direct_references(
+    let mut direct_refs = scan_direct_references(
         bundle,
         &effective_worker_defaults,
         &effective_scorer_defaults,
         raw_blueprint.as_ref(),
     );
+    collect_shared_references(bundle, &loaded_sources, &mut direct_refs);
 
     // 4. Discover skills (imported shared skills -> Factory-wide local skills)
     // A local skill replaces an imported one of the same name.
@@ -9984,6 +10195,73 @@ blueprint:
             "---\nworkerRole: review\n---\nMine.\n",
         );
         expect(&compile_open_factory(&local).unwrap(), "ci", "rev");
+    }
+
+    #[test]
+    fn extending_a_shared_component_keeps_it_available_to_the_others() {
+        let runner = "platform: {os: linux, linux: {dockerImage: debian}}\n";
+        let shared = OpenFactoryBundle::new()
+            .with_file("runners/ci.yaml", runner)
+            .with_file(
+                "workers/rev/worker.md",
+                "---\nrunner: ci\nspawnableBy: [helper]\n---\nReview.\n",
+            )
+            .with_file("workers/helper/worker.md", "---\n---\nHelp.\n")
+            .with_file(
+                "workers/bare/worker.md",
+                "---\nworkerRole: foreman\n---\nLead.\n",
+            )
+            .with_file(
+                "automations/nightly/automation.md",
+                "---\nworker: rev\ntriggers: [{provider: github, event: push}]\n---\nRun.\n",
+            )
+            .with_file(
+                "automations/lead/automation.md",
+                "---\nworker: bare\ntriggers: [{provider: github, event: tag}]\n---\nRun.\n",
+            );
+        let import = |automations: &str| {
+            minimal_bundle()
+                .with_file(
+                    "imports/corp.yaml",
+                    format!("source: acme/shared\nworkers: {{include: [\"*\"], exclude: [bare]}}\nrunners: {{include: [\"*\"]}}\nautomations: {{include: [{automations}]}}\n"),
+                )
+                .with_imported_source("corp", shared.clone())
+        };
+        let plain = compile_open_factory(&import("nightly")).unwrap();
+        assert!(plain.workers.contains_key("@corp/rev"));
+
+        // Local extensions of the worker, of the worker that may start it, and of its runner.
+        let extended = import("nightly")
+            .with_file("workers/dev/worker.md", "---\nextends: corp/rev\n---\n")
+            .with_file("workers/aid/worker.md", "---\nextends: corp/helper\n---\n")
+            .with_file("runners/own.yaml", "extends: corp/ci\n");
+        let compiled = compile_open_factory(&extended).unwrap();
+        assert_eq!(
+            compiled.automations["@corp/nightly"],
+            plain.automations["@corp/nightly"]
+        );
+        for name in ["@corp/rev", "@corp/helper"] {
+            assert_eq!(compiled.workers[name], plain.workers[name]);
+        }
+        assert!(compiled.runners.contains_key("@corp/ci"));
+
+        // A name that the local component replaces must not bring the base back. Here that
+        // base would be a second foreman.
+        let replaced = import("lead")
+            .with_file(
+                "imports/corp.yaml",
+                "source: acme/shared\nworkers: {include: [bare]}\nautomations: {include: [lead]}\n",
+            )
+            .with_file(
+                "workers/foreman/worker.md",
+                "---\nextends: corp/bare\n---\n",
+            )
+            .with_file(
+                "automations/own/automation.md",
+                "---\nextends: corp/lead\nworker: foreman\n---\n",
+            );
+        let compiled = compile_open_factory(&replaced).unwrap();
+        assert!(!compiled.workers.contains_key("@corp/bare"));
     }
 
     #[test]
