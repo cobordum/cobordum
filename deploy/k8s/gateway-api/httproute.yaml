@@ -27,11 +27,14 @@ spec:
       backendRefs:
         - name: cobordum-api
           port: 80
-    # Short-lived discovery, installer, and probe routes
+    # Short-lived discovery, OAuth, installer, and probe routes
     - matches:
         - path:
             type: PathPrefix
             value: /.well-known
+        - path:
+            type: PathPrefix
+            value: /oauth
         - path:
             type: PathPrefix
             value: /install

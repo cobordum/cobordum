@@ -370,6 +370,14 @@ class TestEvidenceTools(unittest.TestCase):
         self.assertTrue(check([worker.replace("name: metrics", "name: http"), monitor]))
         self.assertTrue(check([worker, monitor.replace("- cobordum-worker", "- cobordum-api")]))
 
+    def test_every_route_covers_the_paths_that_clients_discover(self) -> None:
+        check = collect_infra_contracts.check_public_paths
+        root = Path(collect_infra_contracts.__file__).resolve().parents[2] / "deploy/k8s"
+        for path in ("base/ingress.yaml", "gateway-api/httproute.yaml"):
+            route = (root / path).read_text(encoding="utf-8")
+            self.assertEqual(check([route]), [])
+            self.assertEqual(len(check([route.replace("/oauth", "/other")])), 1)
+
     def test_pool_runner_requires_explicit_database_and_all_named_successes(self) -> None:
         deployment = "postgres://example.invalid/deployment"
         isolated = "postgresql://example.invalid/tests"

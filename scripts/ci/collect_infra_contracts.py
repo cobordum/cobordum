@@ -97,6 +97,20 @@ def check_metrics_targets(docs: List[str]) -> List[str]:
     return violations
 
 
+PUBLIC_PATHS = ("/api", "/mcp", "/oauth", "/.well-known", "/install")
+
+
+def check_public_paths(docs: List[str]) -> List[str]:
+    """Every Ingress or HTTPRoute must route all paths that clients discover."""
+    violations: List[str] = []
+    for doc in docs:
+        kind = re.search(r"(?m)^kind:\s*(Ingress|HTTPRoute)\s*$", doc)
+        if kind:
+            routed = re.findall(r"(?m)^[\s-]*(?:path|value):\s*(/\S*)\s*$", doc)
+            violations += [f"{kind.group(1)} does not route {p}" for p in PUBLIC_PATHS if p not in routed]
+    return violations
+
+
 def check_per_workload_hardening(docs: List[str]) -> tuple[bool, List[str]]:
     """Verify every Deployment/Job/StatefulSet workload starting with cobordum- is hardened individually."""
     violations: List[str] = []
@@ -172,6 +186,7 @@ def main() -> int:
             _, hardening_violations = check_per_workload_hardening(docs)
             hardening_violations.extend(check_overlay_roles(name, docs))
             hardening_violations.extend(check_metrics_targets(docs))
+            hardening_violations.extend(check_public_paths(docs))
             hardened_ok = not hardening_violations
 
             routing_exposes_metrics = False
