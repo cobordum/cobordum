@@ -192,10 +192,20 @@ fn a_daemon_from_before_the_lock_is_recognised_by_its_socket() {
 
 #[test]
 fn restart_stops_an_earlier_daemon_that_listens_elsewhere() {
+    restart_replaces_an_earlier_daemon("daemon.sock", "new.sock");
+}
+
+#[test]
+fn restart_stops_an_earlier_daemon_on_the_given_socket() {
+    restart_replaces_an_earlier_daemon("own.sock", "own.sock");
+}
+
+/// No configuration was saved in either case.
+fn restart_replaces_an_earlier_daemon(running: &str, given: &str) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let _cleanup = Installed(dir);
-    let socket = dir.join("daemon.sock");
+    let socket = dir.join(running);
     let mut old = Reaped(
         Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "unlocked_daemon_stand_in"])
@@ -208,7 +218,7 @@ fn restart_stops_an_earlier_daemon_that_listens_elsewhere() {
     eventually("the stand-in must listen", || socket.exists());
     let restart = daemon(dir)
         .arg("--ipc-socket")
-        .arg(dir.join("new.sock"))
+        .arg(dir.join(given))
         .arg("restart")
         .stdout(Stdio::piped())
         .spawn()
@@ -284,4 +294,16 @@ fn call_needs_only_the_socket_it_was_given() {
     let request = server.join().unwrap();
     assert_eq!(request["name"], "get_time");
     assert_eq!(request["input"]["zone"], "utc");
+}
+
+#[test]
+fn help_does_not_show_the_machine_token() {
+    let help = Command::new(env!("CARGO_BIN_EXE_cobordum-daemon"))
+        .env("COBORDUM_MACHINE_TOKEN", "cbdm_private")
+        .arg("--help")
+        .output()
+        .unwrap();
+    let text = String::from_utf8(help.stdout).unwrap();
+    assert!(text.contains("COBORDUM_MACHINE_TOKEN"), "{text}");
+    assert!(!text.contains("cbdm_private"), "{text}");
 }

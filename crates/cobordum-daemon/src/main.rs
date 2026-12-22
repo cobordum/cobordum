@@ -76,7 +76,7 @@ struct DaemonCli {
     #[arg(long, env = "COBORDUM_API_URL")]
     api_url: Option<String>,
 
-    #[arg(long, env = "COBORDUM_MACHINE_TOKEN")]
+    #[arg(long, env = "COBORDUM_MACHINE_TOKEN", hide_env_values = true)]
     machine_token: Option<String>,
 
     /// Directory storing daemon config, PID file, IPC socket, and installed skills.
@@ -1799,11 +1799,19 @@ fn connection_settings(
     )
 }
 
-/// Where the running daemon listens, whatever this command line says.
-fn saved_socket(state_dir: &Path, saved: Option<&DaemonConfigFile>) -> PathBuf {
-    saved
+/// Where the running daemon listens: on the saved socket, whatever this
+/// command line says, or on the given one if it was never installed.
+async fn running_socket(
+    state_dir: &Path,
+    saved: Option<&DaemonConfigFile>,
+    given: &Path,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let saved = saved
         .and_then(|saved| saved.ipc_socket.as_ref())
-        .map_or_else(|| state_dir.join("daemon.sock"), PathBuf::from)
+        .map_or_else(|| state_dir.join("daemon.sock"), PathBuf::from);
+    let elsewhere = instance::find(state_dir, &saved).await?.is_none()
+        && instance::find(state_dir, given).await?.is_some();
+    Ok(if elsewhere { given.to_owned() } else { saved })
 }
 
 #[tokio::main]
@@ -1885,7 +1893,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
             );
             if !no_start {
-                instance::stop(&state_dir, &saved_socket(&state_dir, saved_cfg.as_ref())).await?;
+                let running = running_socket(&state_dir, saved_cfg.as_ref(), &ipc_socket).await?;
+                instance::stop(&state_dir, &running).await?;
                 let pid = instance::spawn_installed(&state_dir, Vec::new()).await?;
                 println!(
                     "{}",
@@ -1907,7 +1916,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         DaemonCommand::Restart => {
-            instance::stop(&state_dir, &saved_socket(&state_dir, saved_cfg.as_ref())).await?;
+            let running = running_socket(&state_dir, saved_cfg.as_ref(), &ipc_socket).await?;
+            instance::stop(&state_dir, &running).await?;
             let installed = load_config_file(&state_dir).is_some();
             if !installed && cli.machine_token.is_none() {
                 return Err(format!(
