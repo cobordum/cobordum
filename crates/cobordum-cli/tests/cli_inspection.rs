@@ -147,56 +147,49 @@ fn validate_accepts_json_that_escapes_characters_as_surrogate_pairs() {
 #[cfg(unix)]
 #[test]
 fn ctrl_c_works_while_a_worker_answer_is_read_from_stdin() {
-    use std::process::{Child, Stdio};
+    use std::io::Write;
+    use std::process::Stdio;
     use std::time::{Duration, Instant};
     let run = PublicId::new(IdKind::OpenFactoryRun).encode();
     let question = PublicId::new(IdKind::AgentInteraction).encode();
-    let start = || {
-        cli()
-            .args(["factory", "worker", &run, "--question", &question])
-            .args(["--resolution", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap()
-    };
-    let end = |child: &mut Child| {
+    let mut children: Vec<_> = (0..8)
+        .map(|_| {
+            cli()
+                .args(["factory", "worker", &run, "--question", &question])
+                .args(["--resolution", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for child in &mut children {
+        // A busy computer can take many seconds to start the program. This is
+        // more than a pipe holds, so it returns once the program reads.
+        let text = vec![b' '; 1024 * 1024];
+        child.stdin.as_mut().unwrap().write_all(&text).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    for child in &mut children {
+        assert!(child.try_wait().unwrap().is_none(), "it must wait");
+        Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap();
+        // The runtime waits 5 seconds for its own blocked threads.
         let deadline = Instant::now() + Duration::from_secs(4);
-        while Instant::now() < deadline {
+        let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
-                return Some(status);
+                break Some(status);
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
             }
             std::thread::sleep(Duration::from_millis(20));
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        None
-    };
-    // A busy computer can take seconds to start the program. A signal before
-    // it has a handler ends it without an exit code: then wait longer.
-    for delay in [1, 4, 16] {
-        let mut children: Vec<_> = (0..8).map(|_| start()).collect();
-        std::thread::sleep(Duration::from_secs(delay));
-        for child in &mut children {
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "it must wait for stdin"
-            );
-            Command::new("kill")
-                .args(["-INT", &child.id().to_string()])
-                .status()
-                .unwrap();
-        }
-        let ended: Vec<_> = children.iter_mut().map(end).collect();
-        assert!(ended.iter().all(Option::is_some), "Ctrl-C was ignored");
-        if ended
-            .iter()
-            .flatten()
-            .all(|status| status.code() == Some(130))
-        {
-            return;
-        }
+        };
+        assert_eq!(status.and_then(|status| status.code()), Some(130));
     }
-    panic!("the program never handled the signal");
 }
