@@ -1166,7 +1166,7 @@ pub(super) fn metric(app: &Application, name: &str) -> f64 {
 }
 
 #[tokio::test]
-async fn a_judge_gets_the_granted_window_and_metrics_separate_models_from_tools() {
+async fn a_judge_gets_the_window_it_needs_and_metrics_separate_models_from_tools() {
     let windows = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = windows.clone();
     let app = build_app_with_async_mock_configured(
@@ -1179,8 +1179,10 @@ async fn a_judge_gets_the_granted_window_and_metrics_separate_models_from_tools(
                 Ok(if judge {
                     text_resp(r#"{"score_pct":100,"reason":"fine"}"#)
                 } else if req.messages.len() == 1 {
-                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
                     tool_call_resp("clock", "get_current_time", json!({}))
+                } else if format!("{:?}", req.messages).contains("at length") {
+                    text_resp(&"sunny ".repeat(5000))
                 } else {
                     text_resp("sunny")
                 })
@@ -1209,6 +1211,9 @@ async fn a_judge_gets_the_granted_window_and_metrics_separate_models_from_tools(
         )
         .await
         .unwrap();
+    let mut long = rubric_case();
+    long.case_id = "long".into();
+    long.input_message = "predict at length".into();
     let evals = &app.eval_learning;
     let suite = evals
         .create_eval_suite(
@@ -1218,7 +1223,7 @@ async fn a_judge_gets_the_granted_window_and_metrics_separate_models_from_tools(
             "judged".into(),
             String::new(),
             config.id,
-            vec![rubric_case()],
+            vec![rubric_case(), long],
             100,
         )
         .await
@@ -1226,12 +1231,15 @@ async fn a_judge_gets_the_granted_window_and_metrics_separate_models_from_tools(
     let run = evals.run_eval_suite(&ctx, suite.id, None, None).await;
     let run = run.unwrap();
     assert!(run.passed, "{run:?}");
-    let agent = (false, Some(8192));
-    let expected = [agent, agent, (true, Some(100_000))];
-    assert_eq!(*windows.lock().unwrap(), expected);
-    assert_eq!(metric(&app, "cobordum_model_calls_total"), 3.0);
-    assert_eq!(metric(&app, "cobordum_tool_calls_total"), 1.0);
-    assert!(metric(&app, "cobordum_model_call_duration_seconds_sum") >= 1.5);
+    // A judge keeps the agent's window unless its request needs more.
+    let mut windows = windows.lock().unwrap().clone();
+    windows.sort();
+    let expected = [(true, Some(8192)), (true, Some(100_000))];
+    assert_eq!(windows[4..], expected);
+    assert_eq!(windows[..4], [(false, Some(8192)); 4]);
+    assert_eq!(metric(&app, "cobordum_model_calls_total"), 6.0);
+    assert_eq!(metric(&app, "cobordum_tool_calls_total"), 2.0);
+    assert!(metric(&app, "cobordum_model_call_duration_seconds_sum") >= 2.0);
     assert!(metric(&app, "cobordum_tool_call_duration_seconds_sum") < 1.0);
     let text = app.deps.metrics.render_prometheus();
     assert!(text.lines().any(|line| {

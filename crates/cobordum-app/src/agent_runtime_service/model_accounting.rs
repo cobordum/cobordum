@@ -297,14 +297,21 @@ impl AgentRuntimeService {
         let mut req = connection.request(selected.provider_slug.clone(), instruction);
         req.messages = vec![ModelChatMessage::User { content }];
         req.max_output_tokens = Some(limit);
-        // The agent's window is for its own history. Judges get the whole grant.
-        let context = selected.limits.context_window_tokens.or(context);
-        selected.apply_options(&mut req, agent_id, None, context);
+        let granted = selected.limits.context_window_tokens;
+        selected.apply_options(&mut req, agent_id, None, granted);
         req.reasoning_effort
             .clone_from(&selected.limits.options.default_reasoning_effort);
-        req.max_output_tokens = selected
-            .request_budget(&req, 0)?
-            .fit(estimate_request_tokens(&req)?)?;
+        let input = estimate_request_tokens(&req)?;
+        let output = selected.request_budget(&req, 0)?.fit(input)?;
+        // Ollama reloads a model whose window changes. Keep the agent's own
+        // unless this request needs more of what was granted.
+        if let Some(own) = context.filter(|own| granted.is_none_or(|most| *own < most)) {
+            req.options.context_window_tokens = Some(own);
+            if selected.request_budget(&req, 0)?.fit(input).ok() != Some(output) {
+                req.options.context_window_tokens = granted;
+            }
+        }
+        req.max_output_tokens = output;
         let scope = self
             .authorize_model_dispatch(&agent, &selected, provider_config, name, binding, &mut req)
             .await?;
