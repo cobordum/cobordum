@@ -355,6 +355,15 @@ fn a_restart_that_cannot_succeed_leaves_the_daemon_running() {
         .unwrap();
     assert!(!restart.status.success());
     assert!(String::from_utf8_lossy(&restart.stderr).contains("install"));
+    // Nor may a key that the new daemon could not read.
+    for command in ["restart", "install"] {
+        let key = ["--broker-pubkey-json", "@/missing/keys.json", command];
+        let refused = run(dir, &key);
+        assert!(!refused.status.success(), "{command}");
+        let error = String::from_utf8_lossy(&refused.stderr).into_owned();
+        assert!(error.contains("/missing/keys.json"), "{error}");
+    }
+    assert!(!dir.join("config.json").exists());
     assert!(running.0.try_wait().unwrap().is_none());
     assert_eq!(json(&run(dir, &["status"]))["pid"], running.0.id());
 }

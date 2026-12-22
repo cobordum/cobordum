@@ -1131,6 +1131,15 @@ fn load_inline_or_file_json(raw: &str) -> Result<serde_json::Value, Box<dyn std:
     Ok(serde_json::from_str(&content)?)
 }
 
+fn broker_verifier(key: Option<&str>) -> Result<BrokerPqcVerifier, Box<dyn std::error::Error>> {
+    match key {
+        Some(raw) => Ok(BrokerPqcVerifier::from_json_value(
+            &load_inline_or_file_json(raw)?,
+        )?),
+        None => Ok(BrokerPqcVerifier::empty()),
+    }
+}
+
 async fn read_bounded_json(
     resp: reqwest::Response,
     label: &str,
@@ -1650,13 +1659,8 @@ async fn run_daemon_until(
         .timeout(Duration::from_secs(30))
         .build()?;
 
-    let verifier = Arc::new(Mutex::new(match &cfg.broker_pubkey_json {
-        Some(raw) => {
-            let val = load_inline_or_file_json(raw)?;
-            BrokerPqcVerifier::from_json_value(&val)?
-        }
-        None => BrokerPqcVerifier::empty(),
-    }));
+    let verifier = broker_verifier(cfg.broker_pubkey_json.as_deref())?;
+    let verifier = Arc::new(Mutex::new(verifier));
 
     let supervisor = ProcessSupervisor::new();
     let ws_out_tx_slot: Arc<Mutex<Option<mpsc::Sender<WsOutbound>>>> = Arc::new(Mutex::new(None));
@@ -1885,6 +1889,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(raw) => Some(absolute_key_file(raw)?),
                 None => None,
             };
+            broker_verifier(broker_pubkey_json.as_deref())?;
             let cfg = DaemonConfigFile {
                 api_url,
                 machine_token: token,
@@ -1938,6 +1943,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .into());
             }
+            // An installed daemon ignores the variable, but not the flag.
+            let flagged = args.value_source("broker_pubkey_json")
+                == Some(clap::parser::ValueSource::CommandLine);
+            let key = cli.broker_pubkey_json.as_deref();
+            let key = key.filter(|_| flagged || !installed).or_else(|| {
+                let saved = saved_cfg.as_ref()?;
+                saved.broker_pubkey_json.as_deref()
+            });
+            broker_verifier(key)?;
             let running = running_socket(&state_dir, saved_cfg.as_ref(), &ipc_socket).await?;
             instance::stop(&state_dir, &running).await?;
             let flags = instance::given_flags(&args);
