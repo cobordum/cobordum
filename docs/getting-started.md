@@ -320,7 +320,7 @@ Remote mode also applies to `swarm run`, `eval run` and `factory run|list|status
 
 The ledger uses a SHA3-256 chain and signed checkpoints. `audit-verify` reads an existing database directly and never runs migrations. Set `COBORDUM_DATABASE_URL` or `--database-url` to select it. `COBORDUM_URL` only selects the HTTP server for the public key download.
 
-For a signed checkpoint, provide the matching public key file or signing seed. Development servers without a configured seed generate a new signer on startup. Save the public key bundle before stopping such a server.
+For a signed checkpoint, provide the matching public key file or signing seed. Development servers without a configured seed all sign with the same built-in key, which proves nothing to others. Earlier versions made a new key at every start. If such a development database now fails verification, run `DELETE FROM audit_checkpoints` on it once. Never do this on a production database.
 
 ```sh
 # Existing local SQLite database without a signed checkpoint
@@ -339,6 +339,6 @@ cobordum audit-verify --database-url "${COBORDUM_DATABASE_URL:?Set the database 
 - [Creating & Running Agents](./agents.md) — Agent YAML v1 reference, all 33 built-in tools, human approvals, custom tools, MCP servers, memory stores, skills, subagents, SSE streaming, budgets, cron triggers, and webhooks.
 - [Multi-Agent Swarms](./swarms.md) — Orchestrate cooperating agents with DAG dependencies, peer messaging, modular `config_file` manifests, and Dual-Sandbox isolation.
 - [Evals & Self-Recursive Learning](./evals-and-learning.md) — Gate agent changes with deterministic/rubric eval suites and bounded self-recursive learning cycles.
-- [Multiple Installations, Tenants & Machines](./multi-installation.md) — Multi-org RBAC, remote `cobordum-daemon` hosts, 14 sandbox machine pool providers, and Kubernetes overlays.
+- [Multiple Installations, Tenants & Machines](./multi-installation.md) — Multi-org RBAC, remote `cobordum-daemon` hosts, sandbox machine pool providers, and Kubernetes overlays.
 - [Building Software Factories](./software-factories.md) — End-to-end automated delivery pipelines combining swarms, GitHub/Slack/Discord integrations, cron triggers, and eval gates.
 - [CLI & API Reference](./cli-and-api-reference.md) — Complete flag, environment variable, HTTP route, `/mcp`, and `/metrics` reference.

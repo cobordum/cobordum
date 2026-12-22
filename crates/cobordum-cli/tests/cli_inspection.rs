@@ -132,3 +132,13 @@ fn help_shows_environment_variable_names_without_bearer_or_database_credentials(
     assert!(!help.contains("dummy-"));
     assert!(help.contains("proj_"));
 }
+
+#[test]
+fn validate_accepts_json_that_escapes_characters_as_surrogate_pairs() {
+    let temp = tempfile::tempdir().unwrap();
+    let manifest = temp.path().join("agent.json");
+    let text = r#"{"version":"v1","instruction":"Smile \ud83d\ude00","model":{"provider_config":"local","name":"demo"}}"#;
+    std::fs::write(&manifest, text).unwrap();
+    let out = cli().arg("validate").arg(&manifest).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+}

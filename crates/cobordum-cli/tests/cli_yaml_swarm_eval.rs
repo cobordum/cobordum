@@ -1426,3 +1426,71 @@ agents:
         serde_json::from_slice(&verify_out.stdout).expect("valid JSON from audit-verify");
     assert_eq!(verify_json["verification"]["valid"], true);
 }
+
+/// The command runs in its own process group, so Ctrl-C only reaches the CLI.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_a_local_run_stops_its_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pid_file = tmp.path().join("pid");
+    let command = format!("echo $$ > '{}'; sleep 60", pid_file.display());
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(ollama_responder(move |_| {
+            ollama_tool_call_json(
+                "call-1",
+                "run_command",
+                serde_json::json!({"command": command}),
+            )
+        }))
+        .mount(&mock_server)
+        .await;
+    let agent = tmp.path().join("agent.yaml");
+    std::fs::write(
+        &agent,
+        r#"version: v1
+instruction: "Run the command."
+model:
+  provider_config: local-ollama
+  name: mock-ollama-model
+tools:
+  run_command: {enabled: true, permission: {mode: always_allow}}
+"#,
+    )
+    .unwrap();
+    let mut run = Command::new(env!("CARGO_BIN_EXE_cobordum"))
+        .arg("run")
+        .arg(&agent)
+        .args(["-m", "go", "--ephemeral", "--allow-local-exec"])
+        .args(["--provider-url", &mock_server.uri()])
+        .env_remove("COBORDUM_URL")
+        .env_remove("COBORDUM_SANDBOX_MODE")
+        .spawn()
+        .unwrap();
+    let signal = |signal: &str, pid: &str| {
+        Command::new("kill")
+            .args([signal, pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    let wait_until = async |check: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !check() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        check()
+    };
+    let started = || std::fs::read_to_string(&pid_file).is_ok_and(|pid| pid.ends_with('\n'));
+    let ready = wait_until(&started).await;
+    signal("-INT", &run.id().to_string());
+    let status = run.wait().unwrap();
+    assert!(ready, "the command must start");
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    let gone = wait_until(&|| !signal("-0", pid.trim())).await;
+    signal("-KILL", pid.trim());
+    assert!(gone, "the command kept running");
+    assert_eq!(status.code(), Some(130));
+}
