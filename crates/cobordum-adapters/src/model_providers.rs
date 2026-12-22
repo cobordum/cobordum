@@ -167,14 +167,32 @@ impl ReqwestModelProvider {
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 error.code = ErrorCode::RateLimited;
             }
+            // 529 is Anthropic's overload response.
             // Never replay a malformed success, ordinary 4xx or partial stream.
-            error.transient = matches!(status.as_u16(), 408 | 429 | 500 | 502..=504);
+            error.transient = matches!(status.as_u16(), 408 | 429 | 500 | 502..=504 | 529);
             if error.transient {
                 error.retry_after_seconds = retry_after_seconds;
             }
             return Err(error);
         }
         Ok(resp)
+    }
+}
+
+/// OpenAI's reasoning models reject `max_tokens`. Many compatible servers
+/// know no other field, so only use the new one on OpenAI's own hosts.
+fn chat_output_limit_field(base_url: &str) -> &'static str {
+    let openai = url::Url::parse(base_url).is_ok_and(|url| {
+        url.host_str().is_some_and(|host| {
+            host == "api.openai.com"
+                || host.ends_with(".api.openai.com")
+                || host.ends_with(".openai.azure.com")
+        })
+    });
+    if openai {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
     }
 }
 
@@ -272,7 +290,7 @@ fn chat_body(req: &ModelInvokeRequest) -> serde_json::Value {
             body["stream_options"] = serde_json::json!({"include_usage": true});
         }
         if let Some(max) = req.max_output_tokens {
-            body["max_tokens"] = serde_json::json!(max);
+            body[chat_output_limit_field(&req.base_url)] = serde_json::json!(max);
         }
         if let Some(effort) = &req.reasoning_effort {
             body["reasoning_effort"] = serde_json::json!(effort);

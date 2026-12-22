@@ -27,10 +27,14 @@ pub(super) fn reject_provider_error(value: &Value, label: &str) -> DomainResult<
             .and_then(|e| e["message"].as_str().or_else(|| e.as_str()))
             .or_else(|| value["message"].as_str())
             .unwrap_or("provider request failed");
-        return Err(upstream(format!(
+        let mut rejected = upstream(format!(
             "{label} error: {}",
             &detail[..detail.floor_char_boundary(MAX_ERROR_BODY_BYTES)]
-        )));
+        ));
+        // Anthropic reports HTTP 529 this way once a stream is open. Nothing
+        // of the response is published before its terminal event.
+        rejected.transient = error.is_some_and(|e| e["type"] == "overloaded_error");
+        return Err(rejected);
     }
     Ok(())
 }

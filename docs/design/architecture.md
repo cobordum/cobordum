@@ -202,7 +202,7 @@ A worker checks the exact lease generation before it commits a queue claim. The 
 
 Steering joins the current turn at a model boundary after all earlier tool results are durable. Before each transient retry, the worker takes one more snapshot of pending steering inputs. If it admits any, it rebuilds history from the event log, refits the request to the same remaining token allowance and rechecks dispatch policy. Ordinary queued messages wait for the next turn. No retry performs the preceding tools again.
 
-The live turn runner makes at most two retries per model operation. Connection failures and designated transient response statuses use deterministic exponential backoff with FNV-1a jitter from 80% to 120%. A numeric `Retry-After` sets a lower bound. For a delay longer than 30 seconds the runner returns the error and retry hint to the caller. It never automatically retries an incomplete stream or malformed model output. Queue limits are `MAX_PENDING_AGENT_CONTENT_INPUTS = 50`, `MAX_SCHEDULED_AGENT_CONTENT_INPUTS = 25` and `MAX_SELF_SCHEDULED_CRONS = 32`.
+The live turn runner makes at most two retries per model operation. Connection failures and transient response statuses (408, 429, 500, 502 to 504 and 529) use deterministic exponential backoff with FNV-1a jitter from 80% to 120%. A numeric `Retry-After` sets a lower bound. For a delay longer than 30 seconds the runner returns the error and retry hint to the caller. It never automatically retries an incomplete stream or malformed model output. An explicit `overloaded_error` event inside a stream counts as HTTP 529. Queue limits are `MAX_PENDING_AGENT_CONTENT_INPUTS = 50`, `MAX_SCHEDULED_AGENT_CONTENT_INPUTS = 25` and `MAX_SELF_SCHEDULED_CRONS = 32`.
 
 ### Crash-Recovery Non-Reexecution
 

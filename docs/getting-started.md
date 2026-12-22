@@ -139,6 +139,8 @@ cobordum run "$agent_file" \
 
 When `--api-format anthropic-messages` is used with `--api-key-env`, Cobordum automatically configures `api_key_header` authentication (`x-api-key`) instead of `bearer_token`.
 
+With `openai-chat-completions`, an output token limit is sent as `max_completion_tokens` to `api.openai.com` and `*.openai.azure.com`, and as `max_tokens` to every other server. If a proxy forwards to an OpenAI reasoning model that rejects `max_tokens`, use `openai-responses` for it.
+
 ### OpenRouter & Amazon Bedrock
 
 - **OpenRouter (CLI or HTTP API)**: Swap `model.name` to an OpenRouter model ID, then use `--provider-url https://openrouter.ai/api/v1`, `--api-format openai-chat-completions`, and `--api-key-env OPENROUTER_API_KEY`. When registering via HTTP API (`POST /api/v1/orgs/{orgID}/model-provider-configs`), you can also set `"api_variant": "openrouter"`.

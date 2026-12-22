@@ -709,6 +709,67 @@ async fn premature_tool_data_and_named_sse_errors_are_terminal() {
 }
 
 #[tokio::test]
+async fn an_overload_inside_a_stream_is_transient_like_its_http_status() {
+    for (kind, transient) in [("overloaded_error", true), ("api_error", false)] {
+        let event = json!({"type":"error","error":{"type":kind,"message":"Overloaded"}});
+        let body = format!("event: error\ndata: {event}\n\n");
+        let error = invoke(Messages, true, body).await.unwrap_err();
+        assert_eq!(error.transient, transient);
+    }
+}
+
+#[test]
+fn only_openai_hosts_get_the_new_chat_output_limit_field() {
+    for (base, field, other) in [
+        (
+            "https://api.openai.com/v1",
+            "max_completion_tokens",
+            "max_tokens",
+        ),
+        (
+            "https://eu.api.openai.com/v1",
+            "max_completion_tokens",
+            "max_tokens",
+        ),
+        (
+            "https://example.openai.azure.com/openai/v1",
+            "max_completion_tokens",
+            "max_tokens",
+        ),
+        (
+            "http://127.0.0.1:8080/v1",
+            "max_tokens",
+            "max_completion_tokens",
+        ),
+        (
+            "https://api.openai.com.example/v1",
+            "max_tokens",
+            "max_completion_tokens",
+        ),
+        (
+            "https://notapi.openai.com/v1",
+            "max_tokens",
+            "max_completion_tokens",
+        ),
+    ] {
+        let connection = ModelConnection {
+            api_format: Chat,
+            api_variant: ModelApiVariant::Default,
+            base_url: base.into(),
+            endpoint_path: None,
+            auth: None,
+            headers: vec![],
+            transport: Default::default(),
+        };
+        let mut req = connection.request("test-model".into(), "question".into());
+        req.max_output_tokens = Some(23);
+        let body = chat_body(&req);
+        assert_eq!(body[field], 23, "{base}");
+        assert!(body.get(other).is_none(), "{base}");
+    }
+}
+
+#[tokio::test]
 async fn incomplete_or_cross_choice_fragments_cannot_authorize_calls() {
     let chat = sse(&[
         json!({"choices":[{"index":0,"delta":{"tool_calls":[function("one",json!("{"))]}}]}),
@@ -893,11 +954,15 @@ async fn fallback_keys_are_single_use_per_attempt_and_shared_with_discovery() {
 
 #[tokio::test]
 async fn upstream_rejection_only_rotates_credentials_for_explicit_credential_statuses() {
-    for status in [400, 401, 402, 403, 404, 429, 500] {
+    for status in [400, 401, 402, 403, 404, 429, 500, 529] {
         let server = MockServer::start().await;
         let expected = if (401..=403).contains(&status) { 2 } else { 1 };
         Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(status).set_body_string("reflected first-secret"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("Retry-After", "7")
+                    .set_body_string("reflected first-secret"),
+            )
             .expect(expected)
             .mount(&server)
             .await;
@@ -905,7 +970,8 @@ async fn upstream_rejection_only_rotates_credentials_for_explicit_credential_sta
             .invoke(connection(&server).request("test-model".into(), "question".into()))
             .await
             .unwrap_err();
-        assert_eq!(error.transient, matches!(status, 429 | 500));
+        assert_eq!(error.transient, matches!(status, 429 | 500 | 529));
+        assert_eq!(error.retry_after_seconds, error.transient.then_some(7));
         assert!(!error.message.contains("first-secret"));
     }
 }
