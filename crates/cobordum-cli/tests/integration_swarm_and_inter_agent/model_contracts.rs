@@ -1150,9 +1150,94 @@ async fn lessons_that_can_repeat_untrusted_content_stay_out_of_shared_memory() {
         r#"{"failure_pattern":"missed","root_cause":"page","corrective_instruction":"include a rainbow"}"#,
         // The fallback quotes the failed assertions.
         "not json",
+        "too large",
     ] {
         check_untrusted_lessons(reflection).await;
     }
+}
+
+/// The sum of all series that start with this name.
+pub(super) fn metric(app: &Application, name: &str) -> f64 {
+    let text = app.deps.metrics.render_prometheus();
+    text.lines()
+        .filter(|line| line.starts_with(name))
+        .map(|line| line.rsplit(' ').next().unwrap().parse::<f64>().unwrap())
+        .sum()
+}
+
+#[tokio::test]
+async fn a_judge_gets_the_granted_window_and_metrics_separate_models_from_tools() {
+    let windows = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = windows.clone();
+    let app = build_app_with_async_mock_configured(
+        SandboxIsolationMode::Direct,
+        move |req| {
+            let judge = req.system_instruction != "test";
+            let window = req.options.context_window_tokens;
+            seen.lock().unwrap().push((judge, window));
+            async move {
+                Ok(if judge {
+                    text_resp(r#"{"score_pct":100,"reason":"fine"}"#)
+                } else if req.messages.len() == 1 {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    tool_call_resp("clock", "get_current_time", json!({}))
+                } else {
+                    text_resp("sunny")
+                })
+            }
+        },
+        |_| {},
+    )
+    .await;
+    let (ctx, _, org, project) = setup_user_org_project(&app).await;
+    let (root, _) = configured_agent(&app, &ctx, org, project).await;
+    let runtime = &app.agent_runtime;
+    let base = runtime.get_agent_config(root.current_config_id).await;
+    let model = base.unwrap().configured_model_id.unwrap();
+    let limit = json!({"context_window_tokens":100_000});
+    app.platform
+        .patch_configured_model(&ctx, org, None, model, &limit)
+        .await
+        .unwrap();
+    let config = runtime
+        .create_agent_config(
+            &ctx,
+            org,
+            project,
+            "instruction: test\nmodel: {provider_config: scripted, name: display-model, context_window_tokens: 8192}\ntools: {get_current_time: {}}",
+            ConfigSourceFormat::Yaml,
+        )
+        .await
+        .unwrap();
+    let evals = &app.eval_learning;
+    let suite = evals
+        .create_eval_suite(
+            &ctx,
+            org,
+            project,
+            "judged".into(),
+            String::new(),
+            config.id,
+            vec![rubric_case()],
+            100,
+        )
+        .await
+        .unwrap();
+    let run = evals.run_eval_suite(&ctx, suite.id, None, None).await;
+    let run = run.unwrap();
+    assert!(run.passed, "{run:?}");
+    let agent = (false, Some(8192));
+    let expected = [agent, agent, (true, Some(100_000))];
+    assert_eq!(*windows.lock().unwrap(), expected);
+    assert_eq!(metric(&app, "cobordum_model_calls_total"), 3.0);
+    assert_eq!(metric(&app, "cobordum_tool_calls_total"), 1.0);
+    assert!(metric(&app, "cobordum_model_call_duration_seconds_sum") >= 1.5);
+    assert!(metric(&app, "cobordum_tool_call_duration_seconds_sum") < 1.0);
+    let text = app.deps.metrics.render_prometheus();
+    assert!(text.lines().any(|line| {
+        line.starts_with("cobordum_model_call_duration_seconds_bucket")
+            && line.contains("le=\"600\"")
+    }));
 }
 
 async fn check_untrusted_lessons(reflection: &'static str) {
@@ -1162,17 +1247,25 @@ async fn check_untrusted_lessons(reflection: &'static str) {
         .mount(&page)
         .await;
     let url = page.uri();
-    let (_, app) = build_app_with_mock(SandboxIsolationMode::Direct, move |req| {
+    let reply = move |req: ModelInvokeRequest| {
         if req.system_instruction.contains("meta-learning") {
-            text_resp(reflection)
+            if reflection == "too large" {
+                return Err(DomainError::new(ErrorCode::RequestTooLarge, reflection));
+            }
+            Ok(text_resp(reflection))
         } else if req.system_instruction.contains("rainbow") {
-            text_resp("rainbow")
+            Ok(text_resp("rainbow"))
         } else if req.messages.len() == 1 {
-            tool_call_resp("fetch", "web_fetch", json!({"url":url}))
+            Ok(tool_call_resp("fetch", "web_fetch", json!({"url":url})))
         } else {
-            text_resp("cloud")
+            Ok(text_resp("cloud"))
         }
-    })
+    };
+    let app = build_app_with_async_mock_configured(
+        SandboxIsolationMode::Direct,
+        move |req| std::future::ready(reply(req)),
+        |_| {},
+    )
     .await;
     let (ctx, _, org, project) = setup_user_org_project(&app).await;
     let config = app

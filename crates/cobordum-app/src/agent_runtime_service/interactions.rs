@@ -1472,6 +1472,7 @@ impl AgentRuntimeService {
         if !live.is_some_and(|row| row.state.as_deref() == Some("running")) {
             return Err(state_conflict("tool call was canceled before execution"));
         }
+        let start = Instant::now();
         let output = if agent.current_config_id != config_id
             || cfg
                 .compiled
@@ -1494,6 +1495,11 @@ impl AgentRuntimeService {
             tc.taint = tc.taint.join(TaintLevel::Untrusted);
         }
         let outcome = output.outcome;
+        self.deps.metrics.record_tool_call(
+            tool_metric_label(&tc.name),
+            &format!("{outcome:?}"),
+            start.elapsed().as_secs_f64(),
+        );
         let blocks = output.into_blocks();
         self.finish_tool(agent, tc, None, outcome, blocks, Some(interaction))
             .await?;

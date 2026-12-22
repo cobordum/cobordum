@@ -113,8 +113,6 @@ pub const KIND_INTEGRATION_SUB: &str = "integration_subscription";
 mod mcp;
 pub use mcp::{COBORDUM_MCP_SERVER_TOOLS, McpRequest};
 
-/// These registered jobs currently collect candidate counts. Keep their
-/// observations visible without reporting that the named work ran.
 /// How often due work repeats while machine providers are being contacted.
 const DUE_WORK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -159,6 +157,8 @@ struct MachineWork {
     confirmed: usize,
 }
 
+/// These registered jobs currently collect candidate counts. Keep their
+/// observations visible without reporting that the named work ran.
 const OBSERVED_ONLY_MAINTENANCE_JOBS: &[&str] = &[
     "update_assistants",
     "discover_provider_runtimes",

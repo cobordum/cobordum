@@ -1484,6 +1484,7 @@ impl AgentRuntimeService {
                 }
 
                 // Branch cleanly by optional SandboxIsolationMode
+                let tool_start = Instant::now();
                 let mut output = match effective_sandbox_mode {
                     SandboxIsolationMode::DualSandbox => {
                         if !tool_enabled {
@@ -1632,7 +1633,7 @@ impl AgentRuntimeService {
                 self.deps.metrics.record_tool_call(
                     tool_metric_label(&tc.name),
                     &format!("{outcome:?}"),
-                    start.elapsed().as_secs_f64(),
+                    tool_start.elapsed().as_secs_f64(),
                 );
 
                 tc.taint = tc.taint.join(current_taint);

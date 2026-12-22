@@ -50,6 +50,11 @@ impl std::fmt::Debug for PrometheusMetrics {
     }
 }
 
+/// Models and tools often take longer than the default limit of 10 seconds.
+const LONG_BUCKETS: [f64; 12] = [
+    0.05, 0.25, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 3600.0,
+];
+
 impl PrometheusMetrics {
     pub fn new() -> DomainResult<Self> {
         let registry = Registry::new();
@@ -85,7 +90,8 @@ impl PrometheusMetrics {
             HistogramOpts::new(
                 "cobordum_model_call_duration_seconds",
                 "LLM call latency histogram",
-            ),
+            )
+            .buckets(LONG_BUCKETS.to_vec()),
             &["provider", "model"],
         )
         .map_err(|e| DomainError::internal(e.to_string()))?;
@@ -100,7 +106,8 @@ impl PrometheusMetrics {
             HistogramOpts::new(
                 "cobordum_tool_call_duration_seconds",
                 "Tool execution latency histogram",
-            ),
+            )
+            .buckets(LONG_BUCKETS.to_vec()),
             &["tool"],
         )
         .map_err(|e| DomainError::internal(e.to_string()))?;

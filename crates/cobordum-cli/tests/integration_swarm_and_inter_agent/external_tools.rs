@@ -257,6 +257,11 @@ async fn approved_mcp_errors_are_untrusted_and_redacted() {
     let completed = tool(&app, result.tool_call_id).await;
     assert_eq!(completed.outcome, Some(ToolCallOutcome::Failed));
     assert!(!completed.output_text.unwrap().contains("123-45-6789"));
+    let metrics = app.deps.metrics.render_prometheus();
+    let calls = metrics
+        .lines()
+        .find(|line| line.starts_with("cobordum_tool_calls_total"));
+    assert!(calls.unwrap().ends_with(" 1"));
     assert_eq!(
         app.agent_runtime
             .get_agent_internal(agent.id)

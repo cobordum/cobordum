@@ -297,6 +297,8 @@ impl AgentRuntimeService {
         let mut req = connection.request(selected.provider_slug.clone(), instruction);
         req.messages = vec![ModelChatMessage::User { content }];
         req.max_output_tokens = Some(limit);
+        // The agent's window is for its own history. Judges get the whole grant.
+        let context = selected.limits.context_window_tokens.or(context);
         selected.apply_options(&mut req, agent_id, None, context);
         req.reasoning_effort
             .clone_from(&selected.limits.options.default_reasoning_effort);
@@ -307,12 +309,23 @@ impl AgentRuntimeService {
             .authorize_model_dispatch(&agent, &selected, provider_config, name, binding, &mut req)
             .await?;
         let started_at = self.deps.clock.now();
+        let start = std::time::Instant::now();
         let result = self.deps.model_provider.invoke(req).await;
         // A completed call is charged even if its answer is invalid.
         let billed = match &result {
             Ok(response) => Some(&response.usage),
             Err(error) => error.billed_usage.as_deref(),
         };
+        let (input, output) =
+            billed.map_or((0, 0), |u| (u.input_tokens_total, u.output_tokens_total));
+        self.deps.metrics.record_model_call(
+            provider_config,
+            name,
+            input,
+            output,
+            start.elapsed().as_secs_f64(),
+            result.is_ok(),
+        );
         if let Some(usage) = billed {
             self.record_usage(
                 &agent,
