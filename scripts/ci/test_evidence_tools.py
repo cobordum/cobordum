@@ -1200,6 +1200,11 @@ class TestEvidenceTools(unittest.TestCase):
         parsed = evidence_lib.parse_cargo_test_output(sample)
         self.assertEqual(parsed["passed"], 45)
         self.assertEqual([t["name"] for t in parsed["targets"]], ["src/lib.rs", "doc-tests cobordum_domain"])
+        # The Rust toolchain action sets CARGO_TERM_COLOR=always, including for pipes.
+        colored = sample.replace("     Running", "\x1b[1m\x1b[92m     Running\x1b[0m")
+        colored = colored.replace("   Doc-tests", "\x1b[1m\x1b[92m   Doc-tests\x1b[0m")
+        colored = colored.replace("ok.", "\x1b[32mok\x1b[0m.")
+        self.assertEqual(evidence_lib.parse_cargo_test_output(colored), parsed)
 
         with tempfile.TemporaryDirectory() as td:
             mp = write_full_bundle(Path(td), mode="main", pushed=True)

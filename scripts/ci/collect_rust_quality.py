@@ -74,7 +74,7 @@ def main() -> int:
 
     # 3. Hexagonal domain purity check (cobordum-domain must have zero async/HTTP/SQL deps)
     rc, out, err, dur = run_cmd(
-        ["cargo", "tree", "-p", "cobordum-domain", "--locked", "--edges", "normal"], cwd=root
+        ["cargo", "tree", "--color=never", "-p", "cobordum-domain", "--locked", "--edges", "normal"], cwd=root
     )
     forbidden_found = [
         dep for dep in FORBIDDEN_DOMAIN_DEPS if any(f" {dep} v" in ln or ln.startswith(f"{dep} v") for ln in out.splitlines())
@@ -135,11 +135,13 @@ def main() -> int:
             [
                 "cargo",
                 "test",
+                "--color=never",
                 "--locked",
                 "--no-fail-fast",
                 "--package",
                 crate,
                 "--",
+                "--color=never",
                 "--skip",
                 "e2e_ollama_",
             ],

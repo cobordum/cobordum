@@ -52,6 +52,7 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
+CARGO_STYLE_RE = re.compile(r"\x1b\[[0-9;]*m")
 CARGO_TEST_HEADER_RE = re.compile(
     r"^\s*(?:Running\s+(?:unittests\s+)?(.+?)\s+\(.+\)|Doc-tests\s+(.+))$"
 )
@@ -361,7 +362,9 @@ def parse_cargo_test_output(output: str) -> Dict[str, Any]:
     total_filtered_out = 0
 
     for raw_line in output.splitlines():
-        line = raw_line.rstrip("\r")
+        # Cargo can decorate headers even in captured output. Normalize only
+        # styling, leaving the full target and result patterns mandatory.
+        line = CARGO_STYLE_RE.sub("", raw_line)
         hm = CARGO_TEST_HEADER_RE.match(line)
         if hm:
             current_target = (hm.group(1) or f"doc-tests {hm.group(2)}").strip()
