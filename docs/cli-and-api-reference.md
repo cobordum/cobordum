@@ -173,6 +173,10 @@ Send a single `Idempotency-Key` with `POST …/agents/{agentID}/inputs`. Use a n
 
 After seven days, maintenance can remove a resolved or canceled input. It retains a scoped digest of the key and any consumed peer-message slot. A retry after cleanup receives 409 and cannot start another turn. This receipt omits the message body. The durable event history is separate. Keys already deleted by an older release cannot be recovered from cleanup.
 
+### Retention of execution and process receipts
+
+Maintenance removes a dual-sandbox grant and its receipt together, 14 days after the grant finished and only once its tool call is completed or gone. A grant left `running` has an unknown external outcome and is kept. Daemon report receipts are removed after 14 days once their process is final. A replayed report for such a process is still rejected.
+
 ### Request errors
 
 For matched `/api/v1` operations, request decoding failures return JSON with `error` and `code`. Handle the HTTP status and the stable code in clients. The message omits rejected input values.

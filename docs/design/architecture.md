@@ -286,7 +286,7 @@ Provisioning and bootstrap share a durable installation ID. Runtime registration
 
 The [daemon supervisor](../../crates/cobordum-daemon/src/supervisor.rs) accepts a command after the child starts, drains stdout and stderr, and reports a bounded result after waiting for the child. `write_process` sends `write_stdin`. `stop_process` sends `interrupt` on Unix or `terminate`. The control result is correlated by action ID and sequence. A process exit requires a separate report. A disconnected or expired lease can leave the outcome `unknown`.
 
-The [report handler](../../crates/cobordum-http/src/daemon_ws/process_reports.rs) checks the active runtime, machine and process ownership and commits the report receipt and state change together. A repeated report cannot append the same bytes twice. Terminal processes cannot reopen. Starting work and approving sleep both lock the machine's runtime pointer.
+The [report handler](../../crates/cobordum-http/src/daemon_ws/process_reports.rs) checks the active runtime, machine and process ownership and commits the report receipt and state change together. A repeated report cannot append the same bytes twice. Terminal processes cannot reopen, so maintenance can remove their receipts after 14 days. Starting work and approving sleep both lock the machine's runtime pointer.
 
 The daemon supports pipe I/O. PTY requests, `storage_upload`, `storage_download` and daemon-originated programmatic tool execution return explicit errors. The Unix IPC bridge can send a `ToolCallOffer` and receive the error response. Process-scoped HTTP artifact endpoints remain available.
 

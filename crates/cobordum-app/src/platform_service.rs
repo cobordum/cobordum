@@ -678,8 +678,10 @@ impl PlatformService {
             Ok::<_, DomainError>((crons, inputs))
         }
         .await;
+        let purged_receipts = self.maint_purge_receipts(now).await;
         let (verification, audit_scope) = self.maint_verify_audit(now, fully_verified).await?;
         let (fired_crons, fired_scheduled_inputs) = fired?;
+        let purged_receipts = purged_receipts?;
 
         let jobs = serde_json::json!({
             "reap_runtime_locks": reaped_locks,
@@ -728,6 +730,7 @@ impl PlatformService {
             "audit_verification_scope": audit_scope,
             "audit_entries_checked": verification.entries_checked,
             "audit_fully_verified_at": *fully_verified,
+            "purged_receipts": purged_receipts,
             "fired_cron_triggers": fired_crons,
             "fired_scheduled_inputs": fired_scheduled_inputs,
             "cleaned_auth_records": cleaned_auth_records,
@@ -1125,6 +1128,19 @@ impl PlatformService {
             }
         }
         Ok(recovered)
+    }
+
+    /// Rows of finished work that no replay can use anymore. The limit keeps
+    /// the first run after an upgrade from deleting a large backlog at once.
+    async fn maint_purge_receipts(&self, now: DateTime<Utc>) -> DomainResult<u64> {
+        const ROWS_PER_CYCLE: u32 = 1000;
+        let cutoff = now - chrono::Duration::days(14);
+        let store = &self.deps.resources;
+        let handoffs = store
+            .purge_execution_handoffs(cutoff, ROWS_PER_CYCLE)
+            .await?;
+        let reports = store.purge_process_reports(cutoff, ROWS_PER_CYCLE).await?;
+        Ok(handoffs + reports)
     }
 
     /// Read the whole log at process start and once per hour, and only the

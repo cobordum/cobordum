@@ -753,6 +753,21 @@ async fn single_socket_claim_deduplicates_output_and_rejects_late_reports() {
     };
     let (mut socket, _) = tokio_tungstenite::connect_async(request()).await.unwrap();
     let report = Uuid::now_v7();
+    // Age every receipt beyond its retention and return how many remain.
+    let expire_receipts = async || {
+        let store = &f.app.deps.resources;
+        let kind = "daemon_process_report";
+        for mut row in store.list(kind, None, None, None, false).await.unwrap() {
+            row.created_at -= chrono::Duration::days(15);
+            row.updated_at = row.created_at;
+            // An update keeps the stored creation time.
+            store.hard_delete(kind, &row.id).await.unwrap();
+            store.upsert(row).await.unwrap();
+        }
+        f.app.platform.run_maintenance_cycle().await.unwrap();
+        let rows = store.list(kind, None, None, None, false).await.unwrap();
+        rows.len()
+    };
     for (report_id, event, expected) in [
         (
             report,
@@ -779,6 +794,11 @@ async fn single_socket_claim_deduplicates_output_and_rejects_late_reports() {
             json!({"process_id":id,"state":"running","output":"late"}),
             "rejected",
         ),
+        (
+            report,
+            json!({"process_id":id,"state":"running","output":"é"}),
+            "rejected",
+        ),
     ] {
         let sent = DaemonWsMessage::Report { report_id, event };
         socket
@@ -794,6 +814,12 @@ async fn single_socket_claim_deduplicates_output_and_rejects_late_reports() {
         assert!(
             matches!(ack,DaemonWsMessage::ReportAck {ack_status,report_id:k,..} if k==report_id && ack_status==expected)
         );
+        // The receipt of a live process still protects its output. Once the
+        // process is final, the last rows replay without any receipt.
+        if expected == "committed" {
+            let live = report_id == report;
+            assert_eq!(expire_receipts().await, usize::from(live));
+        }
     }
     let record = f.process("exited").await;
     assert_eq!(record["output_buffer"], "é");
