@@ -226,6 +226,9 @@ pub struct ModelUsage {
     pub cache_read_input_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_write_input_tokens: Option<u64>,
+    /// What the provider says the call cost. Only the usage ledger keeps it.
+    #[serde(skip)]
+    pub reported_usd: Option<rust_decimal::Decimal>,
 }
 
 impl ModelUsage {

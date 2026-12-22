@@ -485,6 +485,7 @@ dependencies = [
  "regex",
  "reqwest",
  "ring",
+ "rust_decimal",
  "rustix",
  "serde",
  "serde_json",

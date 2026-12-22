@@ -1176,3 +1176,80 @@ async fn provider_read_and_total_deadlines_are_enforced_without_replaying_work()
         assert!(!err.transient);
     }
 }
+
+#[test]
+fn only_openrouter_itself_gets_the_model_list_that_checks_the_key() {
+    for (base, expected) in [
+        ("https://openrouter.ai/api/v1", "/models/user"),
+        ("https://eu.openrouter.ai/api/v1", "/models/user"),
+        ("https://notopenrouter.ai/api/v1", "/models"),
+        ("https://gateway.example/openrouter.ai", "/models"),
+    ] {
+        assert_eq!(models_path(Chat, base), expected, "{base}");
+    }
+    assert_eq!(models_path(Ollama, "https://openrouter.ai"), "/api/tags");
+}
+
+#[tokio::test]
+async fn the_cost_that_openrouter_reports_is_kept_for_every_format() {
+    let own = json!({"cost":3.213e-6,"is_byok":false,"cost_details":{"upstream_inference_cost":9}});
+    let byok = json!({"cost":0.01,"is_byok":true,"cost_details":{"upstream_inference_cost":0.2}});
+    let unknown = json!({"cost":0.01,"is_byok":true});
+    for (cost, expected) in [
+        (own, Some("0.000003213")),
+        (byok, Some("0.21")),
+        (unknown, None),
+        (json!({"cost":-1}), None),
+        (json!({"cost":"1"}), None),
+        (json!({}), None),
+    ] {
+        let usage = |tokens: Value| {
+            let mut usage = cost.clone();
+            usage
+                .as_object_mut()
+                .unwrap()
+                .extend(tokens.as_object().unwrap().clone());
+            usage
+        };
+        let chat = usage(json!({"prompt_tokens":10,"completion_tokens":5}));
+        let tokens = usage(json!({"input_tokens":10,"output_tokens":5}));
+        let done = json!({"status":"completed","output_text":"ok","usage":tokens});
+        let text = json!([{"type":"text","text":"ok"}]);
+        let cases = [
+            (Chat, false, json!({"choices":[{"finish_reason":"stop","message":{"content":"ok"}}],"usage":chat}).to_string()),
+            (Chat, true, sse(&[
+                json!({"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}),
+                json!({"choices":[],"usage":chat}),
+            ]) + "data: [DONE]\n\n"),
+            (Responses, false, done.to_string()),
+            (Responses, true, sse(&[json!({"type":"response.completed","response":done})])),
+            (Messages, false, json!({"stop_reason":"end_turn","content":text,"usage":tokens}).to_string()),
+            (Messages, true, sse(&[
+                json!({"type":"message_start","message":{"usage":{"input_tokens":10}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":tokens}),
+                json!({"type":"message_stop"}),
+            ])),
+        ];
+        for (format, stream, body) in cases {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .mount(&server)
+                .await;
+            let mut req = request(&server, format, stream);
+            // Another server may use the same field for something else.
+            let other = provider().invoke(req.clone()).await.unwrap();
+            assert_eq!(other.usage.reported_usd, None);
+            req.api_variant = ModelApiVariant::Openrouter;
+            let reply = provider().invoke(req).await.unwrap();
+            assert_eq!(reply.usage.output_tokens_total, 5);
+            let reported = reply
+                .usage
+                .reported_usd
+                .map(|usd| usd.normalize().to_string());
+            assert_eq!(reported.as_deref(), expected, "{format:?} {stream} {cost}");
+        }
+    }
+}
