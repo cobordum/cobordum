@@ -102,7 +102,7 @@ enum CancellationScope<'a> {
 
 enum ResolvedAction {
     PublishResult(Box<AgentEvent>, Option<PendingArtifact>),
-    NotifyCustom,
+    AwaitResult,
     Execute(PublicId),
 }
 
@@ -278,23 +278,25 @@ impl AgentRuntimeService {
             .collect()
     }
 
-    pub(super) async fn publish_cancellation_updates(
+    pub(super) fn cancellation_updates(
         &self,
         agent: &AgentRecord,
-        rows: Vec<(StoredResource, StoredResource)>,
-    ) -> DomainResult<()> {
+        rows: &[(StoredResource, StoredResource)],
+    ) -> DomainResult<Vec<ToolCallUpdateEvent>> {
         let mut interactions = BTreeMap::new();
+        let mut tools = Vec::new();
         for (_, row) in rows {
             if row.kind == KIND_INTERACTION {
-                let interaction: AgentInteraction = decode(row)?;
+                let interaction: AgentInteraction = decode(row.clone())?;
                 interactions.insert(interaction.tool_call_id, interaction);
             } else {
-                let tc: ToolCallRecord = decode(row)?;
-                self.emit_tool_call_update(agent, &tc, interactions.get(&tc.id))
-                    .await;
+                tools.push(decode::<ToolCallRecord>(row.clone())?);
             }
         }
-        Ok(())
+        Ok(tools
+            .iter()
+            .map(|tc| self.tool_call_update(agent, tc, interactions.get(&tc.id)))
+            .collect())
     }
 
     async fn commit_cancellations(
@@ -302,7 +304,7 @@ impl AgentRuntimeService {
         agent: &AgentRecord,
         scope: CancellationScope<'_>,
         mut changes: Vec<(StoredResource, StoredResource)>,
-        mut events: Vec<AgentEvent>,
+        (mut events, updates): (Vec<AgentEvent>, Vec<ToolCallUpdateEvent>),
         running_commands: &BTreeSet<String>,
     ) -> DomainResult<Option<Option<AgentEvent>>> {
         changes.sort_unstable_by(|(a, _), (b, _)| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
@@ -359,7 +361,7 @@ impl AgentRuntimeService {
             // The control was sequenced before the cancellation results.
             events.insert(0, event.clone());
         }
-        self.commit_events(tx, &events).await?;
+        self.commit_tool_changes(tx, &events, &updates).await?;
         self.stop_processes(stops).await;
         Ok(Some(control))
     }
@@ -481,7 +483,10 @@ impl AgentRuntimeService {
             }
             changes.push((prior, next));
             changes.extend(pending.iter().cloned());
-            let events = self.cancellation_events(&latest, &pending)?;
+            let results = (
+                self.cancellation_events(&latest, &pending)?,
+                self.cancellation_updates(&latest, &pending)?,
+            );
             for (row, _) in &pending {
                 if row.kind == KIND_TOOL_CALL
                     && row.state.as_deref() == Some("running")
@@ -491,10 +496,9 @@ impl AgentRuntimeService {
                 }
             }
             if let Some(event) = self
-                .commit_cancellations(&latest, scope, changes, events, &running_commands)
+                .commit_cancellations(&latest, scope, changes, results, &running_commands)
                 .await?
             {
-                self.publish_cancellation_updates(&latest, pending).await?;
                 return Ok((
                     Some(latest),
                     CancelResult {
@@ -698,7 +702,7 @@ impl AgentRuntimeService {
         tc: &ToolCallRecord,
         mut next: StoredResource,
         lock_id: Uuid,
-        interaction: Option<StoredResource>,
+        interaction: Option<&AgentInteraction>,
     ) -> DomainResult<bool> {
         let mut tx = self.deps.resources.begin_resource_write().await?;
         let current = tx
@@ -738,10 +742,12 @@ impl AgentRuntimeService {
         copy_tool_context(&prior, &mut next);
         next.created_at = prior.created_at;
         tx.replace(&prior, &next).await?;
-        if let Some(row) = interaction {
-            tx.insert(&row).await?;
+        if let Some(form) = interaction {
+            tx.insert(&self.interaction_resource(agent.org_id, form)?)
+                .await?;
         }
-        tx.commit().await?;
+        let update = self.tool_call_update(agent, tc, interaction);
+        self.commit_tool_changes(tx, &[], &[update]).await?;
         Ok(true)
     }
 
@@ -758,7 +764,6 @@ impl AgentRuntimeService {
         {
             return Err(state_conflict("tool was canceled before it could run"));
         }
-        self.emit_tool_call_update(agent, tc, None).await;
         Ok(())
     }
 
@@ -942,8 +947,8 @@ impl AgentRuntimeService {
             let response = self
                 .stage_continuation(&mut *tx, &live, tc.turn_id, Some(tc.id))
                 .await?;
-            self.commit_events(tx, &[event]).await?;
-            self.emit_tool_call_update(agent, tc, interaction).await;
+            let update = self.tool_call_update(agent, tc, interaction);
+            self.commit_tool_changes(tx, &[event], &[update]).await?;
             if let Some(input) = response {
                 self.dispatch_async(input).await;
             }
@@ -1002,14 +1007,8 @@ impl AgentRuntimeService {
             return Ok(false);
         }
         let row = self.custom_ready_resource(tc, timeout_seconds)?;
-        if !self
-            .transition_authorized_tool(agent, tc, row, lock_id, None)
-            .await?
-        {
-            return Ok(false);
-        }
-        self.emit_tool_call_update(agent, tc, None).await;
-        Ok(true)
+        self.transition_authorized_tool(agent, tc, row, lock_id, None)
+            .await
     }
 
     pub(crate) async fn expire_custom_tool_if_due(
@@ -1267,7 +1266,8 @@ impl AgentRuntimeService {
                 } else {
                     None
                 };
-                self.commit_events(tx, results).await?;
+                let update = self.tool_call_update(&live, &tc, Some(&interaction));
+                self.commit_tool_changes(tx, results, &[update]).await?;
                 Some((tc, action, response))
             } else {
                 tx.replace(&prior, &updated).await?;
@@ -1285,27 +1285,15 @@ impl AgentRuntimeService {
         ).await;
 
         if let Some((mut tc, action, response)) = claimed {
-            let agent = self.get_agent_internal(agent_id).await?;
-            match action {
-                ResolvedAction::PublishResult(_, _) => {
-                    self.emit_tool_call_update(&agent, &tc, Some(&interaction))
-                        .await;
+            if let ResolvedAction::Execute(config_id) = action {
+                let agent = self.get_agent_internal(agent_id).await?;
+                if agent.state != AgentState::Active {
+                    return Err(state_conflict(
+                        "cannot resume tool execution on archived agent",
+                    ));
                 }
-                ResolvedAction::NotifyCustom => {
-                    self.emit_tool_call_update(&agent, &tc, Some(&interaction))
-                        .await;
-                }
-                ResolvedAction::Execute(config_id) => {
-                    if agent.state != AgentState::Active {
-                        return Err(state_conflict(
-                            "cannot resume tool execution on archived agent",
-                        ));
-                    }
-                    self.emit_tool_call_update(&agent, &tc, Some(&interaction))
-                        .await;
-                    self.dispatch_claimed_tool(&agent, &interaction, &mut tc, config_id)
-                        .await?;
-                }
+                self.dispatch_claimed_tool(&agent, &interaction, &mut tc, config_id)
+                    .await?;
             }
             if let Some(input) = response {
                 self.dispatch_async(input).await;
@@ -1368,7 +1356,7 @@ impl AgentRuntimeService {
             } else if let Some(tool) = custom {
                 if tool.timeout_seconds != Some(0) {
                     let row = self.custom_ready_resource(tc, tool.timeout_seconds)?;
-                    return Ok((row, ResolvedAction::NotifyCustom));
+                    return Ok((row, ResolvedAction::AwaitResult));
                 }
                 (ToolCallOutcome::Failed, CUSTOM_TIMEOUT.to_owned())
             } else {
@@ -1583,16 +1571,15 @@ impl AgentRuntimeService {
                 tc,
                 self.tool_resource(tc)?,
                 lock_id,
-                Some(self.interaction_resource(agent.org_id, interaction)?),
+                Some(interaction),
             )
             .await?
         {
             return Err(state_conflict("tool call no longer awaits authorization"));
         }
-        self.emit_tool_call_update(agent, tc, Some(interaction))
-            .await;
         Ok(())
     }
+
     pub(super) async fn open_permission_interaction(
         &self,
         agent: &AgentRecord,

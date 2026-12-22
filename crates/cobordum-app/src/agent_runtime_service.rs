@@ -3446,12 +3446,13 @@ impl AgentRuntimeService {
         }
     }
 
-    async fn emit_tool_call_update(
+    /// Describe a transition for SSE and webhooks before it commits.
+    fn tool_call_update(
         &self,
         agent: &AgentRecord,
         tc: &ToolCallRecord,
         interaction: Option<&AgentInteraction>,
-    ) {
+    ) -> ToolCallUpdateEvent {
         let ready = tc.tool_type == ToolCallType::Custom && tc.state == ToolCallState::Ready;
         // This payload is shared by SSE and webhooks. Never distribute an
         // executable copy of arguments that require redaction, or a truncated
@@ -3461,7 +3462,7 @@ impl AgentRuntimeService {
             && tc.input.to_string().len() <= 64 * 1024
             && self.visible_tool_arguments(&tc.input, tc.taint) == tc.input)
             .then(|| tc.input.clone());
-        let update = ToolCallUpdateEvent {
+        ToolCallUpdateEvent {
             org_id: agent.org_id,
             project_id: agent.project_id,
             agent_id: agent.id,
@@ -3478,24 +3479,28 @@ impl AgentRuntimeService {
                 interaction_kind: i.interaction_kind,
                 state: i.state,
             }),
-        };
+        }
+    }
+
+    async fn publish_tool_call_update(&self, update: &ToolCallUpdateEvent) {
         let _ = self
             .deps
             .event_bus
             .publish_agent_stream(
-                agent.root_agent_id,
+                update.root_agent_id,
                 SseStreamEvent::ToolCallUpdate(update.clone()),
             )
             .await;
-        if agent.id != agent.root_agent_id {
+        if update.agent_id != update.root_agent_id {
             let _ = self
                 .deps
                 .event_bus
-                .publish_agent_stream(agent.id, SseStreamEvent::ToolCallUpdate(update.clone()))
+                .publish_agent_stream(
+                    update.agent_id,
+                    SseStreamEvent::ToolCallUpdate(update.clone()),
+                )
                 .await;
         }
-        // M5: Deliver matching WebhookEventType::ToolCallUpdate webhooks
-        self.dispatch_tool_call_update_webhooks(update).await;
     }
 
     pub async fn wait_for_tree_idle(

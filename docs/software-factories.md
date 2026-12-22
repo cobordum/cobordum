@@ -335,7 +335,7 @@ curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/projects/${COBORDU
 
 New subscriptions using `scope` receive `{"event": "agent_input", "data": {...}}`. Existing subscriptions and requests using the older `scope_type` field default to a raw event. Set `payload_format` to `envelope` or `raw` on creation to choose explicitly. The signing key is the UTF-8 `value` of a project-accessible generic secret. Verify `Webhook-Signature` as `v1,` followed by the Base64 HMAC-SHA256 of `Webhook-Id.Webhook-Timestamp.<exact body bytes>`, using the corresponding header values and literal periods.
 
-An agent event and its matching webhook jobs commit together. Turn completion and any sampled trace jobs also share a transaction. The first attempt starts after commit. A maintenance worker can pick up saved jobs if the publisher stops. Ephemeral tool updates have no durable source event, so delivery is best effort until their job is saved.
+An agent event and its matching webhook jobs commit together. A tool call's state change also commits with its `tool_call_update` jobs. Turn completion and any sampled trace jobs share a transaction. The first attempt starts after commit. A maintenance worker can pick up saved jobs if the publisher stops. The live SSE copy of a tool update is still best effort.
 
 Each delivery gets at most three attempts with the same webhook ID or trace and span IDs. Transport errors and HTTP 408, 425, 429 or 5xx schedule retries after at least 30 then 120 seconds. An unacknowledged attempt can be reclaimed after 90 seconds. Other non-2xx responses fail the job. A receiver should deduplicate by ID because a crash after acceptance can cause a repeat.
 

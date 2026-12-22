@@ -27,8 +27,9 @@ enum Source {
         event_id: PublicId,
         sequence: i64,
     },
-    // Unlike durable events, tool updates have no append-only event record.
-    // The pending snapshot is discarded as soon as the job is terminal.
+    // Tool updates have no append-only event record, only the call's own row,
+    // which later transitions overwrite. Keep a snapshot of the reported state
+    // until the job is terminal.
     Update {
         update: Box<ToolCallUpdateEvent>,
     },
@@ -75,7 +76,12 @@ impl Source {
         match self {
             Self::Cron { body } => body["idempotency_key"].as_str().unwrap_or_default().into(),
             Self::Event { event_id, .. } => format!("whd_{destination}_{event_id}"),
-            Self::Update { .. } => format!("whd_{}", Uuid::new_v4()),
+            // A call never re-enters a state, so this names one transition.
+            Self::Update { update } => format!(
+                "whd_{destination}_{}_{}",
+                update.tool_call_id,
+                update.state.as_str()
+            ),
             Self::Trace { turn_id, .. } => format!("otd_{destination}_{turn_id}"),
         }
     }
@@ -123,18 +129,32 @@ impl AgentRuntimeService {
     /// The source, its events and the jobs either all commit or all roll back.
     pub(super) async fn commit_events(
         &self,
-        mut tx: Box<dyn ResourceWritePort>,
+        tx: Box<dyn ResourceWritePort>,
         events: &[AgentEvent],
     ) -> DomainResult<()> {
-        let Some(first) = events.first() else {
+        self.commit_tool_changes(tx, events, &[]).await
+    }
+
+    /// Commit tool transitions together with their events and webhook jobs.
+    /// The live copies are published afterwards and remain best effort.
+    pub(super) async fn commit_tool_changes(
+        &self,
+        mut tx: Box<dyn ResourceWritePort>,
+        events: &[AgentEvent],
+        updates: &[ToolCallUpdateEvent],
+    ) -> DomainResult<()> {
+        let Some((org, project)) = events
+            .first()
+            .map(|e| (e.org_id, e.project_id))
+            .or_else(|| updates.first().map(|u| (u.org_id, u.project_id)))
+        else {
             return tx.commit().await;
         };
-        let configs =
-            destinations(&mut *tx, KIND_EVENT_WEBHOOK, first.org_id, first.project_id).await?;
+        let configs = destinations(&mut *tx, KIND_EVENT_WEBHOOK, org, project).await?;
         let now = self.deps.clock.now();
         let mut jobs = Vec::new();
         for event in events {
-            if event.org_id != first.org_id || event.project_id != first.project_id {
+            if event.org_id != org || event.project_id != project {
                 return Err(DomainError::internal(
                     "event batch crosses project boundary",
                 ));
@@ -155,15 +175,31 @@ impl AgentRuntimeService {
                 }
             }
         }
-        self.commit_and_notify(tx, events, jobs).await
-    }
-
-    async fn commit_and_notify(
-        &self,
-        mut tx: Box<dyn ResourceWritePort>,
-        events: &[AgentEvent],
-        jobs: Vec<StoredResource>,
-    ) -> DomainResult<()> {
+        for update in updates {
+            if update.org_id != org || update.project_id != project {
+                return Err(DomainError::internal(
+                    "tool update batch crosses project boundary",
+                ));
+            }
+            let source = Source::Update {
+                update: Box::new(update.clone()),
+            };
+            for config in configs.iter().filter(|config| {
+                matches_webhook(
+                    config,
+                    WebhookEventType::ToolCallUpdate,
+                    update.agent_profile_id,
+                    update.agent_id,
+                )
+            }) {
+                let job = source.job(config, now);
+                // The caller holds the tool row. A repeated report of the same
+                // state must not undo the change it accompanies.
+                if tx.lock(&job.kind, &job.id).await?.is_none() {
+                    jobs.push(job);
+                }
+            }
+        }
         for job in &jobs {
             tx.insert(job).await?;
         }
@@ -173,40 +209,13 @@ impl AgentRuntimeService {
         for event in events {
             self.publish_committed_event(event).await;
         }
+        for update in updates {
+            self.publish_tool_call_update(update).await;
+        }
         for job in jobs {
             self.try_start_delivery(job);
         }
         Ok(())
-    }
-
-    pub(super) async fn dispatch_tool_call_update_webhooks(&self, update: ToolCallUpdateEvent) {
-        let project = update.project_id;
-        if self.queue_update(update).await.is_err() {
-            tracing::warn!(%project, "could not queue tool update");
-        }
-    }
-
-    // Tool updates are ephemeral, so there is no source transaction to join.
-    async fn queue_update(&self, update: ToolCallUpdateEvent) -> DomainResult<()> {
-        let mut tx = self.deps.resources.begin_resource_write().await?;
-        let configs = destinations(
-            &mut *tx,
-            KIND_EVENT_WEBHOOK,
-            update.org_id,
-            update.project_id,
-        )
-        .await?;
-        let (profile, agent) = (update.agent_profile_id, update.agent_id);
-        let source = Source::Update {
-            update: Box::new(update),
-        };
-        let now = self.deps.clock.now();
-        let jobs = configs
-            .iter()
-            .filter(|r| matches_webhook(r, WebhookEventType::ToolCallUpdate, profile, agent))
-            .map(|r| source.job(r, now))
-            .collect();
-        self.commit_and_notify(tx, &[], jobs).await
     }
 
     pub(super) async fn stage_trace_exports(

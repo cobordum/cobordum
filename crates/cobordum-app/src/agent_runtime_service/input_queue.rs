@@ -238,9 +238,8 @@ impl AgentRuntimeService {
                 .await?;
             let response = self.stage_canceled_continuation(&mut *tx, &events).await?;
             let input: AgentInputRecord = configuration::decode(&row)?;
-            self.commit_events(tx, &events).await?;
-            self.publish_cancellation_updates(&agent, cancellations)
-                .await?;
+            let updates = self.cancellation_updates(&agent, &cancellations)?;
+            self.commit_tool_changes(tx, &events, &updates).await?;
             (agent, input, response)
         };
         if let Some(response) = response {
@@ -613,11 +612,8 @@ impl AgentRuntimeService {
             return Ok((saved, false));
         }
         let response = self.stage_canceled_continuation(&mut *tx, &events).await?;
-        self.commit_events(tx, &events).await?;
-        if !cancellations.is_empty() {
-            self.publish_cancellation_updates(agent, cancellations)
-                .await?;
-        }
+        let updates = self.cancellation_updates(agent, &cancellations)?;
+        self.commit_tool_changes(tx, &events, &updates).await?;
         if let Some(response) = response {
             self.dispatch_async(response).await;
         }

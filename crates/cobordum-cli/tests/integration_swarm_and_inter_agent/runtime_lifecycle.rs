@@ -1896,6 +1896,9 @@ mod schedules;
 #[path = "tool_outputs.rs"]
 mod tool_outputs;
 
+#[path = "tool_update_delivery.rs"]
+mod tool_update_delivery;
+
 #[tokio::test]
 async fn always_deny_takes_precedence_over_a_guardrail_approval_request() {
     for mode in [
