@@ -6128,14 +6128,29 @@ fn parse_ofs_skill(path: &str, raw_md: &str, worker_scoped: bool) -> DomainResul
     })
 }
 
+/// Two skills with one name cannot both apply in a scope. Keeping either would drop the other
+/// without a trace.
+fn insert_unique_skill(
+    skills: &mut BTreeMap<String, CompiledSkill>,
+    skill: CompiledSkill,
+) -> DomainResult<()> {
+    if let Some(previous) = skills.get(&skill.name) {
+        return Err(DomainError::validation(format!(
+            "{}: duplicate skill name '{}', already declared by {}",
+            skill.source_path, skill.name, previous.source_path
+        )));
+    }
+    skills.insert(skill.name.clone(), skill);
+    Ok(())
+}
+
 fn discover_factory_skills(
     files: &BTreeMap<String, String>,
 ) -> DomainResult<BTreeMap<String, CompiledSkill>> {
     let mut skills = BTreeMap::new();
     for (path, content) in files {
         if path.starts_with("skills/") && path.ends_with("/SKILL.md") {
-            let skill = parse_ofs_skill(path, content, false)?;
-            skills.insert(skill.name.clone(), skill);
+            insert_unique_skill(&mut skills, parse_ofs_skill(path, content, false)?)?;
         }
     }
     Ok(skills)
@@ -6154,8 +6169,7 @@ fn discover_worker_skills(
                 Some(p) => format!("{p}/{path}"),
                 None => path.clone(),
             };
-            let skill = parse_ofs_skill(&display, content, true)?;
-            skills.insert(skill.name.clone(), skill);
+            insert_unique_skill(&mut skills, parse_ofs_skill(&display, content, true)?)?;
         }
     }
     Ok(skills)
@@ -6526,15 +6540,17 @@ fn compile_factory(
     );
 
     // 4. Discover skills (imported shared skills -> Factory-wide local skills)
+    // A local skill replaces an imported one of the same name.
+    let local_skills = discover_factory_skills(&bundle.files)?;
     let mut factory_skills = BTreeMap::new();
     for src in loaded_sources.values() {
         for skill in src.selected_skills()? {
-            factory_skills.insert(skill.name.clone(), skill);
+            if !local_skills.contains_key(&skill.name) {
+                insert_unique_skill(&mut factory_skills, skill)?;
+            }
         }
     }
-    for (k, v) in discover_factory_skills(&bundle.files)? {
-        factory_skills.insert(k, v);
-    }
+    factory_skills.extend(local_skills);
 
     // 5. Discover & compile Routers (selected shared + direct-import overrides)
     let routers = compile_all_routers(bundle, &loaded_sources)?;
@@ -9624,6 +9640,54 @@ blueprint:
             local.effective_worker_defaults.runner,
             FieldOverride::Value("ci".to_owned())
         );
+    }
+
+    #[test]
+    fn skill_names_are_unique_within_one_scope() {
+        let skill = |body: &str| format!("---\nname: same\n---\n{body}\n");
+        let rejected = |bundle: &OpenFactoryBundle, paths: [&str; 2]| {
+            let message = compile_open_factory(bundle).unwrap_err().message;
+            assert!(message.contains("duplicate skill name 'same'"), "{message}");
+            assert!(paths.iter().all(|p| message.contains(p)), "{message}");
+        };
+        for scope in ["skills", "workers/foreman/skills"] {
+            let paths = ["a", "b"].map(|dir| format!("{scope}/{dir}/SKILL.md"));
+            let bundle = minimal_bundle()
+                .with_file(&paths[0], skill("First"))
+                .with_file(&paths[1], skill("Second"));
+            rejected(&bundle, [&paths[0], &paths[1]]);
+        }
+
+        let source = |dir: &str| {
+            OpenFactoryBundle::new().with_file(format!("skills/{dir}/SKILL.md"), skill("Shared"))
+        };
+        let import = "source: acme/shared\nskills: {include: [\"*\"]}\n";
+        let one = minimal_bundle().with_file("imports/corp.yaml", import);
+        let within = one.clone().with_imported_source(
+            "corp",
+            source("a").with_file("skills/b/SKILL.md", skill("Again")),
+        );
+        rejected(
+            &within,
+            ["@corp/skills/a/SKILL.md", "@corp/skills/b/SKILL.md"],
+        );
+        let across = one
+            .with_file("imports/other.yaml", import)
+            .with_imported_source("corp", source("a"))
+            .with_imported_source("other", source("b"));
+        rejected(
+            &across,
+            ["@corp/skills/a/SKILL.md", "@other/skills/b/SKILL.md"],
+        );
+
+        // A narrower scope still replaces a wider one, which also settles a clash of imports.
+        let layered = across
+            .with_file("skills/own/SKILL.md", skill("Factory"))
+            .with_file("workers/foreman/skills/own/SKILL.md", skill("Worker"));
+        let compiled = compile_open_factory(&layered).unwrap();
+        assert_eq!(compiled.skills["same"].body, "Factory\n");
+        let worker = &compiled.workers["foreman"];
+        assert_eq!(worker.effective_skills["same"].body, "Worker\n");
     }
 
     #[test]

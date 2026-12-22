@@ -61,7 +61,7 @@ The root manifest must be named `factory.yaml` and specify `schemaVersion: "0.2.
 |---|---|
 | `workers/<name>/worker.md` | Worker configuration and instructions. Exactly one worker has the `foreman` role. |
 | `stages/*.md` | Prompt files referenced by the blueprint. A prompt may use any valid relative file path or inline text. |
-| `skills/<name>/SKILL.md`, `workers/<name>/skills/<skill>/SKILL.md` | Factory-wide and worker-specific instructions. A worker skill of the same name takes precedence. |
+| `skills/<name>/SKILL.md`, `workers/<name>/skills/<skill>/SKILL.md` | Factory-wide and worker-specific instructions. A worker skill replaces a factory skill of the same name, and a local factory skill replaces an imported one. Two skills with the same name in one of these scopes, or from two imports, are rejected. |
 | `runners/linux-ci.yaml` | Runner declaration. |
 | `hooks/factory-policy/hooks.json` | The factory's declarative hook rules. |
 | `webhooks/github-pr.yaml` | Signature mode, secret name and delivery ID header. |
