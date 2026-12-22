@@ -6522,39 +6522,34 @@ fn compile_factory(
     let mut effective_worker_defaults = WorkerDefaults::default();
     let mut effective_scorer_defaults = ScorerDefaults::default();
 
-    for settings_ref in &manifest.extends {
+    let mut settings = SettingsChain {
+        imports: &imports,
+        loaded_sources: &loaded_sources,
+        local_files: &bundle.files,
+        visiting: BTreeSet::new(),
+        heights: BTreeMap::new(),
+        blocks: Vec::new(),
+    };
+    for settings_ref in manifest.extends.iter().rev() {
         let Some((alias, sname)) = parse_shared_settings_import_ref(settings_ref) else {
             return Err(DomainError::validation(format!(
                 "factory.yaml.extends: invalid settings ref '{settings_ref}'"
             )));
         };
-        let mut visiting = BTreeSet::new();
-        let resolved_settings =
-            resolve_settings_chain(alias, sname, &imports, &loaded_sources, &mut visiting)?;
-        for mut block in resolved_settings {
-            if let Some(source) = loaded_sources.get(alias) {
-                for runner in [
-                    block.worker_defaults.as_mut().map(|d| &mut d.runner),
-                    block.scorer_defaults.as_mut().map(|d| &mut d.runner),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    source.qualify_runner(runner, &bundle.files);
-                }
-            }
-            apply_settings_block(
-                &block,
-                &mut effective_secrets,
-                &mut effective_mcp_servers,
-                &mut effective_factory_hooks,
-                &mut effective_network_policy,
-                &mut effective_cloud_providers,
-                &mut effective_integrations,
-                &mut effective_worker_defaults,
-                &mut effective_scorer_defaults,
-            );
-        }
+        settings.visit(alias, sname)?;
+    }
+    for block in settings.blocks.iter().rev() {
+        apply_settings_block(
+            block,
+            &mut effective_secrets,
+            &mut effective_mcp_servers,
+            &mut effective_factory_hooks,
+            &mut effective_network_policy,
+            &mut effective_cloud_providers,
+            &mut effective_integrations,
+            &mut effective_worker_defaults,
+            &mut effective_scorer_defaults,
+        );
     }
 
     // Apply `factory.yaml` own fields on top of inherited settings (explicit [] / {} clears!)
@@ -6783,72 +6778,97 @@ impl CompiledOpenFactory {
 // 14. Sub-Compilers
 // =============================================================================
 
-fn resolve_settings_chain(
-    alias: &str,
-    name: &str,
-    imports: &BTreeMap<String, ImportManifest>,
-    loaded_sources: &BTreeMap<String, LoadedImportSource>,
-    visiting: &mut BTreeSet<String>,
-) -> DomainResult<Vec<RawSettingsBlock>> {
-    if !imports.contains_key(alias) {
-        return Err(DomainError::validation(format!(
-            "settings '{alias}/{name}': import alias '{alias}' is not declared under imports/"
-        )));
-    }
-    let src = loaded_sources.get(alias).ok_or_else(|| {
-        DomainError::validation(format!(
-            "settings '{alias}/{name}': imported source '{alias}' is not loaded in bundle.imported_sources"
-        ))
-    })?;
-    let visit_key = format!("{alias}/{name}");
-    if !visiting.insert(visit_key.clone()) {
-        return Err(DomainError::validation(format!(
-            "cyclic settings extends detected involving '{visit_key}'"
-        )));
-    }
-    if visiting.len() > MAX_EXTENDS_DEPTH {
-        visiting.remove(&visit_key);
-        return Err(DomainError::validation(format!(
-            "settings extends chain exceeds maximum depth {MAX_EXTENDS_DEPTH}"
-        )));
-    }
+/// Collects inherited settings from the strongest block to the weakest. Each block replaces
+/// whole fields, so only the strongest occurrence of a shared ancestor can matter. Skipping the
+/// others reads every file once, where following every path of a layered diamond is exponential.
+struct SettingsChain<'a> {
+    imports: &'a BTreeMap<String, ImportManifest>,
+    loaded_sources: &'a BTreeMap<String, LoadedImportSource>,
+    local_files: &'a BTreeMap<String, String>,
+    visiting: BTreeSet<String>,
+    /// Longest chain below each finished block, so a skipped path still meets the depth limit.
+    heights: BTreeMap<String, usize>,
+    blocks: Vec<RawSettingsBlock>,
+}
 
-    src.check_selected(SharedKind::Settings, name, &format!("settings/{name}"))?;
-
-    let path = format!("settings/{name}.yaml");
-    let raw = src.input(&path).ok_or_else(|| {
-        DomainError::validation(format!(
-            "settings '{alias}/{name}': file '{path}' not found in imported source '{alias}'"
-        ))
-    })?;
-    let block = parse_settings_block(raw, &format!("@{alias}/{path}"))?;
-
-    let mut ordered = Vec::new();
-    for parent in &block.extends {
-        match parent {
-            SettingsParent::SameSource(pname) => {
-                let parent_blocks =
-                    resolve_settings_chain(alias, pname, imports, loaded_sources, visiting)?;
-                ordered.extend(parent_blocks);
+impl SettingsChain<'_> {
+    fn visit(&mut self, alias: &str, name: &str) -> DomainResult<usize> {
+        let too_deep = || {
+            DomainError::validation(format!(
+                "settings extends chain exceeds maximum depth {MAX_EXTENDS_DEPTH}"
+            ))
+        };
+        let visit_key = format!("{alias}/{name}");
+        if let Some(height) = self.heights.get(&visit_key) {
+            if self.visiting.len() + height > MAX_EXTENDS_DEPTH {
+                return Err(too_deep());
             }
-            SettingsParent::CrossSource {
-                source,
-                path,
-                name: pname,
-            } => {
-                visiting.remove(&visit_key);
-                return Err(DomainError::validation(format!(
-                    "settings '{alias}/{name}': cross-source parent '{}/{}:{}{pname}' cannot be resolved without matching imported source alias",
-                    source.owner,
-                    source.repo,
-                    path.as_deref().map(|p| format!("{p}/")).unwrap_or_default()
-                )));
+            return Ok(*height);
+        }
+        if !self.imports.contains_key(alias) {
+            return Err(DomainError::validation(format!(
+                "settings '{alias}/{name}': import alias '{alias}' is not declared under imports/"
+            )));
+        }
+        let src = self.loaded_sources.get(alias).ok_or_else(|| {
+            DomainError::validation(format!(
+                "settings '{alias}/{name}': imported source '{alias}' is not loaded in bundle.imported_sources"
+            ))
+        })?;
+        if !self.visiting.insert(visit_key.clone()) {
+            return Err(DomainError::validation(format!(
+                "cyclic settings extends detected involving '{visit_key}'"
+            )));
+        }
+        if self.visiting.len() > MAX_EXTENDS_DEPTH {
+            return Err(too_deep());
+        }
+
+        src.check_selected(SharedKind::Settings, name, &format!("settings/{name}"))?;
+
+        let path = format!("settings/{name}.yaml");
+        let raw = src.input(&path).ok_or_else(|| {
+            DomainError::validation(format!(
+                "settings '{alias}/{name}': file '{path}' not found in imported source '{alias}'"
+            ))
+        })?;
+        let mut block = parse_settings_block(raw, &format!("@{alias}/{path}"))?;
+        for runner in [
+            block.worker_defaults.as_mut().map(|d| &mut d.runner),
+            block.scorer_defaults.as_mut().map(|d| &mut d.runner),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            src.qualify_runner(runner, self.local_files);
+        }
+        let parents = std::mem::take(&mut block.extends);
+        self.blocks.push(block);
+
+        let mut height = 1;
+        for parent in parents.iter().rev() {
+            match parent {
+                SettingsParent::SameSource(pname) => {
+                    height = height.max(1 + self.visit(alias, pname)?);
+                }
+                SettingsParent::CrossSource {
+                    source,
+                    path,
+                    name: pname,
+                } => {
+                    return Err(DomainError::validation(format!(
+                        "settings '{alias}/{name}': cross-source parent '{}/{}:{}{pname}' cannot be resolved without matching imported source alias",
+                        source.owner,
+                        source.repo,
+                        path.as_deref().map(|p| format!("{p}/")).unwrap_or_default()
+                    )));
+                }
             }
         }
+        self.visiting.remove(&visit_key);
+        self.heights.insert(visit_key, height);
+        Ok(height)
     }
-    ordered.push(block);
-    visiting.remove(&visit_key);
-    Ok(ordered)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9828,6 +9848,66 @@ blueprint:
             "---\nworkerRole: review\n---\nMine.\n",
         );
         expect(&compile_open_factory(&local).unwrap(), "ci", "rev");
+    }
+
+    #[test]
+    fn layered_settings_diamonds_are_read_once_and_keep_their_precedence() {
+        let factory = |extends: &str| {
+            minimal_bundle()
+                .with_file(
+                    "factory.yaml",
+                    format!("schemaVersion: \"0.2.0\"\nname: Diamond\nrepositories: [{{owner: acme, name: app}}]\nextends: {extends}\nworkerDefaults: {{model: sample}}\n"),
+                )
+                .with_file("imports/corp.yaml", "source: acme/shared\n")
+        };
+        // Every path through the layers would be 3^15 blocks.
+        let mut layers = OpenFactoryBundle::new();
+        for layer in 0..MAX_EXTENDS_DEPTH {
+            for i in 0..3 {
+                let parents = if layer + 1 < MAX_EXTENDS_DEPTH {
+                    let next = layer + 1;
+                    format!("extends: [s{next}-0, s{next}-1, s{next}-2]\n")
+                } else {
+                    String::new()
+                };
+                layers = layers.with_file(
+                    format!("settings/s{layer}-{i}.yaml"),
+                    format!("{parents}secrets: [KEY_{layer}_{i}]\n"),
+                );
+            }
+        }
+        let deepest = factory("corp/s0-0").with_imported_source("corp", layers.clone());
+        let compiled = compile_open_factory(&deepest).unwrap();
+        assert_eq!(compiled.effective_secrets, ["KEY_0_0"]);
+
+        // The limit also holds on a path that reaches an already finished subtree.
+        for extends in ["corp/top", "[corp/s0-0, corp/top]", "[corp/top, corp/s0-0]"] {
+            let deeper = factory(extends).with_imported_source(
+                "corp",
+                layers
+                    .clone()
+                    .with_file("settings/top.yaml", "extends: s0-0\n"),
+            );
+            let message = compile_open_factory(&deeper).unwrap_err().message;
+            assert!(message.contains("exceeds maximum depth 16"), "{message}");
+        }
+
+        // `right` applies `base` again after `left`, so the base value wins there.
+        let diamond = OpenFactoryBundle::new()
+            .with_file("settings/base.yaml", "secrets: [BASE]\nintegrations: []\n")
+            .with_file("settings/left.yaml", "extends: base\nsecrets: [LEFT]\nmcpServers: {docs: {url: \"https://left.example\"}}\n")
+            .with_file("settings/right.yaml", "extends: base\n")
+            .with_file("settings/both.yaml", "extends: [left, right]\n");
+        for (extends, secret) in [
+            ("corp/both", "BASE"),
+            ("[corp/left, corp/right]", "BASE"),
+            ("[corp/right, corp/left]", "LEFT"),
+        ] {
+            let bundle = factory(extends).with_imported_source("corp", diamond.clone());
+            let compiled = compile_open_factory(&bundle).unwrap();
+            assert_eq!(compiled.effective_secrets, [secret], "{extends}");
+            assert!(compiled.effective_mcp_servers.contains_key("docs"));
+        }
     }
 
     #[test]
