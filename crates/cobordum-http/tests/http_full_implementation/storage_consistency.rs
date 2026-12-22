@@ -1149,3 +1149,28 @@ async fn on_demand_audit_verification_is_limited_per_organization() {
     let (report, _) = f.app.audit.verify_and_checkpoint(true).await.unwrap();
     assert!(report.valid);
 }
+
+#[tokio::test]
+async fn backlog_selects_only_waiting_inputs_and_validates_the_agent_id() {
+    let f = Fixture::new().await;
+    f.hold_turn().await;
+    f.create("waiting", None, 201).await;
+    let done = f.create("done", None, 201).await;
+    let resources = &f.app.deps.resources;
+    let id = done["id"].as_str().unwrap();
+    let mut row = resources.get(KIND_AGENT_INPUT, id).await.unwrap().unwrap();
+    row.state = Some("resolved".into());
+    row.payload = json!({"input_kind":"content"});
+    resources.upsert(row).await.unwrap();
+    assert_eq!(f.backlog().await, ["waiting"]);
+
+    let url = f.url.replace(&f.root.encode(), "agt_invalid");
+    let invalid = f
+        .client
+        .get(format!("{url}/backlog"))
+        .bearer_auth(&f.pat)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), 400);
+}

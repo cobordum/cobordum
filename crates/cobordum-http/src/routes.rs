@@ -112,7 +112,7 @@ use cobordum_domain::webhook::{
     EventWebhook, OtelAuthKind, OtelExporter, OtelExporterEncoding, OtelExporterVariant,
     WebhookEventType, WebhookScopeType,
 };
-use cobordum_ports::storage::{BacklogEdit, StoredResource};
+use cobordum_ports::storage::{BacklogEdit, PendingInputs, StoredResource};
 use hmac::{Hmac, KeyInit as _, Mac};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
@@ -1625,7 +1625,7 @@ async fn get_input_backlog(
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
-    let agent_id = PublicId::parse(IdKind::Agent, &agent_id)?.encode();
+    let aid = PublicId::parse(IdKind::Agent, &agent_id)?;
     ctx.require_project(oid, pid, Action::AgentRead)?;
     let _ = get_scoped_resource(
         &app,
@@ -1640,17 +1640,10 @@ async fn get_input_backlog(
     let rows = app
         .deps
         .resources
-        .list(
-            KIND_AGENT_INPUT,
-            Some(&oid.encode()),
-            Some(&pid.encode()),
-            Some(&agent_id),
-            false,
-        )
+        .pending_inputs(oid, pid, aid, PendingInputs::ReceivedAndScheduled)
         .await?;
     let parsed: Vec<AgentInputRecord> = rows
         .into_iter()
-        .filter(|r| matches!(r.state.as_deref(), Some("received" | "scheduled")))
         .map(|r| {
             serde_json::from_value(r.payload).map_err(|e| DomainError::internal(e.to_string()))
         })
