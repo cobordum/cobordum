@@ -134,12 +134,21 @@ async fn stop_child(child: &mut SupervisedChild) -> std::io::Result<ChildEnd> {
         return Ok(ChildEnd::Observed(status));
     }
     let status = child.terminate().await?;
-    // Windows returns a numeric code even after a forced stop. Unix can
-    // distinguish a concurrent normal exit from death by signal.
-    if status.success() || (!cfg!(windows) && status.code().is_some()) {
-        Ok(ChildEnd::Observed(status))
-    } else {
+    if forced(status.code(), cfg!(windows)) {
         Ok(ChildEnd::Stopped)
+    } else {
+        Ok(ChildEnd::Observed(status))
+    }
+}
+
+/// Unix reports death by signal without a code. std terminates a Windows
+/// process with code 1, so any other code there is the child's own exit. A
+/// child that exits with 1 while it is being stopped remains ambiguous.
+fn forced(code: Option<i32>, windows: bool) -> bool {
+    if windows {
+        code == Some(1)
+    } else {
+        code.is_none()
     }
 }
 
@@ -299,6 +308,17 @@ mod tests {
         let (_tx, actions) = mpsc::channel(1);
         let (state, code, _) = supervise(child, 5, canceled, actions).await;
         assert_eq!((state, code), ("exited", 1));
+    }
+
+    #[test]
+    fn only_the_status_of_a_forced_stop_counts_as_stopped() {
+        for code in [0, 2, 259, -1_073_741_819] {
+            assert!(!forced(Some(code), true));
+            assert!(!forced(Some(code), false));
+        }
+        assert!(forced(Some(1), true));
+        assert!(!forced(Some(1), false));
+        assert!(forced(None, false));
     }
 
     #[cfg(unix)]

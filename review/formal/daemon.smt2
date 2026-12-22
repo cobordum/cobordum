@@ -182,8 +182,9 @@
 
 ; supervisor::stop_child and supervise. A successful wait supplies a numeric
 ; code on Windows even for a forced stop. Unix reports a signal separately.
-; A nonzero Windows exit racing between try_wait and termination cannot be
-; distinguished from termination here. Model the observations, not causality.
+; std terminates a Windows process with code 1. A child exiting with 1 between
+; try_wait and termination cannot be distinguished from a forced stop here.
+; Any other code is its own exit. Model the observations, not causality.
 (declare-datatype Request ((NoStop) (Terminate) (Deadline)))
 (declare-datatype ChildEnd ((Returned (exit-code Int)) (Forced) (TimedOut) (WaitError)))
 (declare-const request Request)
@@ -194,7 +195,7 @@
 (define-fun observed () ChildEnd (ite has-code (Returned code) Forced))
 (define-fun stopped () Bool
   (and (distinct request NoStop) (not already-done)
-       (not (and has-code (or (= code 0) (not windows))))))
+       (ite windows (= code 1) (not has-code))))
 (define-fun outcome () ChildEnd
   (ite (not wait-ok) WaitError
     (ite stopped (ite (= request Deadline) TimedOut Forced) observed)))
@@ -206,7 +207,7 @@
 (pop)
 (push)
 (assert (and wait-ok (not already-done) (distinct request NoStop)
-             (ite windows (and has-code (distinct code 0)) (not has-code))))
+             (ite windows (and has-code (= code 1)) (not has-code))))
 (assert (or (and (= request Terminate) (distinct outcome Forced))
             (and (= request Deadline) (distinct outcome TimedOut))))
 (echo "DA07_forced_stop_and_timeout_preserve_their_distinct_reports unsat")
@@ -215,7 +216,7 @@
 (push)
 (assert (or (and (not wait-ok) (distinct outcome WaitError))
             (and wait-ok has-code
-                 (or already-done (= request NoStop) (= code 0) (not windows))
+                 (or already-done (= request NoStop) (distinct code 1) (not windows))
                  (distinct outcome (Returned code)))))
 (echo "DA07_preserve_observed_exits_and_never_report_success_on_wait_error unsat")
 (check-sat)
