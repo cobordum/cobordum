@@ -717,6 +717,9 @@ mod routing_tests {
             ("Tests pass.\n*VERDICT:*\nfail", "fail"),
             ("Tests pass.\n***VERDICT:***\nfail", "fail"),
             ("Tests pass.\n**VERDICT:**", ""),
+            ("Tests pass.\n**Review Verdict:**\nfail", "fail"),
+            ("Tests pass.\n### Final Verdict:\n\nFAIL", "fail"),
+            ("Tests pass.\n__VERDICT:__\nfail", "fail"),
             ("Tests pass.\n**VERDICT:**\n\n`fail`", "fail"),
             ("__VERDICT: pass__ - all tests green", "pass"),
             (

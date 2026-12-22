@@ -1930,8 +1930,14 @@ fn last_verdict_value(text: &str) -> Option<&str> {
         if let Some(value) = last_directive(line, "verdict").filter(readable) {
             return Some(value);
         }
-        let label = line.trim_matches(|c: char| !c.is_alphanumeric());
-        if label.eq_ignore_ascii_case("verdict") && line.contains(':') {
+        // Also "Final Verdict:", like on one line.
+        let label = line.trim_end_matches(|c: char| !c.is_alphanumeric());
+        let word = label
+            .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+            .next();
+        let heading =
+            word.is_some_and(|word| word.trim_matches('_').eq_ignore_ascii_case("verdict"));
+        if heading && line[label.len()..].contains(':') {
             return Some(below);
         }
         below = line;
