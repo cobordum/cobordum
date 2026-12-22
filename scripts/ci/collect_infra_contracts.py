@@ -80,6 +80,23 @@ def check_overlay_roles(name: str, docs: List[str]) -> List[str]:
     return violations
 
 
+def check_metrics_targets(docs: List[str]) -> List[str]:
+    """Every long-running role records its own metrics, so each needs a port and a monitor."""
+    violations: List[str] = []
+    monitors = [doc for doc in docs if re.search(r"(?m)^kind: (Service|Pod)Monitor$", doc)]
+    for doc in docs:
+        name = re.search(r"(?m)^  name: (cobordum-\S+)$", doc)
+        if "kind: Deployment" not in doc.splitlines() or not name:
+            continue
+        if not re.search(r"(?m)^\s*- containerPort: 9090\n\s+name: metrics$", doc):
+            violations.append(f"Deployment/{name[1]} declares no metrics port")
+        # local-kind has no Prometheus Operator and therefore no monitors.
+        target = rf"(?m)^\s+(app\.kubernetes\.io/name:|-) {re.escape(name[1])}$"
+        if monitors and not any(re.search(target, monitor) for monitor in monitors):
+            violations.append(f"no monitor scrapes Deployment/{name[1]}")
+    return violations
+
+
 def check_per_workload_hardening(docs: List[str]) -> tuple[bool, List[str]]:
     """Verify every Deployment/Job/StatefulSet workload starting with cobordum- is hardened individually."""
     violations: List[str] = []
@@ -154,6 +171,7 @@ def main() -> int:
             httproute_count = len(re.findall(r"(?m)^kind:\s*HTTPRoute\s*$", out))
             _, hardening_violations = check_per_workload_hardening(docs)
             hardening_violations.extend(check_overlay_roles(name, docs))
+            hardening_violations.extend(check_metrics_targets(docs))
             hardened_ok = not hardening_violations
 
             routing_exposes_metrics = False

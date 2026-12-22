@@ -441,3 +441,55 @@ async fn maintenance_retains_shutdown_while_finishing_a_cycle() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn worker_and_maintenance_serve_their_own_metrics_until_they_stop() {
+    for role in [RuntimeRole::UnifiedWorker, RuntimeRole::Maintenance] {
+        let app = compose("sqlite::memory:", role, "worker").await;
+        app.deps
+            .metrics
+            .record_contract_verdict("denied");
+        let listener = bind_role_metrics("127.0.0.1:0".parse().ok()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, mut rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let work = app.clone();
+            if role == RuntimeRole::Maintenance {
+                let work = run_maintenance(work, Duration::from_secs(30), true, async move {
+                    wait_for_shutdown(&mut rx).await
+                });
+                with_metrics(app, Some(listener), work).await
+            } else {
+                with_metrics(app, Some(listener), run_worker_loop(work, role, rx)).await
+            }
+        });
+        let body = reqwest::get(format!("http://{addr}/metrics"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            body.contains("cobordum_contract_broker_verdicts_total{"),
+            "{body}"
+        );
+        stop.send(true).unwrap();
+        timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn role_metrics_are_off_by_default_and_a_taken_port_is_not_fatal() {
+    let cli = Cli::try_parse_from(["cobordum", "worker"]).unwrap();
+    if std::env::var_os("COBORDUM_METRICS_ADDR").is_none() {
+        assert_eq!(cli.metrics_addr, None);
+    }
+    assert!(bind_role_metrics(None).await.is_none());
+    let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    assert!(bind_role_metrics(taken.local_addr().ok()).await.is_none());
+}

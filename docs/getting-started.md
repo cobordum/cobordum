@@ -50,7 +50,7 @@ Every `cobordum` subcommand accepts these global flags (and their environment va
 |---|---|---|---|
 | `--database-url <URL>` | `COBORDUM_DATABASE_URL` | `sqlite://cobordum.db?mode=rwc` | SQLite file/memory URL or `postgres://...` DSN |
 | `--listen-addr <ADDR>` | `COBORDUM_LISTEN_ADDR` | `0.0.0.0:8000` | Public HTTP listener (API, SSE, Daemon WS, `/mcp`) |
-| `--metrics-addr <ADDR>` | `COBORDUM_METRICS_ADDR` | `0.0.0.0:9090` | Internal observability listener (`/metrics`, `/healthz`, `/readyz`) |
+| `--metrics-addr <ADDR>` | `COBORDUM_METRICS_ADDR` | `0.0.0.0:9090` for `serve` and `api`, otherwise off | Internal observability listener (`/metrics`, `/healthz`, `/readyz`) |
 | `--public-url <URL>` | `COBORDUM_PUBLIC_URL` | `http://localhost:8000` | Public origin URL used in OAuth/OIDC/CORS metadata |
 | `--sandbox-mode <MODE>` | `COBORDUM_SANDBOX_MODE` | *(manifest/direct)* | Override isolation mode: `direct` or `dual` (upgrade-only for swarms) |
 | `--log-json` | `COBORDUM_LOG_JSON` | `false` | Emit structured JSON logs instead of pretty terminal output |

@@ -358,6 +358,18 @@ class TestEvidenceTools(unittest.TestCase):
         self.assertEqual(check("local-kind", [seed]), [])
         self.assertTrue(check("local-kind", [seed, "apiVersion: monitoring.coreos.com/v1"]))
 
+    def test_every_deployment_needs_a_scraped_metrics_port(self) -> None:
+        check = collect_infra_contracts.check_metrics_targets
+        worker = (
+            "kind: Deployment\nmetadata:\n  name: cobordum-worker\n"
+            "        - containerPort: 9090\n          name: metrics\n"
+        )
+        monitor = "kind: PodMonitor\nmetadata:\n  name: cobordum-workers\n      values:\n      - cobordum-worker\n"
+        self.assertEqual(check([worker, monitor]), [])
+        self.assertEqual(check([worker]), [])
+        self.assertTrue(check([worker.replace("name: metrics", "name: http"), monitor]))
+        self.assertTrue(check([worker, monitor.replace("- cobordum-worker", "- cobordum-api")]))
+
     def test_pool_runner_requires_explicit_database_and_all_named_successes(self) -> None:
         deployment = "postgres://example.invalid/deployment"
         isolated = "postgresql://example.invalid/tests"

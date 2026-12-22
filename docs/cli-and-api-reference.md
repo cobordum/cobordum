@@ -18,7 +18,7 @@ All flags below apply globally to every `cobordum` subcommand:
 |---|---|---|---|
 | `--database-url <URL>` | `COBORDUM_DATABASE_URL` | `sqlite://cobordum.db?mode=rwc` | SQLite file/memory URL (`sqlite://...`, `sqlite::memory:`) or PostgreSQL URL (`postgres://...`). |
 | `--listen-addr <ADDR>` | `COBORDUM_LISTEN_ADDR` | `0.0.0.0:8000` | Public HTTP listener (REST API, SSE, Daemon WS, `/mcp`, OAuth/OIDC). |
-| `--metrics-addr <ADDR>` | `COBORDUM_METRICS_ADDR` | `0.0.0.0:9090` | Dedicated internal observability listener (`/metrics`, `/healthz`, `/readyz`). |
+| `--metrics-addr <ADDR>` | `COBORDUM_METRICS_ADDR` | `0.0.0.0:9090` for `serve` and `api`, otherwise off | Dedicated internal observability listener (`/metrics`, `/healthz`, `/readyz`). Workers and `maintenance` open it only when this is set. |
 | `--public-url <URL>` | `COBORDUM_PUBLIC_URL` | `http://localhost:8000` | Public origin URL used for CORS, OIDC discovery, OAuth redirects, and daemon install script. |
 | `--sandbox-mode <MODE>` | `COBORDUM_SANDBOX_MODE` | *(omitted)* | `direct` or `dual` (Dual-Sandbox Contract Broker). When omitted, standalone runs default to `direct` and swarms preserve their declared `sandbox_mode` (upgrade-only). |
 | `--log-json` | `COBORDUM_LOG_JSON` | `false` | Emit structured JSON logs instead of pretty terminal output. |
@@ -295,5 +295,7 @@ Prometheus metrics are **never** exposed on the public `:8000` API router. Cobor
 | `GET /metrics` | `text/plain; version=0.0.4; charset=utf-8` | Prometheus scrape endpoint (HTTP request counters/histograms, active SSE stream gauge, execution metrics). Scraped by `deploy/k8s/base/servicemonitor.yaml`. |
 | `GET /healthz` | `application/json` | Liveness probe (`{"status":"ok"}`, `Cache-Control: no-store`). |
 | `GET /readyz` | `application/json` | Readiness probe verifying database connectivity and reporting `sandbox_mode`, `pqc_signer`, and `pqc_kem`. |
+
+Each process reports only its own counters. Queued turns record model, tool, guardrail and contract metrics in the workers, so scrape every role and aggregate over the series. `worker`, `llm-worker`, `exec-worker` and `maintenance` serve the same routes when `--metrics-addr` is set. Give each role on a shared host its own address. If the port of such a role is taken, it logs an error and works without metrics. The Kubernetes manifests set the address for every role and add a `PodMonitor` for these roles. Network policies admit port 9090 only from the monitoring namespaces.
 
 In addition, every public HTTP request on `:8000` propagates W3C `traceparent` headers automatically.

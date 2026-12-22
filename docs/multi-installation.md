@@ -28,7 +28,7 @@ Every independent installation must isolate its storage, ports, public origin, a
 |---|---|---|---|
 | **Database** | `--database-url` | `COBORDUM_DATABASE_URL` | Distinct SQLite file (`sqlite://./dev.db?mode=rwc`) or dedicated PostgreSQL database/cluster. |
 | **Public API / SSE / WS / MCP Port** | `--listen-addr` | `COBORDUM_LISTEN_ADDR` | Distinct host:port per co-located installation (default `0.0.0.0:8000`). |
-| **Observability Port** | `--metrics-addr` | `COBORDUM_METRICS_ADDR` | Distinct internal port for `/metrics`, `/healthz`, `/readyz` (default `0.0.0.0:9090`). |
+| **Observability Port** | `--metrics-addr` | `COBORDUM_METRICS_ADDR` | Distinct internal port for `/metrics`, `/healthz`, `/readyz` (default `0.0.0.0:9090` for `serve` and `api`, off for the other roles). |
 | **Public Origin** | `--public-url` | `COBORDUM_PUBLIC_URL` | Distinct base URL used for CORS, OIDC discovery, OAuth redirect validation, and daemon installer scripts. |
 | **Hybrid PQC Signing Seed** | — | `COBORDUM_PQC_SIGNING_SEED_B64` (+ optional `COBORDUM_PQC_KEY_ID`) | **Unique 32-byte base64 seed per installation.** Signs audit checkpoints and Dual-Sandbox `ExecutionGrant`s (`Ed25519+ML-DSA-65`). Required whenever `COBORDUM_ALLOW_INSECURE_DEV_DEFAULTS=0`. |
 | **Secret Envelope KEKs** | — | `COBORDUM_SECRET_ENCRYPTION_KEYS` + `COBORDUM_SECRET_ENCRYPTION_ACTIVE_KEY_ID` | **Unique JSON map of 32-byte base64 AES-256-GCM key-encryption keys per installation** (e.g., `'{"k1":"<base64-32-bytes>"}'`). |
@@ -520,7 +520,7 @@ On SIGTERM or Ctrl-C, workers stop accepting new work and allow up to 25 seconds
 
 **Keep `local-kind` isolated.** Its database password, encryption keys and shared signing seed are public test fixtures. The seed lets local replicas agree on a single signer after restarts. Never reuse these values for real workloads. The local PostgreSQL volume is ephemeral.
 
-The local overlay omits `ServiceMonitor` and `PrometheusRule` so it can run on a stock kind cluster. Install the Prometheus Operator CRDs before applying the base, production or Gateway API manifests. In production, configure matching signing identities across replicas that must verify each other's grants, receipts or checkpoints. The sandbox network policies expect PostgreSQL pods in the same namespace labeled `cobordum.io/zone: control-plane`. Adapt the database egress rule for an external database.
+The local overlay omits `ServiceMonitor`, `PodMonitor` and `PrometheusRule` so it can run on a stock kind cluster. Install the Prometheus Operator CRDs before applying the base, production or Gateway API manifests. In production, configure matching signing identities across replicas that must verify each other's grants, receipts or checkpoints. The sandbox network policies expect PostgreSQL pods in the same namespace labeled `cobordum.io/zone: control-plane`. Adapt the database egress rule for an external database.
 
 ```bash
 # Deploy local kind cluster

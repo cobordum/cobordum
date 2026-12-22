@@ -2,7 +2,7 @@
 use super::{
     Application, DomainError, DomainResult, run_worker_loop, shutdown_signal, wait_for_shutdown,
 };
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -14,6 +14,9 @@ use tokio::time::timeout;
 const HTTP_GRACE: Duration = Duration::from_secs(20);
 const MAINTENANCE_GRACE: Duration = Duration::from_secs(10);
 const ALL_IN_ONE_GRACE: Duration = Duration::from_secs(30);
+
+pub(super) const DEFAULT_METRICS_ADDR: SocketAddr =
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 9090);
 
 pub(super) struct HttpListeners {
     api: TcpListener,
@@ -125,6 +128,38 @@ impl HttpListeners {
             .await
             .map_err(|_| DomainError::internal("server shutdown grace period elapsed"))?;
         result
+    }
+}
+
+/// Workers and maintenance have no default address: several roles can share a
+/// host. For the same reason a shared setting must not stop them from working.
+pub(super) async fn bind_role_metrics(addr: Option<SocketAddr>) -> Option<TcpListener> {
+    let addr = addr?;
+    match TcpListener::bind(addr).await {
+        Ok(listener) => Some(listener),
+        Err(error) => {
+            tracing::error!(%addr, %error, "metrics listener unavailable; continuing without it");
+            None
+        }
+    }
+}
+
+/// Serve this process's own metrics until `role` ends, including its drain.
+pub(super) async fn with_metrics(
+    app: Application,
+    listener: Option<TcpListener>,
+    role: impl Future<Output = DomainResult<()>>,
+) -> DomainResult<()> {
+    let Some(listener) = listener else {
+        return role.await;
+    };
+    tracing::info!(metrics_addr = ?listener.local_addr().ok(), "observability listener online");
+    let server = axum::serve(listener, cobordum_http::build_metrics_router(app));
+    tokio::select! {
+        result = role => result,
+        result = async { server.await } => {
+            result.map_err(|e| DomainError::internal(format!("metrics server error: {e}")))
+        }
     }
 }
 

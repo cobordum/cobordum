@@ -19,6 +19,10 @@ spec:
       labels:
         app.kubernetes.io/name: cobordum-llm-worker
         cobordum.io/zone: llm-sandbox
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 35
@@ -31,6 +35,10 @@ spec:
         - name: llm-worker
           image: ghcr.io/cobordum/cobordum:latest
           args: ["llm-worker", "--sandbox-mode", "dual"]
+          ports:
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
           envFrom:
             - configMapRef:
                 name: cobordum-config
@@ -78,6 +86,10 @@ spec:
       labels:
         app.kubernetes.io/name: cobordum-exec-worker
         cobordum.io/zone: exec-sandbox
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 35
@@ -90,6 +102,10 @@ spec:
         - name: exec-worker
           image: ghcr.io/cobordum/cobordum:latest
           args: ["exec-worker", "--sandbox-mode", "dual"]
+          ports:
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
           envFrom:
             - configMapRef:
                 name: cobordum-config

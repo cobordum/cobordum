@@ -158,13 +158,9 @@ struct Cli {
     listen_addr: SocketAddr,
 
     /// Dedicated internal observability HTTP listen address (`/metrics`, `/healthz`, `/readyz`).
-    #[arg(
-        long,
-        global = true,
-        env = "COBORDUM_METRICS_ADDR",
-        default_value = "0.0.0.0:9090"
-    )]
-    metrics_addr: SocketAddr,
+    /// `serve` and `api` default to 0.0.0.0:9090. Workers and maintenance listen only when it is set.
+    #[arg(long, global = true, env = "COBORDUM_METRICS_ADDR")]
+    metrics_addr: Option<SocketAddr>,
 
     /// Public origin URL.
     #[arg(
@@ -1624,8 +1620,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!("schema migrations completed successfully");
         }
         Commands::Serve | Commands::Api => {
-            let listeners =
-                lifecycle::HttpListeners::bind(cli.listen_addr, cli.metrics_addr).await?;
+            let metrics_addr = cli.metrics_addr.unwrap_or(lifecycle::DEFAULT_METRICS_ADDR);
+            let listeners = lifecycle::HttpListeners::bind(cli.listen_addr, metrics_addr).await?;
             let role = if matches!(cli.command, Commands::Serve) {
                 RuntimeRole::DevAllInOne
             } else {
@@ -1651,7 +1647,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 shutdown_signal().await;
                 let _ = sig_tx.send(true);
             });
-            let res = run_worker_loop(app, role, shutdown_rx).await;
+            let metrics = lifecycle::bind_role_metrics(cli.metrics_addr).await;
+            let work = run_worker_loop(app.clone(), role, shutdown_rx);
+            let res = lifecycle::with_metrics(app, metrics, work).await;
             let _ = shutdown_tx.send(true);
             sig_handle.abort();
             res?;
@@ -1665,13 +1663,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await?;
             let interval = *interval_secs;
             tracing::info!(interval_secs = interval, "maintenance leader loop online");
-            lifecycle::run_maintenance(
-                app,
+            let metrics = lifecycle::bind_role_metrics(cli.metrics_addr).await;
+            let work = lifecycle::run_maintenance(
+                app.clone(),
                 Duration::from_secs(interval.max(1)),
                 false,
                 shutdown_signal(),
-            )
-            .await?;
+            );
+            lifecycle::with_metrics(app, metrics, work).await?;
         }
         Commands::AuditVerify {
             pqc_public_key_file,
@@ -3783,7 +3782,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(cli.listen_addr.to_string(), "127.0.0.1:8080");
-        assert_eq!(cli.metrics_addr.to_string(), "127.0.0.1:9091");
+        assert_eq!(cli.metrics_addr, "127.0.0.1:9091".parse().ok());
         assert_eq!(cli.public_url, "https://agents.example.com");
         assert!(cli.log_json);
         assert_eq!(cli.log_level, "debug");
