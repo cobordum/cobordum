@@ -2,13 +2,15 @@
 //! usage read. Everything else is forwarded unchanged.
 use super::*;
 use chrono::{DateTime, Utc};
+use cobordum_domain::events::{AgentEvent, EventPage, EventWindow, TurnPage, TurnWindow};
 use cobordum_domain::factory_checkpoint::{FactoryRunPhase, FactoryRunSummary};
 use cobordum_ports::storage::{
-    ModelUsageCounts, PendingInputs, ResourceCursor, ResourceStorePort, ResourceWritePort,
-    StoredResource,
+    AgentEventStorePort, ModelUsageCounts, PendingInputs, ResourceCursor, ResourceStorePort,
+    ResourceWritePort, RuntimeLeaseStatus, StoredResource,
 };
 use std::sync::Mutex;
 use tokio::sync::Notify;
+use uuid::Uuid;
 
 macro_rules! forward {
     (impl $port:ident for $store:ident {
@@ -24,6 +26,34 @@ macro_rules! forward {
         }
     };
 }
+
+pub(super) struct ObservedEvents {
+    pub(super) inner: Arc<dyn AgentEventStorePort>,
+    pub(super) rows: AtomicUsize,
+}
+
+forward! { impl AgentEventStorePort for ObservedEvents {
+    observed async fn page_events(&self, agent: PublicId, turn: Option<PublicId>, window: EventWindow) -> EventPage {
+        let page = self.inner.page_events(agent, turn, window).await?;
+        self.rows.fetch_add(page.data.len(), Ordering::SeqCst);
+        Ok(page)
+    }
+    async fn append_event(event: &AgentEvent) -> i64;
+    async fn append_sequenced_event(event: &mut AgentEvent) -> i64;
+    async fn list_tree_events(root: PublicId, after: i64, limit: usize) -> Vec<(i64, AgentEvent)>;
+    async fn tree_cursor(root: PublicId, agent: PublicId, sequence: i64) -> Option<i64>;
+    async fn latest_context_checkpoint(agent: PublicId) -> Option<AgentEvent>;
+    async fn page_turns(agent: PublicId, window: TurnWindow) -> TurnPage;
+    async fn list_turn_events(agent: PublicId, turn: PublicId) -> Vec<AgentEvent>;
+    async fn next_sequence(agent: PublicId) -> i64;
+    async fn try_acquire_runtime_lock(agent: PublicId, worker: &str, seconds: i64) -> Option<Uuid>;
+    async fn renew_runtime_lock(agent: PublicId, lock: Uuid, seconds: i64) -> bool;
+    async fn release_runtime_lock(agent: PublicId, lock: Uuid) -> ();
+    async fn reap_expired_runtime_locks() -> usize;
+    async fn request_cancel_runtime_lock(agent: PublicId) -> Option<Uuid>;
+    async fn request_cancel_runtime_lock_if_turn(agent: PublicId, turn: i64) -> Option<Uuid>;
+    async fn runtime_lease_status(agent: PublicId, lock: Option<Uuid>) -> RuntimeLeaseStatus;
+} }
 
 pub(super) struct ObservedResources {
     pub(super) inner: Arc<dyn ResourceStorePort>,

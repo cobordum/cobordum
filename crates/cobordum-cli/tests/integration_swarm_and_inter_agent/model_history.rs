@@ -1,7 +1,8 @@
 //! Model selection and request reconstruction across configuration and lease changes.
 use super::*;
 use cobordum_domain::compaction::estimate_text_tokens;
-use cobordum_domain::execution::ToolCallOutcome;
+use cobordum_domain::events::{AgentEvent, AgentEventKind};
+use cobordum_domain::execution::{AgentInputKind, ToolCallOutcome};
 
 async fn replace_config(app: &Application, ctx: &AuthContext, agent: &AgentRecord, source: &str) {
     app.agent_runtime
@@ -559,5 +560,188 @@ async fn check_retry_lease(takeover: bool) {
             id
         );
         events.release_runtime_lock(agent.id, lease).await.unwrap();
+    }
+}
+
+/// Events of one synthetic turn: its opening request and the model's output.
+fn seeded_turn(
+    agent: &AgentRecord,
+    turn: i64,
+    outputs: &[(&str, ModelOutputStopReason)],
+) -> Vec<AgentEvent> {
+    let turn_id = PublicId::new(IdKind::AgentTurn);
+    let blank = |opening, payload, kind| AgentEvent {
+        id: PublicId::new(IdKind::AgentEvent),
+        org_id: agent.org_id,
+        project_id: agent.project_id,
+        agent_id: agent.id,
+        agent_profile_id: agent.agent_profile_id,
+        parent_agent_id: None,
+        root_agent_id: agent.root_agent_id,
+        turn_id,
+        turn_sequence: turn,
+        is_opening_event: opening,
+        sequence: 0,
+        event_kind: kind,
+        created_at: chrono::Utc::now(),
+        payload,
+    };
+    let mut events = vec![blank(
+        true,
+        AgentEventPayload::AgentInput {
+            agent_input_id: PublicId::new(IdKind::AgentInput),
+            input_kind: AgentInputKind::Content,
+            actor_id: None,
+            input_idempotency_key: None,
+            control_type: None,
+            interaction_id: None,
+            agent_config_id: None,
+            content_blocks: new_msg(&format!("question {turn}")),
+        },
+        AgentEventKind::AgentInput,
+    )];
+    for (text, reason) in outputs {
+        let payload = json!({"content_blocks":new_msg(text),"stop_reason":reason,
+            "model_call_context_id":PublicId::new(IdKind::ModelCallContext)});
+        events.push(blank(
+            false,
+            serde_json::from_value(payload).unwrap(),
+            AgentEventKind::ModelOutput,
+        ));
+    }
+    events
+}
+
+#[tokio::test]
+async fn history_and_latest_output_do_not_read_the_summarized_log() {
+    use cobordum_app::agent_runtime_service::turn_output;
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let mut observed = None;
+    let app = build_app_with_async_mock_configured(
+        SandboxIsolationMode::Direct,
+        move |req| {
+            seen.lock().unwrap().push(req.messages);
+            std::future::ready(Ok(text_resp("answer")))
+        },
+        |deps| {
+            let store = Arc::new(ObservedEvents {
+                inner: deps.events.clone(),
+                rows: AtomicUsize::new(0),
+            });
+            deps.events = store.clone();
+            observed = Some(store);
+        },
+    )
+    .await;
+    let observed = observed.unwrap();
+    let (ctx, _, org, project) = setup_user_org_project(&app).await;
+    let (mut agent, _) = configured_agent(&app, &ctx, org, project).await;
+    let events = &app.deps.events;
+    let end = ModelOutputStopReason::EndTurn;
+    let mut log = Vec::new();
+    let append = async |log: &mut Vec<AgentEvent>, added: Vec<AgentEvent>| {
+        for mut event in added {
+            events.append_sequenced_event(&mut event).await.unwrap();
+            log.push(event);
+        }
+    };
+    for turn in 1..=600 {
+        append(&mut log, seeded_turn(&agent, turn, &[("old answer", end)])).await;
+    }
+    // Without a checkpoint the whole log is the history.
+    request(&app, &ctx, &agent, "all").await.unwrap();
+    assert_eq!(requests.lock().unwrap().pop().unwrap().len(), 1201);
+
+    let full = async || events.list_events(agent.id, 1200, 500).await.unwrap();
+    let mut checkpoint = full().await.pop().unwrap();
+    checkpoint.id = PublicId::new(IdKind::AgentEvent);
+    checkpoint.is_opening_event = false;
+    checkpoint.event_kind = AgentEventKind::ContextCheckpoint;
+    checkpoint.payload = AgentEventPayload::ContextCheckpoint {
+        context_checkpoint_id: PublicId::new(IdKind::ContextCheckpoint),
+        summarized_through_event_sequence: 1196,
+        summary: "earlier work".into(),
+    };
+    events
+        .append_sequenced_event(&mut checkpoint)
+        .await
+        .unwrap();
+    observed.rows.store(0, Ordering::SeqCst);
+    request(&app, &ctx, &agent, "next").await.unwrap();
+    let read = observed.rows.load(Ordering::SeqCst);
+    assert!(read < 200, "read {read} events");
+    let user = |text: &str| json!({"User":{"content":text}});
+    let assistant = |text: &str| json!({"Assistant":{"content":text,"tool_calls":[]}});
+    let sent = requests.lock().unwrap().pop().unwrap();
+    let texts: Vec<_> = sent
+        .iter()
+        .map(|message| match message {
+            ModelChatMessage::User { content } => user(content),
+            ModelChatMessage::Assistant { content, .. } => assistant(content),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            user("Prior conversation summary:\nearlier work"),
+            user("question 599"),
+            assistant("old answer"),
+            user("question 600"),
+            assistant("old answer"),
+            user("all"),
+            assistant("answer"),
+            user("next"),
+        ]
+    );
+
+    // The answer depends only on the latest opening event and what follows.
+    let max = ModelOutputStopReason::MaxTokens;
+    let mut canceled = seeded_turn(&agent, 703, &[("partial", end)]);
+    let mut cancel = seeded_turn(&agent, 703, &[]).remove(0);
+    cancel.is_opening_event = false;
+    if let AgentEventPayload::AgentInput {
+        input_kind,
+        control_type,
+        ..
+    } = &mut cancel.payload
+    {
+        *input_kind = AgentInputKind::Control;
+        *control_type = Some(cobordum_domain::execution::AgentControlType::CancelCurrent);
+    }
+    canceled.push(cancel);
+    let long: Vec<_> = (0..40)
+        .map(|_| ("part ", max))
+        .chain([("end", end)])
+        .collect();
+    for (turn, added) in [
+        (
+            701,
+            seeded_turn(
+                &agent,
+                701,
+                &[("draft", ModelOutputStopReason::ToolUse), ("final", end)],
+            ),
+        ),
+        (702, seeded_turn(&agent, 702, &long)),
+        (703, canceled),
+    ] {
+        append(&mut log, added).await;
+        for counter in [turn, turn + 1] {
+            agent.turn_counter = counter;
+            observed.rows.store(0, Ordering::SeqCst);
+            let actual = app.agent_runtime.latest_turn_output(&agent).await.unwrap();
+            assert!(observed.rows.load(Ordering::SeqCst) < 100);
+            assert_eq!(actual, turn_output(&log, counter), "{turn} {counter}");
+        }
+        agent.turn_counter = turn;
+        let (text, _) = app.agent_runtime.latest_turn_output(&agent).await.unwrap();
+        let expected = match turn {
+            701 => "final".to_owned(),
+            702 => format!("{}end", "part ".repeat(40)),
+            _ => String::new(),
+        };
+        assert_eq!(text, expected);
     }
 }

@@ -3715,9 +3715,16 @@ impl AgentRuntimeService {
     }
 
     async fn list_all_agent_events(&self, agent_id: PublicId) -> DomainResult<Vec<AgentEvent>> {
+        self.list_agent_events_after(agent_id, 0).await
+    }
+
+    async fn list_agent_events_after(
+        &self,
+        agent_id: PublicId,
+        mut after_seq: i64,
+    ) -> DomainResult<Vec<AgentEvent>> {
         const PAGE_SIZE: usize = 500;
         let mut all = Vec::new();
-        let mut after_seq = 0i64;
         loop {
             let page = self
                 .deps
@@ -3759,7 +3766,15 @@ impl AgentRuntimeService {
         &self,
         agent: &AgentRecord,
     ) -> DomainResult<(String, Option<ModelOutputStopReason>)> {
-        let events = self.list_all_agent_events(agent.id).await?;
+        // Nothing before the last opening event affects the result.
+        let mut events = Vec::new();
+        self.reverse_event_search(agent.id, |event| {
+            let opening = event.is_opening_event;
+            events.push(event);
+            opening.then_some(())
+        })
+        .await?;
+        events.reverse();
         Ok(turn_output(&events, agent.turn_counter))
     }
 
