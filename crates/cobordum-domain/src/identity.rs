@@ -32,6 +32,29 @@ pub fn resource_name(value: &str) -> DomainResult<String> {
     Ok(name)
 }
 
+/// Free-form labels that never had the display-name rules. Reject only what
+/// an indexed PostgreSQL text column cannot hold, so both databases agree:
+/// NUL, and values that could exceed the size of one index entry.
+pub fn validate_indexed_text(field: &str, value: &str) -> DomainResult<()> {
+    if value.len() > 2048 || value.contains('\0') {
+        return Err(DomainError::validation(format!(
+            "{field} must have at most 2048 bytes and no NUL characters"
+        )));
+    }
+    Ok(())
+}
+
+#[test]
+fn indexed_text_only_rejects_what_postgres_cannot_store() {
+    let limit = "é".repeat(1024);
+    for valid in ["", " spaced\tname ", limit.as_str()] {
+        validate_indexed_text("name", valid).unwrap();
+    }
+    for invalid in ["a\0b".to_owned(), format!("{limit}x")] {
+        assert!(validate_indexed_text("name", &invalid).is_err());
+    }
+}
+
 /// An explicitly empty agent name means the caller wants an unnamed agent.
 pub fn agent_name(value: &str) -> DomainResult<String> {
     if value.is_empty() {
@@ -184,6 +207,16 @@ fn actor_attributes_can_be_omitted_or_cleared_but_never_null() {
     }
 }
 
+#[test]
+fn actor_identity_and_name_reject_nul() {
+    for field in ["provider_user_id", "provider_tenant_id", "display_name"] {
+        let mut value = serde_json::json!({"provider_user_id": "local"});
+        value[field] = "a\0b".into();
+        let params: ExternalActorParams = serde_json::from_value(value).unwrap();
+        assert!(params.validate().is_err(), "{field}");
+    }
+}
+
 impl ExternalActorParams {
     pub fn validate(&self) -> DomainResult<()> {
         if self.kind.as_deref().is_some_and(|kind| kind != "external")
@@ -196,6 +229,11 @@ impl ExternalActorParams {
                 .display_name
                 .as_ref()
                 .is_some_and(|v| v.chars().count() > 256)
+            // Identity and name reach text columns or index expressions.
+            || [Some(&self.provider_user_id), self.provider_tenant_id.as_ref(), self.display_name.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|v| v.contains('\0'))
             || self.metadata.as_ref().is_some_and(|m| {
                 m.len() > 16
                     || m.iter().any(|(k, v)| {

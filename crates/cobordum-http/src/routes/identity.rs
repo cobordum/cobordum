@@ -768,11 +768,12 @@ pub(super) async fn get_actor(
 ) -> ApiResult<Json<Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
+    let actor_id = PublicId::parse(IdKind::Actor, &actor_id)?;
     app.auth_org.get_project(&ctx, oid, pid).await?;
     let rec = get_scoped_resource(
         &app,
         KIND_ACTOR,
-        &actor_id,
+        &actor_id.encode(),
         Some(&oid.encode()),
         Some(&pid.encode()),
         None,

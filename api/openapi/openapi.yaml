@@ -12284,6 +12284,8 @@ components:
         name:
           type: string
           minLength: 1
+          maxLength: 2048
+          description: At most 2,048 UTF-8 bytes, without a NUL character.
         description:
           type: string
         target_agent_config_id:
@@ -14054,6 +14056,8 @@ components:
         name:
           type: string
           minLength: 1
+          maxLength: 2048
+          description: At most 2,048 UTF-8 bytes, without a NUL character.
         endpoint:
           type: string
           minLength: 1
@@ -14094,6 +14098,8 @@ components:
         name:
           type: string
           minLength: 1
+          maxLength: 2048
+          description: At most 2,048 UTF-8 bytes, without a NUL character.
         endpoint:
           type: string
           minLength: 1

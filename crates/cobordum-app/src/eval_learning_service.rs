@@ -75,6 +75,8 @@ impl EvalLearningService {
         pass_threshold_pct: u8,
     ) -> DomainResult<EvalSuite> {
         ctx.require_project(org_id, project_id, Action::ProjectManage)?;
+        // Not part of suite.validate(), which also guards stored suites.
+        cobordum_domain::identity::validate_indexed_text("eval suite name", &name)?;
         let cfg = self
             .runtime
             .get_agent_config(target_agent_config_id)

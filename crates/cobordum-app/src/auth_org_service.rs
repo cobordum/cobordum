@@ -563,16 +563,15 @@ pub(crate) async fn stage_actor(
     metadata: Option<serde_json::Value>,
 ) -> DomainResult<Actor> {
     let existing = if let Some(ext) = &external_id {
-        let filter = ResourceFilter {
-            org_id: Some(&org_id.encode()),
-            project_id: Some(&project_id.encode()),
-            ..Default::default()
-        };
-        tx.list(KIND_ACTOR, filter).await?.into_iter().find(|row| {
-            row.payload["kind"] == kind
-                && row.payload["provider_tenant_id"].as_str() == tenant_id.as_deref()
-                && row.payload["external_id"].as_str() == Some(ext.as_str())
-        })
+        // The index only narrows the candidates. Compare the full identity.
+        tx.actors_by_external_id(org_id, project_id, ext)
+            .await?
+            .into_iter()
+            .find(|row| {
+                row.payload["kind"] == kind
+                    && row.payload["provider_tenant_id"].as_str() == tenant_id.as_deref()
+                    && row.payload["external_id"].as_str() == Some(ext.as_str())
+            })
     } else {
         None
     };

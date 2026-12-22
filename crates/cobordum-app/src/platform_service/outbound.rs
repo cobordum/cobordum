@@ -196,6 +196,9 @@ impl PlatformService {
             secret_headers,
             sample_percent,
         } = options;
+        if let Some(name) = &name {
+            cobordum_domain::identity::validate_indexed_text("OTel exporter name", name)?;
+        }
         let now = self.deps.clock.now();
         let exp = OtelExporter {
             id: PublicId::new(IdKind::OtelExporter),

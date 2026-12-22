@@ -235,6 +235,7 @@ impl AuthOrgService {
     ) -> DomainResult<String> {
         ctx.require_user()?;
         OAuthScope::parse(scope)?;
+        cobordum_domain::identity::validate_indexed_text("client_id", client_id)?;
         if !code_challenge_method.eq_ignore_ascii_case("S256") {
             return Err(DomainError::validation(
                 "only PKCE code_challenge_method=S256 is supported",

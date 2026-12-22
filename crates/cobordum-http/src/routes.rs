@@ -1575,6 +1575,7 @@ async fn get_input_backlog(
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
+    let agent_id = PublicId::parse(IdKind::Agent, &agent_id)?.encode();
     ctx.require_project(oid, pid, Action::AgentRead)?;
     let _ = get_scoped_resource(
         &app,
