@@ -44,6 +44,9 @@ impl AgentEventStorePort for FailRelease {
     ) -> DomainResult<EventPage> {
         self.inner.page_events(agent, turn, window).await
     }
+    async fn latest_context_checkpoint(&self, agent: PublicId) -> DomainResult<Option<AgentEvent>> {
+        self.inner.latest_context_checkpoint(agent).await
+    }
     async fn page_turns(&self, agent: PublicId, window: TurnWindow) -> DomainResult<TurnPage> {
         self.inner.page_turns(agent, window).await
     }

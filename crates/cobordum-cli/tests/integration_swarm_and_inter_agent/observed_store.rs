@@ -117,6 +117,7 @@ forward! { impl ResourceStorePort for ObservedResources {
     async fn soft_delete_if_unchanged(expected: &StoredResource, now: DateTime<Utc>) -> bool;
     async fn hard_delete(kind: &str, id: &str) -> bool;
     async fn find_by_name(kind: &str, org: Option<&str>, project: Option<&str>, name: &str) -> Option<StoredResource>;
+    async fn list_by_name(kind: &str, name: &str, state: &str) -> Vec<StoredResource>;
     async fn list_by_state_after(kind: &str, state: &str, after: Option<ResourceCursor>, limit: usize) -> Vec<StoredResource>;
     async fn transition_state(kind: &str, id: &str, from: &str, to: &str, now: DateTime<Utc>) -> bool;
 } }
