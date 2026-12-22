@@ -5,7 +5,7 @@ mod targets;
 
 use super::{
     KIND_AGENT, KIND_AGENT_PROFILE, KIND_CONFIGURED_MODEL, KIND_MODEL_PROVIDER, KIND_PROJECT,
-    KIND_USAGE_RECORD, PlatformService,
+    PlatformService,
 };
 use crate::context::AppDeps;
 use chrono::{DateTime, Utc};
@@ -167,16 +167,16 @@ pub(crate) struct Ledger {
     calls: Vec<Call>,
 }
 impl Ledger {
+    /// Reads calls that started at or after `since`, or all of them. Usage
+    /// never expires, so pass a bound whenever the result has one.
     pub(crate) async fn load(
         deps: &AppDeps,
         org: PublicId,
         projects: Option<&BTreeMap<PublicId, String>>,
+        since: Option<DateTime<Utc>>,
     ) -> DomainResult<Self> {
         let org_id = org.encode();
-        let rows = deps
-            .resources
-            .list(KIND_USAGE_RECORD, Some(&org_id), None, None, false)
-            .await?;
+        let rows = deps.resources.usage_since(org, since).await?;
         // Legacy records contain only the immediate agent. Load the historical
         // tree once, and only if a relevant row predates root attribution.
         let mut legacy = BTreeMap::new();
@@ -266,6 +266,23 @@ impl Ledger {
             });
         }
         Ok(Self { calls })
+    }
+
+    /// Load what `spend` needs for these budgets at this same `now`. A lifetime
+    /// budget has no window start (None, which sorts first) and requires the
+    /// organization's entire history.
+    pub(crate) async fn for_budgets(
+        deps: &AppDeps,
+        org: PublicId,
+        budgets: impl IntoIterator<Item = &Budget>,
+        now: DateTime<Utc>,
+    ) -> DomainResult<Self> {
+        let since = budgets
+            .into_iter()
+            .map(|b| b.interval.window_start_utc(now))
+            .min()
+            .flatten();
+        Self::load(deps, org, None, since).await
     }
 
     pub(crate) fn spend(&self, budget: &Budget, now: DateTime<Utc>) -> Decimal {
@@ -376,7 +393,7 @@ impl PlatformService {
                 agents.extend(collect_descendant_ids(agent, &tree));
             }
         }
-        let mut ledger = Ledger::load(&self.deps, org, Some(&projects)).await?;
+        let mut ledger = Ledger::load(&self.deps, org, Some(&projects), filter.since).await?;
         let until = filter.until.unwrap_or_else(|| self.deps.clock.now());
         ledger.calls.retain(|call| {
             filter.since.is_none_or(|s| call.started >= s)

@@ -8,7 +8,7 @@ use crate::platform_service::{
 };
 use chrono::{DateTime, Utc};
 use cobordum_domain::agent_config::{CacheRetention, CompiledAgentConfig};
-use cobordum_domain::budget::{ModelPricing, check_budget_enforcement};
+use cobordum_domain::budget::{Budget, ModelPricing, check_budget_enforcement};
 use cobordum_domain::compaction::estimate_text_tokens;
 use cobordum_domain::error::{DomainError, DomainResult};
 use cobordum_domain::events::ModelUsage;
@@ -421,6 +421,43 @@ impl AgentRuntimeService {
             }
             root.agent_profile_id
         };
+        // An edit can commit while the ledger is loading. Reject only if the
+        // same limits were still in force afterwards. An admission needs no
+        // second look: recorded spend only grows, so it was also within the
+        // limits when they were read. Every retry checks the newer limits and
+        // the last one ends in its rejection, so edits cannot bypass them.
+        const MAX_RETRIES: usize = 2;
+        let mut budgets = self.applicable_budgets(agent, root_profile).await?;
+        let mut retries = 0;
+        loop {
+            if budgets.is_empty() || selected.pricing.as_ref().is_some_and(ModelPricing::is_zero) {
+                return Ok(root_profile);
+            }
+            let now = self.deps.clock.now();
+            let ledger = Ledger::for_budgets(&self.deps, agent.org_id, &budgets, now).await?;
+            let applicable: Vec<_> = budgets
+                .iter()
+                .map(|b| (b.clone(), ledger.spend(b, now)))
+                .collect();
+            let Err(rejection) =
+                check_budget_enforcement(&applicable, false, selected.pricing.is_some())
+            else {
+                return Ok(root_profile);
+            };
+            let current = self.applicable_budgets(agent, root_profile).await?;
+            if current == budgets || retries == MAX_RETRIES {
+                return Err(rejection);
+            }
+            budgets = current;
+            retries += 1;
+        }
+    }
+
+    async fn applicable_budgets(
+        &self,
+        agent: &AgentRecord,
+        root_profile: Option<PublicId>,
+    ) -> DomainResult<Vec<Budget>> {
         let org = agent.org_id.encode();
         let store = &self.deps.resources;
         let budget_rows = store
@@ -441,19 +478,6 @@ impl AgentRuntimeService {
                 budgets.push(b);
             }
         }
-        if budgets.is_empty() || selected.pricing.as_ref().is_some_and(ModelPricing::is_zero) {
-            return Ok(root_profile);
-        }
-        let ledger = Ledger::load(&self.deps, agent.org_id, None).await?;
-        let now = self.deps.clock.now();
-        let applicable: Vec<_> = budgets
-            .into_iter()
-            .map(|b| {
-                let spend = ledger.spend(&b, now);
-                (b, spend)
-            })
-            .collect();
-        check_budget_enforcement(&applicable, false, selected.pricing.is_some())?;
-        Ok(root_profile)
+        Ok(budgets)
     }
 }

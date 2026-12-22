@@ -53,7 +53,7 @@ impl PlatformService {
         if owners.len() != wanted.len() {
             return Err(DomainError::not_found("usage target not found"));
         }
-        let ledger = Ledger::load(&self.deps, org, Some(&projects)).await?;
+        let ledger = Ledger::load(&self.deps, org, Some(&projects), since).await?;
         let now = self.deps.clock.now();
         // Many calls belong to the same worker. Resolve its requested
         // ancestors once. The visited set also bounds malformed legacy trees.
