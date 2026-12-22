@@ -453,6 +453,7 @@ impl SecretSkillMemoryService {
             .collect())
     }
 
+    #[deprecated(note = "use delete_project_file, which checks the caller")]
     pub async fn delete_memory_file_cas(
         &self,
         store_id: PublicId,

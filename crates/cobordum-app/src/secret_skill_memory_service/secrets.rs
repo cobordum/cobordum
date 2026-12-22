@@ -588,6 +588,7 @@ impl SecretSkillMemoryService {
         selected.ok_or_else(|| DomainError::not_found("secret not accessible to project"))
     }
 
+    #[deprecated(note = "use list_project_secrets_with_grants")]
     pub async fn get_project_secret_with_grants(
         &self,
         ctx: &AuthContext,

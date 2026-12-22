@@ -530,6 +530,7 @@ impl AuthOrgService {
     }
 
     /// M4: Mints an AEAD-sealed stateless CSRF token bound to a principal/session ID & expiry.
+    #[deprecated(note = "sessions carry their own CSRF token")]
     pub fn issue_stateless_csrf_token(
         &self,
         principal_id: PublicId,
@@ -549,6 +550,7 @@ impl AuthOrgService {
     }
 
     /// M4: Unseals and verifies a stateless CSRF token bound to `expected_principal_id`.
+    #[deprecated(note = "use authenticate_session")]
     pub fn verify_stateless_csrf_token(
         &self,
         expected_principal_id: PublicId,

@@ -452,6 +452,7 @@ impl AuthOrgService {
         Ok(details)
     }
 
+    #[deprecated(note = "use update_current_membership")]
     pub async fn update_member_profile(
         &self,
         ctx: &AuthContext,
