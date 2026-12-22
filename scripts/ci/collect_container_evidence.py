@@ -109,7 +109,7 @@ def main() -> int:
     parser.add_argument("--trivy-json", default=None, help="Optional Trivy JSON report path")
     parser.add_argument("--ghcr-image", default=None, help="Registry image name (e.g. ghcr.io/cobordum/cobordum)")
     parser.add_argument("--ghcr-digest", default=None, help="Published OCI index digest (sha256:...)")
-    parser.add_argument("--ghcr-tags", default="", help="Comma-separated published tags")
+    parser.add_argument("--ghcr-tags", default="", help="Comma-separated release tags planned for the published image")
     parser.add_argument("--pushed", action="store_true", help="Whether image was pushed to GHCR")
     parser.add_argument("--skip-runtime", action="store_true", help="Only verify Trivy + GHCR multi-arch manifest (when per-arch runtime already passed)")
     parser.add_argument("--git-sha", default=None)

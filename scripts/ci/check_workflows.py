@@ -12,6 +12,10 @@ EXTERNAL_USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
 SHA_PIN_RE = re.compile(r"^[^@]+@[0-9a-f]{40}$")
 IMAGE_DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
 EXPR_RE = re.compile(r"\$\{\{")
+# A workflow may tag only a candidate index. promote_tags.py applies release tags after the evidence gate.
+CANDIDATE_RE = re.compile(
+    r'docker buildx imagetools create -t "\$\{IMAGE\}:candidate-[^"\s]+"( "\$\{IMAGE\}@[^"\s]+")+'
+)
 
 
 def check_workflows(root: Path) -> List[str]:
@@ -54,8 +58,17 @@ def check_workflows(root: Path) -> List[str]:
         current_job = ""
         current_job_has_perms = False
         current_job_calls_reusable = False
+        current_job_needs = ""
+        current_job_condition = False
+        current_job_promotes = False
 
         def flush_job() -> None:
+            if current_job_promotes and (
+                current_job_condition or not re.search(r"\bcd-evidence-gate\b", current_job_needs)
+            ):
+                errors.append(
+                    f"{rel}: job '{current_job}' must promote release tags only after cd-evidence-gate, without a job-level if:"
+                )
             if is_workflow and current_job and current_job_calls_reusable and not current_job_has_perms:
                 errors.append(
                     f"{rel}: job '{current_job}' calls a reusable workflow under top-level permissions:{{}} "
@@ -87,16 +100,26 @@ def check_workflows(root: Path) -> List[str]:
                     current_job = ""
                     current_job_has_perms = False
                     current_job_calls_reusable = False
+                    current_job_needs, current_job_condition, current_job_promotes = "", False, False
                 elif in_jobs and indent == 2 and stripped.endswith(":"):
                     flush_job()
                     current_job = stripped[:-1].strip()
                     current_job_has_perms = False
                     current_job_calls_reusable = False
+                    current_job_needs, current_job_condition, current_job_promotes = "", False, False
                 elif in_jobs and current_job and indent == 4:
                     if stripped.startswith("permissions:"):
                         current_job_has_perms = True
                     elif stripped.startswith("uses:") and "./.github/workflows/" in stripped:
                         current_job_calls_reusable = True
+                    elif stripped.startswith("needs:"):
+                        current_job_needs = stripped
+                    elif stripped.startswith("if:"):
+                        current_job_condition = True
+                if "promote_tags.py" in stripped:
+                    current_job_promotes = True
+                if "imagetools create" in stripped and not CANDIDATE_RE.fullmatch(stripped):
+                    errors.append(f"{rel}:{lineno}: imagetools create may tag only a :candidate- index")
 
             # Track checkout step boundaries
             if in_checkout_step:

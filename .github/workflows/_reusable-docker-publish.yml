@@ -20,7 +20,7 @@ on:
         description: "Published multi-arch OCI index digest (sha256:...)"
         value: ${{ jobs.merge-index.outputs.image-digest }}
       image-tags:
-        description: "Comma-separated published tags"
+        description: "Comma-separated release tags for the caller to apply after its evidence gate"
         value: ${{ jobs.merge-index.outputs.image-tags }}
 
 permissions: {}
@@ -201,7 +201,8 @@ jobs:
           path: ${{ runner.temp }}/digests
           merge-multiple: true
 
-      # Only stable non-prerelease semver tags advance :latest; main publishes :main, :edge, :sha-<short>
+      # Only stable non-prerelease semver tags advance :latest; main publishes :main, :edge, :sha-<short>.
+      # These are planned tags. The caller applies them after its evidence gate.
       - name: Compute GHCR tags and OCI annotations
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
@@ -223,16 +224,14 @@ jobs:
           TAGS_RAW: ${{ steps.meta.outputs.tags }}
         run: |
           set -euo pipefail
-          tag_args=()
           tags_csv=""
           while IFS= read -r tag; do
             [[ -z "${tag}" ]] && continue
-            tag_args+=(-t "${tag}")
             short_tag="${tag##*:}"
             tags_csv="${tags_csv:+${tags_csv},}${short_tag}"
           done <<< "${TAGS_RAW}"
 
-          if [[ "${#tag_args[@]}" -lt 2 ]]; then
+          if [[ -z "${tags_csv}" ]]; then
             echo "ERROR: Expected at least one computed GHCR tag" >&2
             exit 1
           fi
@@ -258,17 +257,17 @@ jobs:
             exit 1
           fi
 
-          docker buildx imagetools create "${tag_args[@]}" "${IMAGE}@${d_amd64}" "${IMAGE}@${d_arm64}"
+          # Every later job uses the digest. Release tags must not move before the evidence gate.
+          docker buildx imagetools create -t "${IMAGE}:candidate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" "${IMAGE}@${d_amd64}" "${IMAGE}@${d_arm64}"
 
-          primary_tag="${tag_args[1]}"
-          index_digest="$(docker buildx imagetools inspect "${primary_tag}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          index_digest="$(docker buildx imagetools inspect "${IMAGE}:candidate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
           if [[ ! "${index_digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
             echo "ERROR: Failed resolving valid OCI index digest: ${index_digest}" >&2
             exit 1
           fi
           echo "digest=${index_digest}" >> "${GITHUB_OUTPUT}"
           echo "tags_csv=${tags_csv}" >> "${GITHUB_OUTPUT}"
-          echo "Published multi-arch OCI index: ${IMAGE}@${index_digest} (tags: ${tags_csv})"
+          echo "Published multi-arch OCI index: ${IMAGE}@${index_digest} (planned tags: ${tags_csv})"
 
   # Isolated read-only scanner/SBOM job (packages: read only — zero OIDC or write permissions exposed to third-party actions)
   verify-and-sbom:

@@ -26,6 +26,7 @@ import container_runtime  # noqa: E402
 import evidence_lib  # noqa: E402
 import package_release  # noqa: E402
 import postgres_pools  # noqa: E402
+import promote_tags  # noqa: E402
 import render_evidence_summary  # noqa: E402
 import review_evidence  # noqa: E402
 import verify_evidence  # noqa: E402
@@ -895,6 +896,70 @@ class TestEvidenceTools(unittest.TestCase):
                 )
                 errors = verify_evidence.verify_bundle(mp, mode="main")
                 self.assertTrue(any("invalid published image or platform digests" in e for e in errors), errors)
+
+    def test_release_tags_move_only_to_the_verified_digest(self) -> None:
+        digest = f"sha256:{SAMPLE_DIGEST}"
+        suite = make_suite("container", sample_metrics("container", pushed=True, mode="main"))
+        ghcr = suite["metrics"]["ghcr"]
+
+        def run(document: Dict[str, Any], *resolved: str, image: str = IMAGE, wanted: str = digest) -> tuple:
+            results = [(0, "", "", 1), *((0, json.dumps(d) + "\n", "", 1) for d in resolved)]
+            with tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "container.json"
+                evidence_lib.write_json(path, document)
+                args = ["promote_tags.py", "--suite", str(path), "--image", image, "--digest", wanted]
+                with patch.object(sys, "argv", args), patch.object(
+                    container_runtime, "run_cmd", side_effect=results
+                ) as cmd:
+                    return promote_tags.main(), [call.args[0] for call in cmd.call_args_list]
+
+        code, commands = run(suite, digest, digest)
+        self.assertEqual(code, 0)
+        self.assertEqual(commands[0], [
+            "docker", "buildx", "imagetools", "create", "-t", f"{IMAGE}:main", "-t", f"{IMAGE}:edge",
+            f"{IMAGE}@{digest}",
+        ])
+        self.assertEqual([c[4] for c in commands[1:]], [f"{IMAGE}:main", f"{IMAGE}:edge"])
+        self.assertEqual(run(suite, digest, PLATFORM_DIGESTS["linux/amd64"])[0], 1)
+
+        def tagged(tags: Any) -> Dict[str, Any]:
+            return {**suite, "metrics": {**suite["metrics"], "ghcr": {**ghcr, "tags": tags}}}
+
+        # Nothing may reach the registry when the request differs from the evidence.
+        for case, result in {
+            "no tags": run(tagged([])),
+            "invalid tag": run(tagged(["edge", "a:b"])),
+            "failed suite": run({**suite, "status": "FAIL"}),
+            "native suite": run({**suite, "suite": "container-amd64"}),
+            "other image": run(suite, image=IMAGE + "-other"),
+            "other digest": run(suite, wanted=PLATFORM_DIGESTS["linux/arm64"]),
+            "malformed digest": run(suite, wanted="sha256:abc"),
+        }.items():
+            with self.subTest(case=case):
+                self.assertEqual(result, (1, []))
+
+    def test_workflows_cannot_move_release_tags_before_the_evidence_gate(self) -> None:
+        create = 'docker buildx imagetools create -t "${IMAGE}:candidate-${GITHUB_RUN_ID}" "${IMAGE}@${digest}"'
+        promote = "python3 scripts/ci/promote_tags.py --suite container.json"
+        gated = "    needs: [docker, cd-evidence-gate]\n"
+        for header, command, valid in [
+            ("", create, True),
+            ("", 'docker buildx imagetools create "${tag_args[@]}" "${IMAGE}@${digest}"', False),
+            ("", create.replace("create", 'create -t "${IMAGE}:latest"'), False),
+            (gated, promote, True),
+            ("    needs: [docker]\n", promote, False),
+            ("", promote, False),
+            (gated + "    if: always()\n", promote, False),
+        ]:
+            with self.subTest(header=header, command=command), tempfile.TemporaryDirectory() as td:
+                path = Path(td) / ".github" / "workflows" / "cd.yml"
+                path.parent.mkdir(parents=True)
+                path.write_text(
+                    "permissions: {}\njobs:\n  cd-evidence-gate:\n    if: always()\n    steps: []\n"
+                    f"  tags:\n{header}    steps:\n      - run: |\n          {command}\n", encoding="utf-8",
+                )
+                errors = check_workflows.check_workflows(Path(td))
+                self.assertEqual(errors == [], valid, errors)
 
     def test_clean_container_shutdown_requires_successful_stop_and_confirmed_exit(self) -> None:
         stopped = {"Status": "exited", "Running": False, "ExitCode": 0, "OOMKilled": False}

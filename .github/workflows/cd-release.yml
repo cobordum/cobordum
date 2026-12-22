@@ -235,11 +235,51 @@ jobs:
           print("All upstream CD jobs succeeded and fail-closed CD evidence passed.")
           PY
 
+  publish-tags:
+    name: "Promote Verified Image To Release Tags"
+    runs-on: ubuntu-24.04
+    # Strictly gated: a job-level `if:` could run this after a failed gate.
+    needs: [preflight, docker, cd-evidence-gate]
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download verified CD evidence bundle (fail-closed)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: evidence-bundle-${{ needs.preflight.outputs.mode }}-${{ github.run_id }}
+          path: target/evidence
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Apply release tags to the verified digest
+        env:
+          CONTAINER_IMAGE: ${{ needs.docker.outputs.image-name }}
+          CONTAINER_DIGEST: ${{ needs.docker.outputs.image-digest }}
+        run: |
+          python3 scripts/ci/promote_tags.py \
+            --suite target/evidence/suites/container.json \
+            --image "${CONTAINER_IMAGE}" \
+            --digest "${CONTAINER_DIGEST}"
+
   publish-release:
     name: "Assemble Release Manifest, Publish GitHub Release & Attest Provenance"
     runs-on: ubuntu-24.04
     # Strictly gated: NEVER uses `if: always()` — runs ONLY after cd-evidence-gate passes!
-    needs: [preflight, verify, binaries, docker, cd-evidence-gate]
+    needs: [preflight, verify, binaries, docker, cd-evidence-gate, publish-tags]
     timeout-minutes: 15
     permissions:
       contents: write
