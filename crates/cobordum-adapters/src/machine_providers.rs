@@ -632,6 +632,7 @@ impl UnifiedMachinePoolProvider {
             .or_else(|| body.get("sandboxUrl"))
             .or_else(|| body.pointer("/data/instances/0/dns"))
             .or_else(|| body.pointer("/data/url"))
+            .or_else(|| body.pointer("/metadata/url"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
 
@@ -857,7 +858,7 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
         provider_config: &serde_json::Value,
         credentials: Option<&serde_json::Value>,
         provider_resource_id: &str,
-        _sandbox_url: Option<&str>,
+        sandbox_url: Option<&str>,
     ) -> DomainResult<()> {
         if self.check_simulated_mode(provider_config)? {
             return Ok(());
@@ -865,13 +866,34 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
         Self::validate_resource_id(provider_resource_id)?;
         let base = self.validated_base(provider, provider_config)?;
         let spec = Self::provider_spec(provider);
-        let url = format!(
-            "{base}{}/{provider_resource_id}{}",
-            spec.instance_prefix, spec.wake_suffix
-        );
+        let url = if provider == SandboxProviderKind::Blaxel {
+            // Only the API of the sandbox itself can resume it.
+            let host = sandbox_url.ok_or_else(|| {
+                DomainError::validation("Blaxel did not return a URL for this machine")
+            })?;
+            format!("{}{}", host.trim_end_matches('/'), spec.wake_suffix)
+        } else {
+            format!(
+                "{base}{}/{provider_resource_id}{}",
+                spec.instance_prefix, spec.wake_suffix
+            )
+        };
         let parsed = self
             .ssrf
             .validate_endpoint_url(&url, "machine_pool_provider")?;
+        // The request carries the API key, so a stored URL must not name
+        // any other host.
+        if provider == SandboxProviderKind::Blaxel
+            && url::Url::parse(&base).is_ok_and(|base| base.origin() != parsed.origin())
+            && !(parsed.scheme() == "https"
+                && parsed
+                    .host_str()
+                    .is_some_and(|host| host.ends_with(".bl.run")))
+        {
+            return Err(DomainError::validation(
+                "the machine's URL is not a Blaxel sandbox",
+            ));
+        }
         let client = self.client_for_url(&parsed)?;
 
         let method = if spec.wake_method == "PUT" {
@@ -1465,6 +1487,44 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.code, ErrorCode::ValidationFailed);
             assert!(error.message.contains("api_base_url"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blaxel_machine_is_resumed_through_its_own_host() {
+        let server = MockServer::start().await;
+        let provider = UnifiedMachinePoolProvider::new(loopback_ssrf()).unwrap();
+        let own = format!("{}/own", server.uri());
+        Mock::given(method("POST"))
+            .and(path("/v0/sandboxes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "metadata": {"name": "box", "url": own}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/own/resume"))
+            .and(header("Authorization", "Bearer secret-api-key"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let kind = SandboxProviderKind::Blaxel;
+        let req = sample_req(kind, &server.uri());
+        let created = provider.provision(req.clone()).await.unwrap();
+        assert_eq!(created.sandbox_url.as_deref(), Some(own.as_str()));
+        let wake = async |url: Option<&str>| {
+            let (config, key) = (&req.provider_config, req.credentials.as_ref());
+            provider.wake(kind, config, key, "box", url).await
+        };
+        wake(Some(&own)).await.unwrap();
+        for refused in [
+            None,
+            Some("https://bl.run.example.com"),
+            Some("https://8.8.8.8"),
+        ] {
+            let error = wake(refused).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::ValidationFailed, "{refused:?}");
         }
     }
 
