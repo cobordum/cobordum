@@ -65,7 +65,7 @@ instruction: >-
 model:
   provider_config: local-ollama
   name: inkling-2-mini:latest
-  context_window_tokens: 32768
+  context_window_tokens: 32768  # Also sent to Ollama as num_ctx.
   default_max_output_tokens: 1024
   cache_retention: short        # none | short | long
   reasoning:
@@ -214,7 +214,7 @@ A configured target always requires its daemon. Host execution is available only
 | `storage_list` | Yes | Yes | `memory_read` | List files in `/memory` or `/artifacts` matching a pattern. |
 | `storage_read` | Yes | Yes | `memory_read` | Read lines or character ranges from `/memory` or `/artifacts`. |
 | `storage_write` | Yes | No | `memory_write` | Write or append a file in a writable `/memory` store (`content` must be supplied; `script` edits are not supported). |
-| `storage_search` | Yes | Yes | `memory_read` | Search `/memory` or `/artifacts` using regex patterns. |
+| `storage_search` | Yes | Yes | `memory_read` | Search `/memory`, a store, a directory or file in it, or `/artifacts` using regex patterns. |
 | `storage_upload` | Yes | No | `file_transfer` | Unavailable. The daemon has no machine file-upload action. |
 | `storage_download` | Yes | No | `file_transfer` | Unavailable. The daemon has no machine file-download action. |
 | `skill` | Yes | No | `memory_read` | Load a skill's `SKILL.md` instructions and sync supporting files. |
@@ -319,6 +319,8 @@ curl -sS -X POST \
 ```
 
 The same resolution endpoint answers structured `ask_question` interactions (one `InteractionAnswer` per question in positional order). For a blueprint gate with `destination.open_factory_run_id`, use [Open Factory resume](./open-factory-spec.md) instead.
+
+The request returns after an approved platform tool finishes. Once accepted, the answer takes effect even if the client disconnects, and the tool keeps running in the API process. Sending the same answer again returns the saved resolution without running the tool twice. A graceful shutdown allows up to 20 seconds for approved tools to finish. If the process stops first, maintenance reports the call as interrupted after 30 minutes, or after the time that a `watch_process` call asked for if that is longer.
 
 The project lists contain open interactions and unfinished calls across active agents. Use the agent lists to inspect history, with `include_subagents=true` to include descendants at every depth. Read the rows in `data` and pass `next_cursor` back as `cursor` with the same filters until it is null.
 
@@ -520,7 +522,7 @@ PROFILE_ID=$(curl -sS -X POST \
 ### Live Config Updates, Cancel & Archive
 
 - **Hot-swap config on a live agent**: `POST .../agents/{agentID}/config` (`source`, `source_format`, optional `expected_current_config_id` CAS check).
-- **Cancel in-flight turn**: `POST .../agents/{agentID}/cancel`.
+- **Cancel in-flight turn**: `POST .../agents/{agentID}/cancel`. This also stops a waiting web, MCP, `read_agent`, `read_process` or `watch_process` call and terminates the turn's running `run_command`. Calls that run after an approval or in Zone B notice within about a second. A submitted external operation may already have taken effect.
 - **Archive an agent**: `POST .../agents/{agentID}/archive`.
 
 ---
@@ -536,6 +538,7 @@ curl -N -H "Authorization: Bearer $COBORDUM_TOKEN" \
 
 - **Replay and resume** with `?after_sequence=<id>` or the `Last-Event-ID: <id>` header. Save the last durable SSE `id` for each stream. A root stream numbers all events from the root and its descendants together. A direct subagent stream uses its own sequence. A durable event's JSON `sequence` is local to the agent that emitted it.
 - **Named SSE event frames (7 total)**: `agent_input`, `model_output`, `tool_result`, `context_checkpoint`, `tool_call_update`, `model_output_delta` (when `stream_deltas=true`), and `error`, plus `:heartbeat` keep-alives every 10 seconds.
+- **Access changes**: the server rechecks the caller every 10 seconds and closes the stream when the credential or project access is gone.
 
 ---
 

@@ -11,13 +11,20 @@ use std::sync::Arc;
 /// Tamper-evident audit logging service backed by SHA3-256 hash chaining + ML-DSA-65 signed checkpoints.
 #[derive(Clone)]
 pub struct AuditService {
-    deps: Arc<AppDeps>,
+    pub(crate) deps: Arc<AppDeps>,
 }
 
 impl std::fmt::Debug for AuditService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuditService").finish()
     }
+}
+
+fn checkpoint_mismatch(cp: &AuditCheckpoint) -> String {
+    format!(
+        "audit log does not match signed checkpoint at sequence {} (possible truncation or history rewrite)",
+        cp.sequence
+    )
 }
 
 impl AuditService {
@@ -72,6 +79,33 @@ impl AuditService {
         Ok(entry)
     }
 
+    /// A successful API mutation, to commit through `commit_with_audit`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn succeeded(
+        &self,
+        org_id: Option<PublicId>,
+        project_id: Option<PublicId>,
+        actor_id: Option<PublicId>,
+        category: AuditCategory,
+        action: &str,
+        resource_id: Option<String>,
+        details: serde_json::Value,
+    ) -> AuditRecordInput {
+        AuditRecordInput {
+            org_id,
+            project_id,
+            actor_id,
+            category,
+            action: action.to_owned(),
+            resource_id,
+            outcome: AuditOutcome::Succeeded,
+            trace_id: None,
+            sandbox_zone: Some("api".to_owned()),
+            details,
+            occurred_at: self.deps.clock.now(),
+        }
+    }
+
     /// Finish an existing resource transaction on the shared audit chain.
     /// No report, file, event or metric is published on append failure.
     pub(crate) async fn commit_with_audit(
@@ -82,7 +116,10 @@ impl AuditService {
         let mut categories = Vec::with_capacity(entries.len());
         for entry in entries {
             categories.push(serde_json::to_string(&entry.category).unwrap_or_default());
-            tx.stage_audit(entry).await?;
+            let action = entry.action.clone();
+            tx.stage_audit(entry).await.inspect_err(|err| {
+                tracing::error!(%action, error = %err, "rolled back a change without its audit entry");
+            })?;
         }
         tx.commit().await?;
         for category in categories {
@@ -111,14 +148,74 @@ impl AuditService {
         &self,
         create_checkpoint: bool,
     ) -> DomainResult<(AuditChainVerification, Option<AuditCheckpoint>)> {
+        self.verify(false, create_checkpoint).await
+    }
+
+    /// Verifies the latest checkpoint, its exact entry and everything after
+    /// it, then signs the new tip. Earlier entries are not read. A rewrite
+    /// there is only found by `verify_and_checkpoint`, so `valid` never stands
+    /// for the full chain and `entries_checked` counts only the new entries.
+    /// Without a checkpoint this is a full verification.
+    pub async fn verify_since_checkpoint(
+        &self,
+    ) -> DomainResult<(AuditChainVerification, Option<AuditCheckpoint>)> {
+        self.verify(true, true).await
+    }
+
+    /// An invalid chain must reach the operator, whoever asked.
+    async fn verify(
+        &self,
+        since_checkpoint: bool,
+        create_checkpoint: bool,
+    ) -> DomainResult<(AuditChainVerification, Option<AuditCheckpoint>)> {
+        let checked = self
+            .verify_chain(since_checkpoint, create_checkpoint)
+            .await?;
+        if !checked.0.valid {
+            let reason = checked.0.failure_reason.as_deref().unwrap_or_default();
+            tracing::error!(
+                sequence = checked.0.tip_sequence,
+                reason,
+                "audit chain verification failed"
+            );
+            self.deps.metrics.record_audit_verification_failure();
+        }
+        Ok(checked)
+    }
+
+    async fn verify_chain(
+        &self,
+        since_checkpoint: bool,
+        create_checkpoint: bool,
+    ) -> DomainResult<(AuditChainVerification, Option<AuditCheckpoint>)> {
         // Read the signed anchor first, then fix an upper bound. New audit
         // traffic must not keep this maintenance cycle chasing a moving tip.
         let latest = self.deps.audit_log.latest_checkpoint().await?;
         let (target_sequence, target_hash) = self.deps.audit_log.audit_tip().await?;
         let mut matches_checkpoint = false;
         let mut verification = AuditChainVerification::default();
+        if since_checkpoint && let Some(cp) = &latest {
+            matches_checkpoint = self
+                .deps
+                .audit_log
+                .list(None, cp.sequence.saturating_sub(1), 1)
+                .await?
+                .first()
+                .is_some_and(|entry| {
+                    entry.sequence == cp.sequence
+                        && entry.entry_hash == cp.tip_hash
+                        && entry.recompute_hash() == cp.tip_hash
+                });
+            if matches_checkpoint {
+                verification.tip_sequence = cp.sequence;
+                verification.tip_hash.clone_from(&cp.tip_hash);
+            } else {
+                verification.valid = false;
+                verification.failure_reason = Some(checkpoint_mismatch(cp));
+            }
+        }
         const PAGE_SIZE: u64 = 1000;
-        while verification.tip_sequence < target_sequence {
+        while verification.valid && verification.tip_sequence < target_sequence {
             let limit = (target_sequence - verification.tip_sequence).min(PAGE_SIZE) as usize;
             let page = self
                 .deps
@@ -158,10 +255,7 @@ impl AuditService {
                     Some(format!("PQC checkpoint signature verification failed: {e}"));
             } else if !matches_checkpoint {
                 verification.valid = false;
-                verification.failure_reason = Some(format!(
-                    "audit log does not match signed checkpoint at sequence {} (possible truncation or history rewrite)",
-                    cp.sequence
-                ));
+                verification.failure_reason = Some(checkpoint_mismatch(cp));
             } else if cp.sequence == verification.tip_sequence {
                 return Ok((verification, latest));
             }

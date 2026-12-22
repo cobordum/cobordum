@@ -26,9 +26,11 @@ impl PlatformService {
     pub(in crate::platform_service) async fn maint_delete_idle_pool_machines(
         &self,
         now: DateTime<Utc>,
+        hanging: &mut HangingPools,
     ) -> DomainResult<(usize, usize)> {
         let mut deleted = 0;
         let mut protected = 0;
+        let mut unprotected = Vec::new();
         for state in ["offline", "sleeping", "online"] {
             let mut rows = StateRows::new(self.deps.resources.as_ref(), KIND_MACHINE, state);
             while let Some(row) = rows.next().await? {
@@ -42,45 +44,58 @@ impl PlatformService {
                     continue;
                 }
                 let cutoff = idle_since(&machine, &row, now);
-                let check_protection = machine.status == MachineStatus::Offline
+                if cutoff.is_some()
+                    && !hanging.contains(&machine)
+                    && let Some((pending, machine)) = self
+                        .claim_idle(&row, machine.clone(), cutoff, None, now)
+                        .await?
+                {
+                    deleted += self
+                        .remove_machine(&pending, &machine, now, hanging)
+                        .await?;
+                    continue;
+                }
+                if machine.status == MachineStatus::Offline
                     && machine.last_observed_at.is_some()
                     && now.signed_duration_since(row.updated_at.max(machine.updated_at))
-                        >= chrono::Duration::minutes(5);
-                let observation = if check_protection {
-                    self.running_without_daemon(&machine).await
-                } else {
-                    None
-                };
-                if cutoff.is_none() && observation.is_none() {
-                    continue;
-                }
-                let Some((pending, machine)) = self
-                    .claim_idle(&row, machine, cutoff, observation.as_ref(), now)
-                    .await?
-                else {
-                    continue;
-                };
-                if finish_machine_deletion(
-                    &self.deps,
-                    &self.secret_skill_memory,
-                    &pending,
-                    &machine,
-                    now,
-                )
-                .await?
+                        >= chrono::Duration::minutes(5)
                 {
-                    if machine.lifecycle.reason == "runtime_protection" {
-                        protected += 1
-                    } else {
-                        deleted += 1
-                    }
+                    unprotected.push((row, machine));
                 }
+            }
+        }
+        // These need a status request first. One that hangs must not delay
+        // the deletions above.
+        self.hung_status_checks_last(&mut unprotected, now);
+        let mut hanging = HangingPools::default();
+        for (row, machine) in unprotected {
+            if hanging.contains(&machine) {
+                continue;
+            }
+            let Some(pool) = self
+                .running_without_daemon(&machine, now, &mut hanging)
+                .await
+            else {
+                continue;
+            };
+            if let Some((pending, machine)) = self
+                .claim_idle(&row, machine, None, Some(&pool), now)
+                .await?
+            {
+                protected += self
+                    .remove_machine(&pending, &machine, now, &mut hanging)
+                    .await?;
             }
         }
         Ok((deleted, protected))
     }
 
-    async fn running_without_daemon(&self, machine: &Machine) -> Option<MachinePool> {
+    async fn running_without_daemon(
+        &self,
+        machine: &Machine,
+        now: DateTime<Utc>,
+        hanging: &mut HangingPools,
+    ) -> Option<MachinePool> {
         let id = machine.provider_resource_id.as_deref()?;
         let pool_id = machine.machine_pool_id?;
         let row = self
@@ -99,16 +114,8 @@ impl PlatformService {
             return None;
         }
         let state = self
-            .deps
-            .machine_provider
-            .observe_runtime(
-                pool.provider,
-                &pool.provider_config,
-                credentials.as_ref(),
-                id,
-            )
-            .await
-            .ok()?;
+            .observe_status(machine, &pool, credentials.as_ref(), id, now, hanging)
+            .await?;
         (state == ProviderRuntimeState::Running).then_some(pool)
     }
 

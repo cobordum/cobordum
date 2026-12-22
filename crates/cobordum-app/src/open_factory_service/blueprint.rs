@@ -496,44 +496,48 @@ impl OpenFactoryService {
 
         // 3. Explicit `VERDICT: <token>` line (case-insensitive, LAST `VERDICT:` line wins so
         //    rubric prose earlier in the message never causes false branch matches!).
-        if let Some(verdict_token) = last_verdict(stage_output) {
-            let lower_verdict = verdict_token.to_ascii_lowercase();
-            if let Some(edge) = eligible_edges.iter().find(|edge| {
-                edge.when.as_deref().is_some_and(|expr| {
-                    deterministic_verdict_matches(expr, &edge.target_stage, &lower_verdict)
+        let mut matches: Vec<&CompiledBlueprintEdge> = Vec::new();
+        let verdict = last_verdict(stage_output);
+        if let Some(lower_verdict) = &verdict {
+            matches = eligible_edges
+                .iter()
+                .copied()
+                .filter(|edge| {
+                    edge.when.as_deref().is_some_and(|expr| {
+                        deterministic_verdict_matches(expr, &edge.target_stage, lower_verdict)
+                    })
                 })
-            }) {
-                return Ok(edge.target_stage.clone());
-            }
+                .collect();
         }
 
-        // 4. Deterministic keyword match in exact declared edge order
-        let lower_out = stage_output.to_ascii_lowercase();
-        let mut keyword_matches: Vec<&CompiledBlueprintEdge> = Vec::new();
-        for edge in &eligible_edges {
-            match edge.when.as_deref() {
-                None if keyword_matches.is_empty() => return Ok(edge.target_stage.clone()),
-                None => break,
-                Some(when_expr) => {
-                    if deterministic_when_matches(when_expr, &edge.target_stage, &lower_out) {
-                        keyword_matches.push(edge);
+        // 4. Deterministic keyword match in exact declared edge order. A verdict
+        // that no condition names must not turn into a match on the prose
+        // around it, such as "the tests pass" before "VERDICT: fail".
+        if matches.is_empty() && verdict.is_none() {
+            let lower_out = stage_output.to_ascii_lowercase();
+            for edge in &eligible_edges {
+                match edge.when.as_deref() {
+                    None if matches.is_empty() => return Ok(edge.target_stage.clone()),
+                    None => break,
+                    Some(when_expr) => {
+                        if deterministic_when_matches(when_expr, &edge.target_stage, &lower_out) {
+                            matches.push(edge);
+                        }
                     }
                 }
             }
         }
-        if keyword_matches.len() == 1 {
-            return Ok(keyword_matches[0].target_stage.clone());
-        }
 
-        // 5. Ask the scope's worker to resolve an ambiguous choice. An invalid
-        // response must never select an arbitrary outgoing branch.
-        let candidates: Vec<&CompiledBlueprintEdge> = if !keyword_matches.is_empty() {
-            keyword_matches
-        } else {
+        // 5. Ask the scope's worker to resolve an ambiguous choice. Words
+        // cannot tell "approved" from "not approved". An invalid response
+        // must never select an arbitrary outgoing branch.
+        let candidates = if matches.is_empty() {
             eligible_edges
+        } else {
+            matches
         };
-        if candidates.len() == 1 {
-            return Ok(candidates[0].target_stage.clone());
+        if let Some(target) = only_target(&candidates) {
+            return Ok(target.to_owned());
         }
 
         self.ask_worker_to_choose_edge(
@@ -621,9 +625,20 @@ impl OpenFactoryService {
     }
 }
 
+/// Several edges to one stage leave nothing to choose.
+fn only_target<'a>(edges: &[&'a CompiledBlueprintEdge]) -> Option<&'a str> {
+    let (first, rest) = edges.split_first()?;
+    rest.iter()
+        .all(|edge| edge.target_stage == first.target_stage)
+        .then_some(&first.target_stage)
+}
+
 #[cfg(test)]
 mod routing_tests {
-    use super::{CompiledBlueprintEdge, DomainResult, last_verdict, next_stage_directive};
+    use super::{
+        CompiledBlueprintEdge, DomainResult, deterministic_verdict_matches, last_verdict,
+        next_stage_directive,
+    };
 
     #[test]
     fn directives_keep_the_full_stage_name_and_use_the_last_occurrence() -> DomainResult<()> {
@@ -678,12 +693,128 @@ mod routing_tests {
     fn verdicts_still_use_one_token_and_accept_emphasis() {
         assert_eq!(
             last_verdict("VERDICT: retry **VERDICT**: `pass`. Details."),
-            Some("pass")
+            Some("pass".to_owned())
         );
         assert_eq!(
             last_verdict("__VERDICT:__ **changes_requested**"),
-            Some("changes_requested")
+            Some("changes_requested".to_owned())
         );
         assert_eq!(last_verdict("NONVERDICT: pass"), None);
+        for (text, verdict) in [
+            (
+                "VERDICT: **Changes Requested** - see above",
+                "changes_requested",
+            ),
+            ("VERDICT: needs-spec.", "needs_spec"),
+            ("**VERDICT: pass**.", "pass"),
+            ("Tests pass.\n**VERDICT: ** fail", "fail"),
+            (
+                "Only `VERDICT: pass` without blockers.\n\n**VERDICT:**\n\nchanges_requested",
+                "changes_requested",
+            ),
+            ("## VERDICT:\nfail\n\nFixed.\nVERDICT: pass", "pass"),
+            ("Tests pass.\n**VERDICT:**\n```\nfail\n```", "fail"),
+            ("Tests pass.\n*VERDICT:*\nfail", "fail"),
+            ("Tests pass.\n***VERDICT:***\nfail", "fail"),
+            ("Tests pass.\n**VERDICT:**", ""),
+            ("Tests pass.\n**Review Verdict:**\nfail", "fail"),
+            ("Tests pass.\n### Final Verdict:\n\nFAIL", "fail"),
+            ("Tests pass.\n__VERDICT:__\nfail", "fail"),
+            (
+                "VERDICT: changes_requested\n\nWhat would change this verdict:\nPass the ID.",
+                "changes_requested",
+            ),
+            (
+                "## Verdict:\npass\n\nReasons for this verdict:\n- Direct fix: ruled out",
+                "pass",
+            ),
+            (
+                "Security verdict: pass\n\n**Overall Verdict:**\n\nchanges_requested",
+                "changes_requested",
+            ),
+            (
+                "Previous verdict: changes_requested (fixed)\n**Final Verdict:**\n**Pass** - all green",
+                "pass",
+            ),
+            (
+                "**Final Verdict:**\nchanges_requested\n\nWhat would change this verdict:\nPass the ID.",
+                "changes_requested",
+            ),
+            (
+                "Final Verdict:\nOut of scope.\n\nReasons for this verdict:\n- Pass the ID.",
+                "out_of_scope",
+            ),
+            ("Tests pass.\nMy verdict:\nThis needs more work.", ""),
+            ("Tests pass.\n**VERDICT:**\n\n`fail`", "fail"),
+            ("__VERDICT: pass__ - all tests green", "pass"),
+            (
+                "**VERDICT: changes_requested** - two blockers",
+                "changes_requested",
+            ),
+            ("VERDICT: out of scope", "out_of_scope"),
+            (
+                "VERDICT: Changes requested earlier are resolved. PASS",
+                "changes",
+            ),
+            (
+                "VERDICT: changes_requested_minor",
+                "changes_requested_minor",
+            ),
+        ] {
+            assert_eq!(last_verdict(text).as_deref(), Some(verdict), "{text}");
+        }
+        assert!(!deterministic_verdict_matches("verdict is pass", "", ""));
+    }
+
+    /// Every form of a verdict must survive every explanation after it.
+    #[test]
+    fn explanations_never_replace_a_verdict() {
+        let words = [
+            ("pass", "pass"),
+            ("Changes requested", "changes_requested"),
+            ("needs_spec", "needs_spec"),
+            ("fail", "fail"),
+        ];
+        let forms = [
+            "VERDICT: {}",
+            "**VERDICT: {}**",
+            "**Verdict:** {} - see above",
+            "Verdict:\n{}",
+            "### Final Verdict:\n\n**{}**",
+            "**Overall Verdict:**\n```\n{}\n```",
+            "Security verdict: ok\n\nReview Verdict:\n{}.",
+        ];
+        let headings = [
+            "Reasons for this verdict:",
+            "**What would change this verdict:**",
+            "### Evidence for the verdict:",
+        ];
+        let explanations = [
+            "Pass the tenant ID to the query.",
+            "- Pass the tenant ID.",
+            "- Direct fix: ruled out",
+            "- Direct fix \u{2014} ruled out",
+            "- **Direct fix** - ruled out",
+            "* Changes requested (two tests) are in place",
+            "+ pass",
+            "\u{2022} pass",
+            "1. Tests cover every case\n2. No secrets",
+            "2) pass",
+            "All tests pass, nothing fails.",
+            "Changes requested earlier are resolved.",
+            "",
+        ];
+        for (word, verdict) in words {
+            for form in forms {
+                let answer = form.replace("{}", word);
+                assert_eq!(last_verdict(&answer).as_deref(), Some(verdict), "{answer}");
+                for heading in headings {
+                    for explanation in explanations {
+                        let text = format!("{answer}\n\n{heading}\n{explanation}");
+                        assert_eq!(last_verdict(&text).as_deref(), Some(verdict), "{text}");
+                    }
+                }
+            }
+        }
     }
 }

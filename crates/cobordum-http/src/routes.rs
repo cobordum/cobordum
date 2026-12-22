@@ -92,6 +92,7 @@ use cobordum_domain::error::{DomainError, DomainResult, ErrorCode};
 use cobordum_domain::eval::EvalCase;
 use cobordum_domain::events::{AgentEvent, ContentBlock};
 use cobordum_domain::execution::{AgentInputDeliveryMode, AgentInputState, ToolCallOutcome};
+use cobordum_domain::identity::normalize_email;
 use cobordum_domain::integration::{Integration, IntegrationKind, IntegrationSubscription};
 use cobordum_domain::interaction::{
     AgentInteraction, AgentInteractionState, InteractionAnswer, InteractionResolution,
@@ -111,7 +112,7 @@ use cobordum_domain::webhook::{
     EventWebhook, OtelAuthKind, OtelExporter, OtelExporterEncoding, OtelExporterVariant,
     WebhookEventType, WebhookScopeType,
 };
-use cobordum_ports::storage::{BacklogEdit, StoredResource};
+use cobordum_ports::storage::{BacklogEdit, PendingInputs, StoredResource};
 use hmac::{Hmac, KeyInit as _, Mac};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
@@ -119,6 +120,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
@@ -443,20 +445,34 @@ fn caller_trace(headers: &HeaderMap) -> Option<cobordum_domain::webhook::TracePa
     cobordum_domain::webhook::TraceParent::parse(value)
 }
 
+/// Metric series are never freed. A client chooses both the method and the
+/// path, so only values from a fixed set may become labels.
+fn metric_method(method: &Method) -> &'static str {
+    match method.as_str() {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "PATCH" => "PATCH",
+        "DELETE" => "DELETE",
+        "OPTIONS" => "OPTIONS",
+        _ => "OTHER",
+    }
+}
+
 /// Global HTTP observability middleware: propagates W3C `traceparent` and records Prometheus
-/// request count + latency histograms for every matched route.
+/// request count + latency histograms per matched route. Unknown paths share one label.
 async fn http_observability_middleware(
     State(app): State<Application>,
     req: Request,
     next: Next,
 ) -> Response {
     let start = Instant::now();
-    let method = req.method().as_str().to_owned();
+    let method = metric_method(req.method());
     let route = req
         .extensions()
         .get::<MatchedPath>()
-        .map(|m| m.as_str().to_owned())
-        .unwrap_or_else(|| req.uri().path().to_owned());
+        .map_or_else(|| "unmatched".to_owned(), |m| m.as_str().to_owned());
     let traceparent = caller_trace(req.headers())
         .map(|parent| parent.to_string())
         .unwrap_or_else(|| {
@@ -475,7 +491,7 @@ async fn http_observability_middleware(
     let status = resp.status().as_u16();
     app.deps
         .metrics
-        .record_http_request(&method, &route, status, start.elapsed().as_secs_f64());
+        .record_http_request(method, &route, status, start.elapsed().as_secs_f64());
     if let Ok(hv) = HeaderValue::from_str(&traceparent) {
         resp.headers_mut()
             .insert(HeaderName::from_static("traceparent"), hv);
@@ -706,9 +722,11 @@ fi
 
 chmod 0755 "${{TMPDIR_WORK}}/${{ARTIFACT}}"
 TARGET_PATH="${{INSTALL_DIR%/}}/${{BIN_NAME}}"
+mkdir -p "$INSTALL_DIR" 2>/dev/null || true
 if [ -w "$INSTALL_DIR" ]; then
   mv "${{TMPDIR_WORK}}/${{ARTIFACT}}" "$TARGET_PATH"
 elif command -v sudo >/dev/null 2>&1; then
+  sudo mkdir -p "$INSTALL_DIR"
   sudo mv "${{TMPDIR_WORK}}/${{ARTIFACT}}" "$TARGET_PATH"
 else
   echo "Cannot write to ${{INSTALL_DIR}} and sudo is unavailable" >&2
@@ -823,6 +841,32 @@ async fn get_pqc_public_keys(State(app): State<Application>) -> Json<serde_json:
 
 // ==================== AUTH, OAUTH2 PKCE, DEVICE FLOW & PASSWORD RESET ROUTES ====================
 
+/// The longest OAuth client ID or scope list accepted before a caller signs in.
+const MAX_ANONYMOUS_FIELD_BYTES: usize = 2048;
+
+/// Consume one attempt from a bucket. Key identity buckets by the normalized
+/// value the service uses, or a respelling of one account gets a fresh limit.
+async fn limit_attempts(
+    app: &Application,
+    key: &str,
+    per_minute: u64,
+    message: &str,
+) -> DomainResult<()> {
+    let decision = app
+        .deps
+        .rate_limiter
+        .check(key, per_minute, 60, per_minute)
+        .await?;
+    if decision.allowed {
+        Ok(())
+    } else {
+        Err(DomainError::rate_limited(
+            message,
+            decision.retry_after_seconds,
+        ))
+    }
+}
+
 #[derive(Deserialize)]
 struct SignupReq {
     email: String,
@@ -832,15 +876,12 @@ async fn auth_signup(
     State(app): State<Application>,
     Json(req): Json<SignupReq>,
 ) -> ApiResult<impl IntoResponse> {
-    let key = format!("auth:signup:{}", req.email.trim().to_ascii_lowercase());
-    let rl = app.deps.rate_limiter.check(&key, 5, 60, 5).await?;
-    if !rl.allowed {
-        return Err(ApiError(DomainError::rate_limited(
-            "too many signup attempts; try again later",
-            rl.retry_after_seconds,
-        )));
-    }
-    let _ = app.auth_org.signup_request(&req.email).await?;
+    let message = "too many signup attempts; try again later";
+    let email = normalize_email(&req.email)?;
+    limit_attempts(&app, &format!("auth:signup:{email}"), 5, message).await?;
+    // A caller can rotate the address, and each accepted request sends mail.
+    limit_attempts(&app, "auth:signup", 600, message).await?;
+    let _ = app.auth_org.signup_request(&email).await?;
     Ok((
         StatusCode::ACCEPTED,
         Json(serde_json::json!({"status": "ok"})),
@@ -884,15 +925,15 @@ async fn auth_login(
     State(app): State<Application>,
     Json(req): Json<LoginReq>,
 ) -> ApiResult<impl IntoResponse> {
-    let key = format!("auth:login:{}", req.email.trim().to_ascii_lowercase());
-    let rl = app.deps.rate_limiter.check(&key, 10, 60, 10).await?;
-    if !rl.allowed {
-        return Err(ApiError(DomainError::rate_limited(
-            "too many login attempts; try again later",
-            rl.retry_after_seconds,
-        )));
-    }
-    let tokens = app.auth_org.login(&req.email, &req.password).await?;
+    let email = normalize_email(&req.email)?;
+    limit_attempts(
+        &app,
+        &format!("auth:login:{email}"),
+        10,
+        "too many login attempts; try again later",
+    )
+    .await?;
+    let tokens = app.auth_org.login(&email, &req.password).await?;
     Ok(session_cookie_response(&app, tokens))
 }
 
@@ -901,22 +942,36 @@ struct PasswordResetRequestReq {
     email: String,
 }
 
+/// Bound the resets still running after their responses.
+static PASSWORD_RESETS: Semaphore = Semaphore::const_new(64);
+
+/// Only a registered address stores a token and waits for the mail provider.
+/// Do that work after the response, so that neither its status nor its
+/// latency reveals whether the account exists.
 async fn auth_password_reset_request(
     State(app): State<Application>,
     Json(req): Json<PasswordResetRequestReq>,
 ) -> ApiResult<impl IntoResponse> {
-    let key = format!(
-        "auth:pw_reset_req:{}",
-        req.email.trim().to_ascii_lowercase()
-    );
-    let rl = app.deps.rate_limiter.check(&key, 5, 60, 5).await?;
-    if !rl.allowed {
-        return Err(ApiError(DomainError::rate_limited(
-            "too many password reset requests; try again later",
-            rl.retry_after_seconds,
-        )));
+    let email = normalize_email(&req.email)?;
+    limit_attempts(
+        &app,
+        &format!("auth:pw_reset_req:{email}"),
+        5,
+        "too many password reset requests; try again later",
+    )
+    .await?;
+    if !app.deps.config.password_reset_enabled {
+        return Err(DomainError::forbidden("password reset is disabled").into());
     }
-    let _ = app.auth_org.request_password_reset(&req.email).await?;
+    let permit = PASSWORD_RESETS
+        .try_acquire()
+        .map_err(|_| DomainError::rate_limited("password reset is busy; try again later", 5))?;
+    tokio::spawn(async move {
+        let _permit = permit;
+        if let Err(err) = app.auth_org.request_password_reset(&email).await {
+            tracing::error!(%err, "password reset request failed");
+        }
+    });
     Ok((
         StatusCode::ACCEPTED,
         Json(serde_json::json!({"status": "ok"})),
@@ -1208,14 +1263,13 @@ async fn auth_device_code(
         .and_then(serde_json::Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("openid email mcp");
-    let rl_key = format!("auth:device_code:{client_id}");
-    let rl = app.deps.rate_limiter.check(&rl_key, 30, 60, 30).await?;
-    if !rl.allowed {
-        return Err(ApiError(DomainError::rate_limited(
-            "too many device code requests",
-            rl.retry_after_seconds,
-        )));
+    if client_id.len().max(scope.len()) > MAX_ANONYMOUS_FIELD_BYTES {
+        return Err(DomainError::validation("client_id or scope is too long").into());
     }
+    let message = "too many device code requests";
+    limit_attempts(&app, &format!("auth:device_code:{client_id}"), 30, message).await?;
+    // A caller can rotate the client ID, and each request stores a row.
+    limit_attempts(&app, "auth:device_code", 1200, message).await?;
     let flow = app.auth_org.create_device_flow(client_id, scope).await?;
     Ok(Json(flow))
 }
@@ -1437,6 +1491,9 @@ async fn list_org_audit_logs(
     Ok(Json(serde_json::json!({"entries": entries})))
 }
 
+/// A verification rehashes the installation's log from its first entry.
+static AUDIT_VERIFICATION: Semaphore = Semaphore::const_new(1);
+
 async fn verify_org_audit_logs(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
@@ -1444,6 +1501,18 @@ async fn verify_org_audit_logs(
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     ctx.require_org(oid, Action::OrgManage)?;
+    limit_attempts(
+        &app,
+        &format!("audit:verify:{oid}"),
+        6,
+        "too many audit verifications; try again later",
+    )
+    .await?;
+    // One user can manage many organizations, so also run one at a time.
+    let _permit = AUDIT_VERIFICATION
+        .acquire()
+        .await
+        .map_err(|e| DomainError::internal(e.to_string()))?;
     let (verification, checkpoint) = app.audit.verify_and_checkpoint(true).await?;
     Ok(Json(serde_json::json!({
         "verification": verification,
@@ -1575,6 +1644,7 @@ async fn get_input_backlog(
 ) -> ApiResult<Json<serde_json::Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
+    let aid = PublicId::parse(IdKind::Agent, &agent_id)?;
     ctx.require_project(oid, pid, Action::AgentRead)?;
     let _ = get_scoped_resource(
         &app,
@@ -1589,17 +1659,10 @@ async fn get_input_backlog(
     let rows = app
         .deps
         .resources
-        .list(
-            KIND_AGENT_INPUT,
-            Some(&oid.encode()),
-            Some(&pid.encode()),
-            Some(&agent_id),
-            false,
-        )
+        .pending_inputs(oid, pid, aid, PendingInputs::ReceivedAndScheduled)
         .await?;
     let parsed: Vec<AgentInputRecord> = rows
         .into_iter()
-        .filter(|r| matches!(r.state.as_deref(), Some("received" | "scheduled")))
         .map(|r| {
             serde_json::from_value(r.payload).map_err(|e| DomainError::internal(e.to_string()))
         })
@@ -1648,6 +1711,13 @@ async fn cancel_agent_input(
         "agent input not found",
     )
     .await?;
+    // Without its answer, a paused turn could never continue.
+    if rec.payload["input_kind"] != "content" {
+        return Err(DomainError::conflict(
+            "only content inputs can be canceled; cancel the agent to abandon a paused turn",
+        )
+        .into());
+    }
     // Race the same claim as the worker. A terminal row must survive for idempotent retries.
     // A scheduled row may be released between our read and the first compare-and-swap.
     let now = app.deps.clock.now();

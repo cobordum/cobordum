@@ -294,112 +294,122 @@ impl AgentRuntimeService {
             None
         };
         tx.commit().await?;
-        let result = self
-            .deps
-            .machine_provider
-            .provision(ProvisionRequest {
-                installation_id,
-                machine_id: id.uuid(),
-                allocation_name: machine.name.clone(),
-                provider: pool.provider,
-                provider_config,
-                credentials,
-                cpu: size.cpu,
-                memory_mb: size.memory_mb,
-                daemon_token,
-                control_plane_url: self.deps.config.public_api_url.clone(),
-                // machine_environment(process_offer=false) contains only
-                // plain variables, including agent overrides and removals.
-                env: env.values.into_iter().collect(),
-            })
-            .await;
-        let outcome = match result {
-            Ok(outcome) => outcome,
-            Err(failure) => {
-                if let Some(id) = failure.pending_cleanup {
-                    machine.provider_resource_id = Some(id);
-                    machine.updated_at = self.deps.clock.now();
-                    self.keep_pending_cleanup(reserved, machine).await?;
-                } else {
-                    self.deps
-                        .resources
-                        .soft_delete_if_unchanged(&reserved, self.deps.clock.now())
-                        .await?;
+        // The caller can disconnect while the provider creates the machine.
+        // Its ID must still be saved, or nobody could delete the machine.
+        let (service, agent, grant) = (self.clone(), agent.clone(), grant.clone());
+        let ticket = self.detached.subscribe();
+        tokio::spawn(async move {
+            let _ticket = ticket;
+            let result = service
+                .deps
+                .machine_provider
+                .provision(ProvisionRequest {
+                    installation_id,
+                    machine_id: id.uuid(),
+                    allocation_name: machine.name.clone(),
+                    provider: pool.provider,
+                    provider_config,
+                    credentials,
+                    cpu: size.cpu,
+                    memory_mb: size.memory_mb,
+                    daemon_token,
+                    control_plane_url: service.deps.config.public_api_url.clone(),
+                    // machine_environment(process_offer=false) contains only
+                    // plain variables, including agent overrides and removals.
+                    env: env.values.into_iter().collect(),
+                })
+                .await;
+            let outcome = match result {
+                Ok(outcome) => outcome,
+                Err(failure) => {
+                    if let Some(id) = failure.pending_cleanup {
+                        machine.provider_resource_id = Some(id);
+                        machine.updated_at = service.deps.clock.now();
+                        service.keep_pending_cleanup(reserved, machine).await?;
+                    } else {
+                        service
+                            .deps
+                            .resources
+                            .soft_delete_if_unchanged(&reserved, service.deps.clock.now())
+                            .await?;
+                    }
+                    if let Some(claim) = &initial {
+                        service.record_initial_failure(claim, &failure.error).await;
+                    }
+                    return Err(failure.error);
                 }
-                if let Some(claim) = &initial {
-                    self.record_initial_failure(claim, &failure.error).await;
-                }
-                return Err(failure.error);
-            }
-        };
-        let now = self.deps.clock.now();
-        machine.provider_resource_id = Some(outcome.provider_resource_id);
-        machine.sandbox_url = outcome.sandbox_url;
-        machine.updated_at = now;
-        machine.status = MachineStatus::Offline;
-        machine.lifecycle.ready_at = Some(now);
-        let ready = StoredResource {
-            state: Some("offline".into()),
-            payload: json!(&machine),
-            updated_at: now,
-            ..reserved.clone()
-        };
-        let grant_id = PublicId::new(IdKind::ProjectMachineGrant);
-        let binding = StoredResource {
-            id: grant_id.encode(),
-            kind: KIND_MACHINE_GRANT.into(),
-            org_id: Some(oid),
-            project_id: Some(pid),
-            parent_id: Some(id.encode()),
-            name: Some(machine.name.clone()),
-            state: Some("active".into()),
-            payload: json!({"id":grant_id,"org_id":agent.org_id,"project_id":agent.project_id,
+            };
+            let now = service.deps.clock.now();
+            machine.provider_resource_id = Some(outcome.provider_resource_id);
+            machine.sandbox_url = outcome.sandbox_url;
+            machine.updated_at = now;
+            machine.status = MachineStatus::Offline;
+            machine.lifecycle.ready_at = Some(now);
+            let ready = StoredResource {
+                state: Some("offline".into()),
+                payload: json!(&machine),
+                updated_at: now,
+                ..reserved.clone()
+            };
+            let grant_id = PublicId::new(IdKind::ProjectMachineGrant);
+            let binding = StoredResource {
+                id: grant_id.encode(),
+                kind: KIND_MACHINE_GRANT.into(),
+                org_id: Some(oid),
+                project_id: Some(pid),
+                parent_id: Some(id.encode()),
+                name: Some(machine.name.clone()),
+                state: Some("active".into()),
+                payload: json!({"id":grant_id,"org_id":agent.org_id,"project_id":agent.project_id,
                 "machine_id":id,"resource_id":id,"machine_pool_id":pool.id,"source_kind":"pool",
                 "project_machine_pool_grant_id":size.project_machine_pool_grant_id,
                 "description":"","metadata":{},"created_at":now,"updated_at":now}),
-            created_at: now,
-            updated_at: now,
-            deleted_at: None,
-        };
-        let publish = async {
-            let mut tx = self.deps.resources.begin_resource_write().await?;
-            processes::lock_project(&mut *tx, agent).await?;
-            tx.replace(&pool_row, &pool_row).await?;
-            tx.replace(grant, grant).await?;
-            tx.replace(&reserved, &ready).await?;
-            tx.insert(&token).await?;
-            tx.insert(&binding).await?;
-            if let Some(claim) = &initial {
-                let next = initial_machines::complete(claim, id, now)?;
-                tx.replace(claim, &next).await?;
+                created_at: now,
+                updated_at: now,
+                deleted_at: None,
+            };
+            let publish = async {
+                let mut tx = service.deps.resources.begin_resource_write().await?;
+                processes::lock_project(&mut *tx, &agent).await?;
+                tx.replace(&pool_row, &pool_row).await?;
+                tx.replace(&grant, &grant).await?;
+                tx.replace(&reserved, &ready).await?;
+                tx.insert(&token).await?;
+                tx.insert(&binding).await?;
+                if let Some(claim) = &initial {
+                    let next = initial_machines::complete(claim, id, now)?;
+                    tx.replace(claim, &next).await?;
+                }
+                tx.commit().await
             }
-            tx.commit().await
-        }
-        .await;
-        if let Err(error) = publish {
-            // Preserve the actual provider ID for the maintenance retry. A
-            // lost commit acknowledgement must never delete a live machine.
-            self.keep_pending_cleanup(reserved, machine).await?;
-            if let Some(claim) = &initial {
-                self.record_initial_failure(claim, &error).await;
-            }
-            return Err(error);
-        }
-        let _ = self
-            .audit
-            .record(
-                Some(agent.org_id),
-                Some(agent.project_id),
-                None,
-                AuditCategory::MachineDaemon,
-                "machine.provisioned_by_agent",
-                Some(machine.id.encode()),
-                AuditOutcome::Succeeded,
-                Some("agent_runtime"),
-                json!({"agent_id":agent.id,"pool_id":pool.id,"provider":pool.provider}),
-            )
             .await;
-        Ok(machine)
+            if let Err(error) = publish {
+                // Preserve the actual provider ID for the maintenance retry. A
+                // lost commit acknowledgement must never delete a live machine.
+                service.keep_pending_cleanup(reserved, machine).await?;
+                if let Some(claim) = &initial {
+                    service.record_initial_failure(claim, &error).await;
+                }
+                return Err(error);
+            }
+            let _ = service
+                .audit
+                .record(
+                    Some(agent.org_id),
+                    Some(agent.project_id),
+                    None,
+                    AuditCategory::MachineDaemon,
+                    "machine.provisioned_by_agent",
+                    Some(machine.id.encode()),
+                    AuditOutcome::Succeeded,
+                    Some("agent_runtime"),
+                    json!({"agent_id":agent.id,"pool_id":pool.id,"provider":pool.provider}),
+                )
+                .await;
+            Ok(machine)
+        })
+        .await
+        .map_err(|_| DomainError::internal("machine provisioning stopped unexpectedly"))?
     }
 
     async fn keep_pending_cleanup(
@@ -408,7 +418,12 @@ impl AgentRuntimeService {
         mut machine: Machine,
     ) -> DomainResult<()> {
         machine.status = MachineStatus::Deleting;
-        machine.lifecycle.reason = "provision_failed".into();
+        machine.lifecycle.reason = if machine.allocation_unconfirmed() {
+            "provision_unconfirmed"
+        } else {
+            "provision_failed"
+        }
+        .into();
         let pending = StoredResource {
             state: Some("deleting".into()),
             payload: json!(&machine),

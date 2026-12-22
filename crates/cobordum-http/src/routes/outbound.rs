@@ -394,6 +394,7 @@ pub(super) async fn patch_otel_exporter(
     let mut exp: OtelExporter = serde_json::from_value(prior.payload.clone())
         .map_err(|e| DomainError::internal(e.to_string()))?;
     if let Some(name) = req.name {
+        cobordum_domain::identity::validate_indexed_text("OTel exporter name", &name)?;
         exp.name = name.trim().to_owned();
     }
     if let Some(url) = req.endpoint_url {

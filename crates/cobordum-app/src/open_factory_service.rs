@@ -336,6 +336,14 @@ pub struct MatchedAutomationRun {
     pub report: OpenFactoryRunReport,
 }
 
+/// A matched automation that ended without a report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FailedAutomationRun {
+    pub automation_name: String,
+    pub error_code: ErrorCode,
+    pub message: String,
+}
+
 /// Complete report for an automation trigger evaluation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutomationTriggerReport {
@@ -343,8 +351,11 @@ pub struct AutomationTriggerReport {
     pub provider: String,
     pub event: String,
     pub webhook_verified: bool,
+    /// Every match. One that is in neither `runs` nor `failures` was not started.
     pub matched_automations: Vec<String>,
     pub runs: Vec<MatchedAutomationRun>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<FailedAutomationRun>,
 }
 
 // =============================================================================
@@ -747,6 +758,8 @@ impl OpenFactoryService {
 
     /// Evaluates webhook authentication (if specified), matches enabled automations,
     /// and executes each matched automation via `run_factory` with `TaintLevel::Untrusted`.
+    /// A failure leaves the other automations running and their reports intact. The call
+    /// returns an error only if none of them produced a report.
     pub async fn trigger_automations(
         &self,
         ctx: &AuthContext,
@@ -773,31 +786,31 @@ impl OpenFactoryService {
             webhook_verified = true;
         }
 
-        let matched_list: Vec<&String> = compiled
+        let matched_names: Vec<String> = compiled
             .automations
             .iter()
             .filter(|(_, automation)| {
                 match_automation_triggers(automation, &req.provider, &req.event, &effective_payload)
             })
-            .map(|(name, _)| name)
+            .map(|(name, _)| name.clone())
             .collect();
 
-        if matched_list.len() > MAX_TRIGGERED_AUTOMATIONS_PER_EVENT {
+        if matched_names.len() > MAX_TRIGGERED_AUTOMATIONS_PER_EVENT {
             return Err(DomainError::validation(format!(
                 "event {}/{} matched {} automations, exceeding MAX_TRIGGERED_AUTOMATIONS_PER_EVENT ({MAX_TRIGGERED_AUTOMATIONS_PER_EVENT})",
                 req.provider,
                 req.event,
-                matched_list.len()
+                matched_names.len()
             )));
         }
 
-        let mut matched_names = Vec::with_capacity(matched_list.len());
-        let mut runs = Vec::with_capacity(matched_list.len());
+        let mut runs = Vec::with_capacity(matched_names.len());
+        let mut failures = Vec::new();
+        let mut first_error = None;
         let payload_str =
             serde_json::to_string_pretty(&effective_payload).unwrap_or_else(|_| "{}".to_owned());
 
-        for name in matched_list {
-            matched_names.push(name.clone());
+        for name in &matched_names {
             let run_req = OpenFactoryRunRequest {
                 message: Some(format!(
                     "Event {}/{}\nPayload:\n{}",
@@ -815,13 +828,28 @@ impl OpenFactoryService {
                 // External webhook/trigger inputs are ALWAYS untrusted to prevent Dual-Sandbox taint bypass!
                 initial_taint: Some(TaintLevel::Untrusted),
             };
-            let report = self
+            match self
                 .run_factory(ctx, org_id, project_id, compiled, bundle, run_req)
-                .await?;
-            runs.push(MatchedAutomationRun {
-                automation_name: name.clone(),
-                report,
-            });
+                .await
+            {
+                Ok(report) => runs.push(MatchedAutomationRun {
+                    automation_name: name.clone(),
+                    report,
+                }),
+                Err(error) => {
+                    failures.push(FailedAutomationRun {
+                        automation_name: name.clone(),
+                        error_code: error.code,
+                        message: error.message.clone(),
+                    });
+                    // The runtime is going away. Do not start more work on it.
+                    let stopping = error.code == ErrorCode::ServiceUnavailable;
+                    first_error.get_or_insert(error);
+                    if stopping {
+                        break;
+                    }
+                }
+            }
         }
 
         let _ = self
@@ -833,7 +861,11 @@ impl OpenFactoryService {
                 AuditCategory::Agent,
                 "open_factory.automations_triggered",
                 Some(compiled.effective_hash.clone()),
-                AuditOutcome::Succeeded,
+                if failures.is_empty() {
+                    AuditOutcome::Succeeded
+                } else {
+                    AuditOutcome::Failed
+                },
                 Some("open_factory_service"),
                 serde_json::json!({
                     "factory_name": compiled.manifest.name,
@@ -841,9 +873,31 @@ impl OpenFactoryService {
                     "event": req.event,
                     "webhook_verified": webhook_verified,
                     "matched_automations": matched_names,
+                    "failed_automations": failures
+                        .iter()
+                        .map(|f| serde_json::json!({
+                            "automation_name": f.automation_name,
+                            "error_code": f.error_code,
+                        }))
+                        .collect::<Vec<_>>(),
                 }),
             )
             .await;
+
+        // A sender must not read an event that did no work as delivered.
+        if runs.is_empty()
+            && let Some(mut error) = first_error
+        {
+            if matched_names.len() > 1 {
+                error.message = format!(
+                    "none of the {} matched automations completed, starting with '{}': {}",
+                    matched_names.len(),
+                    failures[0].automation_name,
+                    error.message
+                );
+            }
+            return Err(error);
+        }
 
         Ok(AutomationTriggerReport {
             factory_name: compiled.manifest.name.clone(),
@@ -852,6 +906,7 @@ impl OpenFactoryService {
             webhook_verified,
             matched_automations: matched_names,
             runs,
+            failures,
         })
     }
 
@@ -1687,6 +1742,16 @@ fn repo_matches_with_forge(
     eff_repo_forge == Some(ref_forge)
 }
 
+/// Returns `None` for a pattern that does not compile within the budget.
+fn hook_pattern_matches(pattern: &str, texts: &[&str]) -> Option<bool> {
+    let re = RegexBuilder::new(pattern)
+        .size_limit(HOOK_REGEX_SIZE_LIMIT)
+        .dfa_size_limit(HOOK_REGEX_SIZE_LIMIT)
+        .build()
+        .ok()?;
+    Some(texts.iter().any(|text| re.is_match(text)))
+}
+
 fn evaluate_single_hook_policy(
     hook: &HookSource,
     compiled: &CompiledOpenFactory,
@@ -1715,6 +1780,7 @@ fn evaluate_single_hook_policy(
 
     let mut saw_ask = false;
     let mut unsupported = false;
+    let mut invalid_pattern = false;
     for rule in &rules {
         if !rule.match_workers.is_empty()
             && !rule
@@ -1736,38 +1802,27 @@ fn evaluate_single_hook_policy(
             }
         }
         for pat in &rule.deny_patterns {
-            match RegexBuilder::new(pat)
-                .size_limit(HOOK_REGEX_SIZE_LIMIT)
-                .dfa_size_limit(HOOK_REGEX_SIZE_LIMIT)
-                .build()
-            {
-                Ok(re) => {
-                    if candidate_texts.iter().any(|txt| re.is_match(txt)) {
-                        return HookRuntimeOutcome::Deny;
-                    }
-                }
-                Err(_) => return HookRuntimeOutcome::ExecError,
+            match hook_pattern_matches(pat, candidate_texts) {
+                Some(true) => return HookRuntimeOutcome::Deny,
+                Some(false) => {}
+                None => invalid_pattern = true,
             }
         }
         for pat in &rule.ask_patterns {
-            match RegexBuilder::new(pat)
-                .size_limit(HOOK_REGEX_SIZE_LIMIT)
-                .dfa_size_limit(HOOK_REGEX_SIZE_LIMIT)
-                .build()
-            {
-                Ok(re) => {
-                    if candidate_texts.iter().any(|txt| re.is_match(txt)) {
-                        saw_ask = true;
-                    }
-                }
-                Err(_) => return HookRuntimeOutcome::ExecError,
+            match hook_pattern_matches(pat, candidate_texts) {
+                Some(matched) => saw_ask |= matched,
+                None => invalid_pattern = true,
             }
         }
     }
 
-    if saw_ask {
+    // A broken pattern never hides the rules around it. It fails a strict
+    // hook before an ask that `onAsk` could let the run continue past.
+    if invalid_pattern && hook.strict {
+        HookRuntimeOutcome::ExecError
+    } else if saw_ask {
         HookRuntimeOutcome::AskUnanswered
-    } else if unsupported {
+    } else if unsupported || invalid_pattern {
         HookRuntimeOutcome::ExecError
     } else {
         HookRuntimeOutcome::Allow
@@ -1831,10 +1886,101 @@ fn directive_label(value: &str) -> &str {
     label
 }
 
-fn last_verdict(text: &str) -> Option<&str> {
-    let token = last_directive(text, "verdict")?.split_whitespace().next()?;
-    let token = directive_label(token).trim_end_matches(['.', ',', ';', ':']);
-    (!token.is_empty()).then_some(token)
+/// One lowercase word. Models also write the known verdicts of several words
+/// with spaces or hyphens. With spaces, nothing but punctuation may follow,
+/// unlike in "changes requested earlier are resolved".
+fn last_verdict(text: &str) -> Option<String> {
+    let value = last_verdict_value(text)?;
+    // Emphasis may stand alone or leave one marker at the word.
+    let token = value
+        .split_whitespace()
+        .map(|word| {
+            word.trim_matches(['.', ',', ';', ':', '*', '`', '\'', '"'])
+                .trim_start_matches("__")
+                .trim_end_matches("__")
+        })
+        .find(|word| !word.is_empty())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let line = value.to_ascii_lowercase();
+    let line = line.trim_start_matches(|c: char| !c.is_alphanumeric());
+    for known in [
+        "changes_requested",
+        "needs_spec",
+        "direct_fix",
+        "out_of_scope",
+    ] {
+        let spoken = line
+            .strip_prefix(&known.replace('_', " "))
+            .is_some_and(|rest| !rest.trim_start().starts_with(char::is_alphanumeric));
+        if spoken || token.replace('-', "_") == known {
+            return Some(known.to_owned());
+        }
+    }
+    Some(token)
+}
+
+/// The last verdict, on the line of its heading or below it. Empty if no
+/// heading has a clear one: then the text around it must not decide either.
+fn last_verdict_value(text: &str) -> Option<&str> {
+    let readable = |text: &&str| text.contains(char::is_alphanumeric);
+    let mut below = "";
+    let mut unclear = None;
+    // Skips code fences and rules too.
+    for line in text.lines().rev().filter(readable) {
+        if let Some(value) = last_directive(line, "verdict").filter(readable) {
+            return Some(value);
+        }
+        let label = line.trim_end_matches(|c: char| !c.is_alphanumeric());
+        if line[label.len()..].contains(':') {
+            let mut words = label
+                .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+                .map(|word| word.trim_matches('_'))
+                .filter(|word| !word.is_empty());
+            if words
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("verdict"))
+            {
+                // "Final Verdict:" counts, "Reasons for this verdict:" does not.
+                if words.next().is_none() || is_verdict(below) {
+                    return Some(below);
+                }
+                unclear = Some("");
+            }
+        }
+        below = line;
+    }
+    unclear
+}
+
+/// Whether a line is a verdict and not a sentence, a label or a list item.
+fn is_verdict(line: &str) -> bool {
+    let line = line.trim_start();
+    let item = line
+        .strip_prefix(['-', '*', '+', '\u{2022}', '\u{2013}', '\u{2014}'])
+        .or_else(|| {
+            line.trim_start_matches(|c: char| c.is_ascii_digit())
+                .strip_prefix(['.', ')'])
+        });
+    if item.is_some_and(|rest| rest.starts_with(char::is_whitespace)) {
+        return false;
+    }
+    let line = line
+        .trim_start_matches(|c: char| !c.is_alphanumeric())
+        .to_ascii_lowercase();
+    let known = [
+        "changes requested",
+        "needs spec",
+        "direct fix",
+        "out of scope",
+    ];
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+    let rest = known
+        .iter()
+        .find_map(|known| line.strip_prefix(known))
+        .unwrap_or_else(|| line.trim_start_matches(word));
+    let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || "*`_'\"".contains(c));
+    !line.is_empty() && !rest.starts_with(|c: char| c.is_alphanumeric() || c == ':')
 }
 
 /// Match the entire stage name before tolerating Markdown and case changes.
@@ -2020,4 +2166,66 @@ fn verify_hmac_sha256_signature(
         return false;
     }
     bool::from(computed.as_slice().ct_eq(expected_bytes.as_slice()))
+}
+
+#[cfg(test)]
+mod hook_tests {
+    use super::*;
+    use cobordum_domain::open_factory::compile_open_factory;
+
+    fn outcome(rule: &str, strict: bool) -> DomainResult<HookRuntimeOutcome> {
+        let bundle = OpenFactoryBundle::new()
+            .with_file(
+                "factory.yaml",
+                format!(
+                    r#"schemaVersion: "0.2.0"
+name: sample
+repositories: [{{owner: acme, name: demo}}]
+workerDefaults: {{model: sample}}
+hooks:
+  - format: cobordum
+    path: policy.json
+    repository: {{owner: acme, name: demo}}
+    strict: {strict}
+"#
+                ),
+            )
+            .with_file(
+                "workers/foreman/worker.md",
+                "---\nworkerRole: foreman\n---\nLead.",
+            )
+            .with_file("policy.json", format!(r#"{{"hooks":[{{{rule}}}]}}"#));
+        let compiled = compile_open_factory(&bundle)?;
+        Ok(evaluate_single_hook_policy(
+            &compiled.effective_factory_hooks[0],
+            &compiled,
+            "foreman",
+            &["please rm -rf /"],
+        ))
+    }
+
+    #[test]
+    fn an_invalid_pattern_never_hides_another_rule() -> DomainResult<()> {
+        use HookRuntimeOutcome::{Allow, AskUnanswered, Deny, ExecError};
+        // A command is unsupported too, but has always yielded to a matching ask.
+        for (rule, lenient, strict) in [
+            (r#""deny_patterns":["(","rm -rf"]"#, Deny, Deny),
+            (r#""deny_patterns":["rm -rf","("]"#, Deny, Deny),
+            (r#""ask_patterns":["("]},{"decision":"deny""#, Deny, Deny),
+            (r#""ask_patterns":["rm -rf","("]"#, AskUnanswered, ExecError),
+            (r#""ask_patterns":["(","rm -rf"]"#, AskUnanswered, ExecError),
+            (
+                r#""command":"check","ask_patterns":["rm -rf"]"#,
+                AskUnanswered,
+                AskUnanswered,
+            ),
+            (r#""deny_patterns":["("]"#, ExecError, ExecError),
+            (r#""deny_patterns":["a{9999}{9999}"]"#, ExecError, ExecError),
+            (r#""deny_patterns":["harmless"]"#, Allow, Allow),
+        ] {
+            assert_eq!(outcome(rule, false)?, lenient, "{rule}");
+            assert_eq!(outcome(rule, true)?, strict, "{rule}");
+        }
+        Ok(())
+    }
 }

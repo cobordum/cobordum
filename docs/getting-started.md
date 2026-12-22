@@ -50,7 +50,7 @@ Every `cobordum` subcommand accepts these global flags (and their environment va
 |---|---|---|---|
 | `--database-url <URL>` | `COBORDUM_DATABASE_URL` | `sqlite://cobordum.db?mode=rwc` | SQLite file/memory URL or `postgres://...` DSN |
 | `--listen-addr <ADDR>` | `COBORDUM_LISTEN_ADDR` | `0.0.0.0:8000` | Public HTTP listener (API, SSE, Daemon WS, `/mcp`) |
-| `--metrics-addr <ADDR>` | `COBORDUM_METRICS_ADDR` | `0.0.0.0:9090` | Internal observability listener (`/metrics`, `/healthz`, `/readyz`) |
+| `--metrics-addr <ADDR>` | `COBORDUM_METRICS_ADDR` | `0.0.0.0:9090` for `serve` and `api`, otherwise off | Internal observability listener (`/metrics`, `/healthz`, `/readyz`) |
 | `--public-url <URL>` | `COBORDUM_PUBLIC_URL` | `http://localhost:8000` | Public origin URL used in OAuth/OIDC/CORS metadata |
 | `--sandbox-mode <MODE>` | `COBORDUM_SANDBOX_MODE` | *(manifest/direct)* | Override isolation mode: `direct` or `dual` (upgrade-only for swarms) |
 | `--log-json` | `COBORDUM_LOG_JSON` | `false` | Emit structured JSON logs instead of pretty terminal output |
@@ -92,6 +92,8 @@ unset COBORDUM_URL
 
 On first use, `cobordum run` takes the provider URL from `--provider-url`, then `OLLAMA_BASE_URL`, then `http://127.0.0.1:11434`. The default protocol is `ollama-native`. A saved provider keeps its registered URL when the environment changes. Passing `--provider-url` updates that provider for other runs in the same database and can [block a pending factory resume](./open-factory-spec.md#keeping-the-provider-destination-stable). Use separate provider names or databases for different endpoints.
 
+Set `model.context_window_tokens` in your YAML to the window you want. Cobordum sends it to Ollama as `num_ctx`. Without it, Ollama chooses a window by the available GPU memory, which can be as small as 4,096 tokens, and drops the oldest messages without an error when a conversation is longer.
+
 Pull the model specified in `model.name` in your YAML first.
 
 ```sh
@@ -123,11 +125,11 @@ For the OpenAI Responses API, pass `--api-format openai-responses`.
 
 ### Anthropic Messages API
 
-Export `ANTHROPIC_API_KEY` and select a Claude model in a temporary copy.
+Export `ANTHROPIC_API_KEY` and select a Claude model that your account can use in a temporary copy.
 
 ```sh
 agent_file="$(mktemp -d)/agent-anthropic.yaml"
-sed 's/inkling-2-mini:latest/claude-sonnet-4-20250514/' examples/agent-assistant.yaml > "$agent_file"
+sed 's/inkling-2-mini:latest/claude-sonnet-5-6/' examples/agent-assistant.yaml > "$agent_file"
 
 cobordum run "$agent_file" \
   -m "What is the current UTC date and weekday?" \
@@ -138,6 +140,8 @@ cobordum run "$agent_file" \
 ```
 
 When `--api-format anthropic-messages` is used with `--api-key-env`, Cobordum automatically configures `api_key_header` authentication (`x-api-key`) instead of `bearer_token`.
+
+With `openai-chat-completions`, an output token limit is sent as `max_completion_tokens` to `api.openai.com` and `*.openai.azure.com`, and as `max_tokens` to every other server. If a proxy forwards to an OpenAI reasoning model that rejects `max_tokens`, use `openai-responses` for it.
 
 ### OpenRouter & Amazon Bedrock
 
@@ -182,6 +186,8 @@ docker compose up
 ```
 
 PostgreSQL is published on `127.0.0.1:55432` and Cobordum listens on `127.0.0.1:8000` (API) and `127.0.0.1:9090` (metrics).
+
+The container calls Ollama on the Docker host at `http://host.docker.internal:11434`. With Docker Engine on Linux, start Ollama with `OLLAMA_HOST=0.0.0.0`, or it accepts only loopback connections. For another plain HTTP endpoint, set `OLLAMA_BASE_URL` and allow it in [`COBORDUM_PRIVATE_ENDPOINT_CIDRS`](./cli-and-api-reference.md). Do the same if your Docker host has an address outside the ranges in `compose.yaml`.
 
 ---
 
@@ -316,7 +322,7 @@ Remote mode also applies to `swarm run`, `eval run` and `factory run|list|status
 
 The ledger uses a SHA3-256 chain and signed checkpoints. `audit-verify` reads an existing database directly and never runs migrations. Set `COBORDUM_DATABASE_URL` or `--database-url` to select it. `COBORDUM_URL` only selects the HTTP server for the public key download.
 
-For a signed checkpoint, provide the matching public key file or signing seed. Development servers without a configured seed generate a new signer on startup. Save the public key bundle before stopping such a server.
+For a signed checkpoint, provide the matching public key file or signing seed. Development servers without a configured seed all sign with the same built-in key, which proves nothing to others. Earlier versions made a new key at every start. If such a development database now fails verification, run `DELETE FROM audit_checkpoints` on it once. Never do this on a production database.
 
 ```sh
 # Existing local SQLite database without a signed checkpoint
@@ -335,6 +341,6 @@ cobordum audit-verify --database-url "${COBORDUM_DATABASE_URL:?Set the database 
 - [Creating & Running Agents](./agents.md) — Agent YAML v1 reference, all 33 built-in tools, human approvals, custom tools, MCP servers, memory stores, skills, subagents, SSE streaming, budgets, cron triggers, and webhooks.
 - [Multi-Agent Swarms](./swarms.md) — Orchestrate cooperating agents with DAG dependencies, peer messaging, modular `config_file` manifests, and Dual-Sandbox isolation.
 - [Evals & Self-Recursive Learning](./evals-and-learning.md) — Gate agent changes with deterministic/rubric eval suites and bounded self-recursive learning cycles.
-- [Multiple Installations, Tenants & Machines](./multi-installation.md) — Multi-org RBAC, remote `cobordum-daemon` hosts, 14 sandbox machine pool providers, and Kubernetes overlays.
+- [Multiple Installations, Tenants & Machines](./multi-installation.md) — Multi-org RBAC, remote `cobordum-daemon` hosts, sandbox machine pool providers, and Kubernetes overlays.
 - [Building Software Factories](./software-factories.md) — End-to-end automated delivery pipelines combining swarms, GitHub/Slack/Discord integrations, cron triggers, and eval gates.
 - [CLI & API Reference](./cli-and-api-reference.md) — Complete flag, environment variable, HTTP route, `/mcp`, and `/metrics` reference.

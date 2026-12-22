@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import postgres_pools  # noqa: E402
 import review_evidence  # noqa: E402
 from evidence_lib import (  # noqa: E402
+    CONTAINER_PLATFORMS,
     EXPECTED_EXAMPLES,
     EXPECTED_WORKSPACE_CRATES,
     GIT_SHA_RE,
@@ -19,6 +20,7 @@ from evidence_lib import (  # noqa: E402
     SCHEMA_VERSION,
     SHA256_RE,
     compute_manifest_fingerprint,
+    container_spdx_name,
     container_spdx_sha256,
     counter,
     is_safe_relative_path,
@@ -561,7 +563,7 @@ def verify_manifest(
     if mode in ("main", "release"):
         # Connect the artifact tested on each native runner to the exact
         # repository and child digest observed after merging the OCI index.
-        for platform in ("linux/amd64", "linux/arm64"):
+        for platform in CONTAINER_PLATFORMS:
             name = "container-" + platform.split("/")[1]
             if name not in seen_suites or "container" not in seen_suites:
                 continue  # Required suites are checked below.
@@ -579,7 +581,7 @@ def verify_manifest(
             ("formal-proofs", "evidence.json", "formal_evidence_sha256"),
             ("security", "cobordum-cyclonedx.json", "sbom_sha256"),
             ("container", "trivy-container.json", "report_sha256"),
-            ("container", "container-spdx.json", "spdx_sha256"),
+            *(("container", container_spdx_name(platform), platform) for platform in CONTAINER_PLATFORMS),
         ):
             rel = f"extras/{filename}"
             path = is_safe_relative_path(bundle_root, rel)
@@ -590,8 +592,12 @@ def verify_manifest(
                 continue  # Required suites are checked below.
             try:
                 metrics = seen_suites[suite]["metrics"]
-                expected = metrics["trivy"][metric] if metric == "report_sha256" else metrics[metric]
-                observed = container_spdx_sha256(path, metrics) if metric == "spdx_sha256" else sha256_file(path)
+                if metric in CONTAINER_PLATFORMS:
+                    observed = container_spdx_sha256(path, metrics, metric)
+                    expected = metrics["spdx"][metric]["sha256"]
+                else:
+                    observed = sha256_file(path)
+                    expected = metrics["trivy"][metric] if metric == "report_sha256" else metrics[metric]
                 if observed != expected:
                     errors.append(f"[{suite}] Companion artifact {rel} digest mismatch")
             except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:

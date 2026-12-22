@@ -16,6 +16,7 @@ TEST_NAME = r"[\w:]*_pools[\w:]*"
 # Cargo succeeds even when a test filter matches nothing. A rename or removal
 # needs a corresponding inventory update. New passing tests are also recorded.
 REQUIRED = frozenset({
+    "event_bus::tests::oversized_tool_update_crosses_independent_pools",
     "postgres_transactions_across_independent_pools",
     "resume_cli::postgres_resume_across_independent_cli_pools",
     "process_contract::machine_api::reservation_across_independent_database_pools",
@@ -25,6 +26,7 @@ REQUIRED = frozenset({
     "integrations::durable_webhook::postgres_event_and_delivery_visible_across_independent_pools",
     "memory::memory_transactions_across_independent_pools",
     "storage_consistency::cron_contracts::cron_transactions_across_independent_pools",
+    "storage_sql::tests::postgres_scoped_reads_use_their_indexes_across_pools",
 })
 
 

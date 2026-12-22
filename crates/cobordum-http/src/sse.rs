@@ -5,17 +5,23 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use cobordum_app::Application;
-use cobordum_domain::error::{DomainError, DomainResult};
+use cobordum_app::auth_org_service::CredentialRef;
+use cobordum_domain::error::{DomainError, DomainResult, ErrorCode};
 use cobordum_domain::events::{AgentEvent, MAX_AGENT_SEQUENCE, SseStreamEvent};
 use cobordum_domain::public_id::{IdKind, PublicId};
-use cobordum_domain::rbac::Action;
+use cobordum_domain::rbac::{Action, AuthContext};
 use futures::stream::{self, BoxStream, StreamExt};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::time::Duration;
+use tokio::time::Instant;
 
 const REPLAY_PAGE_SIZE: usize = 500;
+/// How long a stream can continue after its access is withdrawn.
+const ACCESS_CHECK_PERIOD: Duration = Duration::from_secs(10);
+/// End the stream if access cannot be confirmed for this long.
+const ACCESS_CHECK_GRACE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Deserialize)]
 pub struct StreamEventsQuery {
@@ -30,6 +36,11 @@ pub struct StreamEventsQuery {
 /// agent's own sequence. Payloads always retain the owner's local sequence.
 struct AgentStream {
     app: Application,
+    ctx: AuthContext,
+    credential: CredentialRef,
+    /// The last completed check, and the last attempt at one.
+    confirmed: Instant,
+    checked: Instant,
     org_id: PublicId,
     project_id: PublicId,
     agent_id: PublicId,
@@ -63,6 +74,40 @@ impl AgentStream {
             && (if self.tree { root } else { owner }) == self.agent_id
     }
 
+    /// Repeat the checks made when the stream was opened. A client that
+    /// reconnects after a revocation gets the resulting status.
+    async fn check_access(&mut self) -> DomainResult<()> {
+        self.checked = Instant::now();
+        let current = self
+            .app
+            .auth_org
+            .reauthenticate(&self.ctx, &self.credential)
+            .await;
+        match current {
+            Ok(ctx) => {
+                if ctx
+                    .require_project(self.org_id, self.project_id, Action::AgentRead)
+                    .is_ok()
+                {
+                    self.confirmed = self.checked;
+                } else {
+                    self.closed = true;
+                }
+                Ok(())
+            }
+            Err(err) if err.code == ErrorCode::Unauthorized => {
+                self.closed = true;
+                Ok(())
+            }
+            // A database error is not a revocation. Try again next period.
+            Err(err) if self.confirmed.elapsed() < ACCESS_CHECK_GRACE => {
+                tracing::warn!(agent_id = %self.agent_id, %err, "could not recheck SSE access");
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     async fn read_page(&mut self) -> DomainResult<()> {
         let events = &self.app.deps.events;
         let page = if self.tree {
@@ -84,6 +129,11 @@ impl AgentStream {
 
     async fn next_frame(&mut self) -> DomainResult<Option<Event>> {
         while !self.closed {
+            // A long replay or a slow reader may not reach the timer below.
+            if self.checked.elapsed() >= ACCESS_CHECK_PERIOD {
+                self.check_access().await?;
+                continue;
+            }
             if let Some((position, event)) = self.pending.next() {
                 if position <= self.cursor {
                     return Err(DomainError::internal("SSE replay cursor did not advance"));
@@ -112,6 +162,10 @@ impl AgentStream {
             // it. Poll SQL periodically even on otherwise quiet connections.
             let live = tokio::select! {
                 _ = self.refresh.tick() => {
+                    self.check_access().await?;
+                    if self.closed {
+                        break;
+                    }
                     self.read_page().await?;
                     continue;
                 }
@@ -208,6 +262,7 @@ fn resume_cursor(headers: &HeaderMap, query: &StreamEventsQuery) -> DomainResult
 pub async fn stream_agent_events(
     State(app): State<Application>,
     AuthPrincipal(ctx): AuthPrincipal,
+    axum::Extension(credential): axum::Extension<CredentialRef>,
     Path((org_id, project_id, agent_id)): Path<(String, String, String)>,
     headers: HeaderMap,
     Query(query): Query<StreamEventsQuery>,
@@ -222,12 +277,16 @@ pub async fn stream_agent_events(
     let cursor = resume_cursor(&headers, &query)?;
     // Subscribe before reading SQL so the handoff cannot lose a new append.
     let live = app.deps.event_bus.subscribe_agent_stream(aid).await?;
-    let period = Duration::from_secs(10);
-    let mut refresh = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    let opened = Instant::now();
+    let mut refresh = tokio::time::interval_at(opened + ACCESS_CHECK_PERIOD, ACCESS_CHECK_PERIOD);
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     app.deps.metrics.inc_active_sse_streams();
     let mut source = AgentStream {
         app,
+        ctx,
+        credential,
+        confirmed: opened,
+        checked: opened,
         org_id: oid,
         project_id: pid,
         agent_id: aid,

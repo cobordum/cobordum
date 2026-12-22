@@ -1,9 +1,14 @@
 use super::*;
 use chrono::{DateTime, Utc};
-use cobordum_domain::audit::{AuditCategory, AuditCheckpoint, AuditOutcome};
+use cobordum_domain::audit::{
+    AuditCategory, AuditCheckpoint, AuditEntry, AuditOutcome, AuditRecordInput,
+};
+use cobordum_domain::error::DomainResult;
 use cobordum_domain::rbac::AuthContext;
 use cobordum_domain::sandbox_contract::TaintLevel;
+use cobordum_ports::storage::AuditLogPort;
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 #[tokio::test]
@@ -428,14 +433,7 @@ fn stream_event(
         },
     }
 }
-async fn root_channel(
-    app: &Application,
-    ctx: &AuthContext,
-    oid: PublicId,
-    pid: PublicId,
-    aid: PublicId,
-    header: Option<&str>,
-) -> axum::body::BodyDataStream {
+async fn root_channel(f: &Fixture, header: Option<&str>) -> axum::body::BodyDataStream {
     use axum::extract::{Path as AxumPath, Query, State};
     use cobordum_http::{
         auth_extract::AuthPrincipal,
@@ -445,10 +443,17 @@ async fn root_channel(
     if let Some(h) = header {
         headers.insert("last-event-id", h.parse().unwrap());
     }
+    let (ctx, _, credential) = f
+        .app
+        .auth_org
+        .authenticate_bearer_scoped(&f.pat, "/api/v1/orgs")
+        .await
+        .unwrap();
     stream_agent_events(
-        State(app.clone()),
-        AuthPrincipal(ctx.clone()),
-        AxumPath((oid.encode(), pid.encode(), aid.encode())),
+        State(f.app.clone()),
+        AuthPrincipal(ctx),
+        axum::Extension(credential),
+        AxumPath((f.org.encode(), f.project.encode(), f.root.encode())),
         headers,
         Query(StreamEventsQuery {
             after_sequence: Some(0),
@@ -493,7 +498,7 @@ async fn read_durable(stream: &mut axum::body::BodyDataStream) -> (i64, PublicId
 async fn root_reconnect_uses_tree_order_even_with_a_stale_query_cursor() {
     let f = Fixture::new().await;
     let child = PublicId::new(IdKind::Agent);
-    let mut stream = root_channel(&f.app, &f.ctx, f.org, f.project, f.root, None).await;
+    let mut stream = root_channel(&f, None).await;
     for (pos, owner, seq) in [(1, f.root, 1), (2, child, 1), (3, child, 2), (4, child, 3)] {
         let event = stream_event(&f.app, f.org, f.project, f.root, owner, seq);
         f.app.deps.events.append_event(&event).await.unwrap();
@@ -510,7 +515,7 @@ async fn root_reconnect_uses_tree_order_even_with_a_stale_query_cursor() {
         let event = stream_event(&f.app, f.org, f.project, f.root, owner, seq);
         f.app.deps.events.append_event(&event).await.unwrap();
     }
-    let mut resumed = root_channel(&f.app, &f.ctx, f.org, f.project, f.root, Some("4")).await;
+    let mut resumed = root_channel(&f, Some("4")).await;
     for expected in [
         (5, f.root, 2),
         (6, f.root, 3),
@@ -522,9 +527,116 @@ async fn root_reconnect_uses_tree_order_even_with_a_stale_query_cursor() {
 }
 
 #[tokio::test]
+async fn open_streams_end_after_access_is_withdrawn_but_survive_a_database_error() {
+    use cobordum_domain::rbac::{OrgRole, ProjectRole};
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("streams.db").display());
+    let store = Arc::new(UnifiedSqlStore::connect(&url).await.unwrap());
+    let f = Fixture::at(spawn_server_with_store(true, store).await).await;
+    let auth = &f.app.auth_org;
+    let (reader, reader_pat, _, _, _) = setup_user_org_project(&f.app, "reader@example.org").await;
+    let reader_ctx = auth
+        .build_auth_context(PrincipalKind::User, reader, true)
+        .await
+        .unwrap();
+    let invitation = auth
+        .create_invitation(&f.ctx, f.org, "reader@example.org", OrgRole::Member)
+        .await
+        .unwrap();
+    auth.respond_invitation(&reader_ctx, invitation.id, true)
+        .await
+        .unwrap();
+    auth.set_project_role(&f.ctx, f.org, f.project, reader, ProjectRole::Viewer)
+        .await
+        .unwrap();
+    let (org_key, org_key_token) = auth
+        .create_org_api_key(&f.ctx, f.org, "stream", OrgRole::Admin)
+        .await
+        .unwrap();
+    let (pat, pat_token) = auth.create_pat(&f.ctx, "stream").await.unwrap();
+
+    let open = async |token: &str| {
+        f.client
+            .get(f.url.replace("/inputs", "/events/stream"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+    };
+    let mut kept = open(&f.pat).await;
+    let mut withdrawn = Vec::new();
+    for token in [&reader_pat, &org_key_token, &pat_token] {
+        withdrawn.push(open(token).await);
+    }
+
+    // The first check fails in the database, which says nothing about access.
+    let db = sqlx::SqlitePool::connect(&url).await.unwrap();
+    sqlx::query("ALTER TABLE resources RENAME TO unavailable")
+        .execute(&db)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(11_000)).await;
+    sqlx::query("ALTER TABLE unavailable RENAME TO resources")
+        .execute(&db)
+        .await
+        .unwrap();
+    let publish = async |sequence| {
+        let event = stream_event(&f.app, f.org, f.project, f.root, f.root, sequence);
+        f.app.deps.events.append_event(&event).await.unwrap();
+        f.app
+            .deps
+            .event_bus
+            .publish_agent_stream(f.root, SseStreamEvent::AgentEvent(event))
+            .await
+            .unwrap();
+    };
+    publish(1).await;
+    read_until(&mut kept, "id: 1\n").await;
+    for stream in &mut withdrawn {
+        read_until(stream, "id: 1\n").await;
+    }
+
+    auth.remove_project_role(&f.ctx, f.org, f.project, reader)
+        .await
+        .unwrap();
+    auth.revoke_org_api_key(&f.ctx, f.org, org_key.id)
+        .await
+        .unwrap();
+    auth.revoke_pat(&f.ctx, pat.id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(11_000)).await;
+    publish(2).await;
+    read_until(&mut kept, "id: 2\n").await;
+    for stream in &mut withdrawn {
+        while let Some(frame) = tokio::time::timeout(Duration::from_secs(2), stream.chunk())
+            .await
+            .expect("a withdrawn stream must close")
+            .unwrap()
+        {
+            let frame = String::from_utf8_lossy(&frame);
+            assert!(!frame.contains("data:"), "{frame}");
+        }
+    }
+}
+
+/// Skip the heartbeats and events before `text`.
+async fn read_until(stream: &mut reqwest::Response, text: &str) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut read = String::new();
+        while !read.contains(text) {
+            let chunk = stream.chunk().await.unwrap().expect("the stream closed");
+            read.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn lagged_stream_recovers_multiple_pages_before_the_closing_error() {
     let f = Fixture::new().await;
-    let mut stream = root_channel(&f.app, &f.ctx, f.org, f.project, f.root, None).await;
+    let mut stream = root_channel(&f, None).await;
     for sequence in 1..=513 {
         let event = stream_event(&f.app, f.org, f.project, f.root, f.root, sequence);
         f.app.deps.events.append_event(&event).await.unwrap();
@@ -803,6 +915,184 @@ async fn verification_carries_a_signed_anchor_across_a_page_boundary() {
     assert_eq!(reused.unwrap(), checkpoint);
 }
 
+/// The real chain, with a clock and optionally one rewritten stored entry.
+struct AuditedStore {
+    inner: Arc<UnifiedSqlStore>,
+    now: std::sync::Mutex<DateTime<Utc>>,
+    rewritten: AtomicU64,
+    entries_read: AtomicU64,
+}
+
+impl cobordum_ports::clock::ClockPort for AuditedStore {
+    fn now(&self) -> DateTime<Utc> {
+        *self.now.lock().unwrap()
+    }
+}
+
+#[async_trait::async_trait]
+impl AuditLogPort for AuditedStore {
+    async fn append(&self, input: AuditRecordInput) -> DomainResult<AuditEntry> {
+        self.inner.append(input).await
+    }
+    async fn audit_tip(&self) -> DomainResult<(u64, String)> {
+        self.inner.audit_tip().await
+    }
+    async fn list(
+        &self,
+        org: Option<PublicId>,
+        after: u64,
+        limit: usize,
+    ) -> DomainResult<Vec<AuditEntry>> {
+        let mut page = AuditLogPort::list(&*self.inner, org, after, limit).await?;
+        self.entries_read
+            .fetch_add(page.len() as u64, Ordering::SeqCst);
+        for entry in &mut page {
+            if entry.sequence == self.rewritten.load(Ordering::SeqCst) {
+                entry.action = "rewritten".into();
+            }
+        }
+        Ok(page)
+    }
+    async fn save_checkpoint(&self, cp: AuditCheckpoint) -> DomainResult<()> {
+        self.inner.save_checkpoint(cp).await
+    }
+    async fn latest_checkpoint(&self) -> DomainResult<Option<AuditCheckpoint>> {
+        self.inner.latest_checkpoint().await
+    }
+    async fn checkpoint_at(&self, sequence: u64) -> DomainResult<Option<AuditCheckpoint>> {
+        self.inner.checkpoint_at(sequence).await
+    }
+}
+
+async fn audited_app() -> (Arc<AuditedStore>, Application) {
+    let inner = Arc::new(UnifiedSqlStore::connect("sqlite::memory:").await.unwrap());
+    let audited = Arc::new(AuditedStore {
+        inner: inner.clone(),
+        now: std::sync::Mutex::new(Utc::now()),
+        rewritten: AtomicU64::new(0),
+        entries_read: AtomicU64::new(0),
+    });
+    let (_, app) = spawn_server_with(true, inner, |deps| {
+        deps.clock = audited.clone();
+        deps.audit_log = audited.clone();
+    })
+    .await;
+    (audited, app)
+}
+
+#[tokio::test]
+async fn incremental_verification_reads_only_the_checkpoint_and_newer_entries() {
+    let (store, app) = audited_app().await;
+    for _ in 0..1001 {
+        record_audit(&app).await;
+    }
+    // Without a signed anchor there is nothing to start from.
+    let (first, _) = app.audit.verify_since_checkpoint().await.unwrap();
+    assert_eq!((first.valid, first.entries_checked), (true, 1001));
+    for _ in 0..2 {
+        record_audit(&app).await;
+    }
+    store.entries_read.store(0, Ordering::SeqCst);
+    let (check, signed) = app.audit.verify_since_checkpoint().await.unwrap();
+    assert!(check.valid);
+    assert_eq!((check.entries_checked, check.tip_sequence), (2, 1003));
+    assert_eq!(store.entries_read.load(Ordering::SeqCst), 3);
+    let signed = signed.unwrap();
+    assert_eq!((signed.sequence, &signed.tip_hash), (1003, &check.tip_hash));
+    record_audit(&app).await;
+
+    for (rewritten, incremental) in [(1003, false), (1004, false), (500, true)] {
+        store.rewritten.store(rewritten, Ordering::SeqCst);
+        let (partial, _) = app.audit.verify_since_checkpoint().await.unwrap();
+        assert_eq!(partial.valid, incremental, "{rewritten}");
+        assert_eq!(partial.failure_reason.is_none(), incremental);
+        let (full, _) = app.audit.verify_and_checkpoint(false).await.unwrap();
+        assert!(!full.valid, "{rewritten}");
+    }
+}
+
+#[tokio::test]
+async fn maintenance_alternates_incremental_and_full_audit_verification() {
+    let (store, app) = audited_app().await;
+    for _ in 0..5 {
+        record_audit(&app).await;
+    }
+    let start = Utc::now();
+    // (minutes since start, rewritten entry, scope, valid)
+    for (minutes, rewritten, scope, valid) in [
+        (0, 0, "full", true),
+        (1, 0, "since_checkpoint", true),
+        // An older rewrite waits for the next full pass, as documented.
+        (59, 2, "since_checkpoint", true),
+        (60, 2, "full", false),
+        // Never fall back to the partial check after a failure.
+        (61, 2, "full", false),
+        (62, 0, "full", true),
+        (63, 5, "since_checkpoint", false),
+        (64, 0, "full", true),
+        (65, 0, "since_checkpoint", true),
+    ] {
+        *store.now.lock().unwrap() = start + chrono::Duration::minutes(minutes);
+        store.rewritten.store(rewritten, Ordering::SeqCst);
+        store.entries_read.store(0, Ordering::SeqCst);
+        let report = app.platform.run_maintenance_cycle().await.unwrap();
+        assert_eq!(report["audit_verification_scope"], scope, "{minutes}");
+        assert_eq!(report["audit_chain_valid"], valid, "{minutes}");
+        assert_eq!(report["audit_fully_verified_at"].is_null(), !valid);
+        if scope == "since_checkpoint" {
+            assert_eq!(store.entries_read.load(Ordering::SeqCst), 1);
+            assert_eq!(report["audit_entries_checked"], 0);
+        }
+    }
+    let metrics = app.deps.metrics.render_prometheus();
+    assert!(metrics.contains("cobordum_audit_verification_failures_total 3\n"));
+}
+
+#[tokio::test]
+async fn due_inputs_are_released_before_a_failing_audit_pass() {
+    struct Unreadable(Arc<UnifiedSqlStore>);
+    #[async_trait::async_trait]
+    impl AuditLogPort for Unreadable {
+        async fn append(&self, input: AuditRecordInput) -> DomainResult<AuditEntry> {
+            self.0.append(input).await
+        }
+        async fn audit_tip(&self) -> DomainResult<(u64, String)> {
+            Err(cobordum_domain::error::DomainError::internal("unavailable"))
+        }
+        async fn list(
+            &self,
+            _: Option<PublicId>,
+            _: u64,
+            _: usize,
+        ) -> DomainResult<Vec<AuditEntry>> {
+            unreachable!("the tip is read first")
+        }
+        async fn save_checkpoint(&self, _: AuditCheckpoint) -> DomainResult<()> {
+            unreachable!("nothing was verified")
+        }
+        async fn latest_checkpoint(&self) -> DomainResult<Option<AuditCheckpoint>> {
+            Ok(None)
+        }
+        async fn checkpoint_at(&self, _: u64) -> DomainResult<Option<AuditCheckpoint>> {
+            Ok(None)
+        }
+    }
+    let store = Arc::new(UnifiedSqlStore::connect("sqlite::memory:").await.unwrap());
+    let (addr, app) = spawn_server_with(true, store.clone(), |deps| {
+        deps.audit_log = Arc::new(Unreadable(store));
+    })
+    .await;
+    let f = Fixture::at((addr, app)).await;
+    f.hold_turn().await;
+    let due = Utc::now() + chrono::Duration::milliseconds(300);
+    let input = f.create("soon", Some(due), 201).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(f.app.platform.run_maintenance_cycle().await.is_err());
+    let id = input["id"].as_str().unwrap();
+    let row = f.app.deps.resources.get("agent_input", id).await.unwrap();
+    assert_eq!(row.unwrap().state.as_deref(), Some("received"));
+}
+
 #[tokio::test]
 async fn input_rejects_duplicate_replay_headers_before_admission() {
     let f = Fixture::new().await;
@@ -947,3 +1237,49 @@ async fn actor_and_input_share_one_admission_and_replay_cannot_mutate_an_actor()
 
 #[path = "cron_contracts.rs"]
 mod cron_contracts;
+
+#[tokio::test]
+async fn on_demand_audit_verification_is_limited_per_organization() {
+    let f = Fixture::new().await;
+    let base = f.url.split("/projects/").next().unwrap();
+    let verify = || {
+        f.client
+            .post(format!("{base}/audit-logs/verify"))
+            .bearer_auth(&f.pat)
+            .send()
+    };
+    for _ in 0..6 {
+        assert_eq!(verify().await.unwrap().status(), 200);
+    }
+    let limited = verify().await.unwrap();
+    assert_eq!(limited.status(), 429);
+    assert!(limited.headers().contains_key("retry-after"));
+    // Scheduled maintenance does not share the limit.
+    let (report, _) = f.app.audit.verify_and_checkpoint(true).await.unwrap();
+    assert!(report.valid);
+}
+
+#[tokio::test]
+async fn backlog_selects_only_waiting_inputs_and_validates_the_agent_id() {
+    let f = Fixture::new().await;
+    f.hold_turn().await;
+    f.create("waiting", None, 201).await;
+    let done = f.create("done", None, 201).await;
+    let resources = &f.app.deps.resources;
+    let id = done["id"].as_str().unwrap();
+    let mut row = resources.get(KIND_AGENT_INPUT, id).await.unwrap().unwrap();
+    row.state = Some("resolved".into());
+    row.payload = json!({"input_kind":"content"});
+    resources.upsert(row).await.unwrap();
+    assert_eq!(f.backlog().await, ["waiting"]);
+
+    let url = f.url.replace(&f.root.encode(), "agt_invalid");
+    let invalid = f
+        .client
+        .get(format!("{url}/backlog"))
+        .bearer_auth(&f.pat)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), 400);
+}

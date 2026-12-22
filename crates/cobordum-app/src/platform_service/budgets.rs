@@ -325,14 +325,18 @@ impl PlatformService {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        let ledger = Ledger::load(&self.deps, org, None).await?;
+        let budgets = rows
+            .iter()
+            .map(decode_budget)
+            .collect::<DomainResult<Vec<_>>>()?;
         let now = self.deps.clock.now();
-        rows.iter()
-            .map(|r| {
-                let budget = decode_budget(r)?;
+        let ledger = Ledger::for_budgets(&self.deps, org, &budgets, now).await?;
+        Ok(budgets
+            .into_iter()
+            .map(|budget| {
                 let spent = ledger.spend(&budget, now);
-                Ok((budget, spent))
+                (budget, spent)
             })
-            .collect()
+            .collect())
     }
 }

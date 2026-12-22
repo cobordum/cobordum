@@ -8,7 +8,7 @@ use crate::platform_service::{
 };
 use chrono::{DateTime, Utc};
 use cobordum_domain::agent_config::{CacheRetention, CompiledAgentConfig};
-use cobordum_domain::budget::{ModelPricing, check_budget_enforcement};
+use cobordum_domain::budget::{Budget, ModelPricing, check_budget_enforcement};
 use cobordum_domain::compaction::estimate_text_tokens;
 use cobordum_domain::error::{DomainError, DomainResult};
 use cobordum_domain::events::ModelUsage;
@@ -83,7 +83,9 @@ impl SelectedModel {
         req: &mut ModelInvokeRequest,
         agent_id: PublicId,
         cache: Option<CacheRetention>,
+        context: Option<u32>,
     ) {
+        req.options.context_window_tokens = context.or(self.limits.context_window_tokens);
         req.options.cache_retention = cache
             .or(self.limits.options.default_cache_retention)
             .unwrap_or_default();
@@ -97,7 +99,6 @@ impl SelectedModel {
     pub(super) fn request_budget(
         &self,
         req: &ModelInvokeRequest,
-        context: Option<u32>,
         tokens_used: u64,
     ) -> DomainResult<RequestBudget> {
         self.limits
@@ -107,7 +108,7 @@ impl SelectedModel {
             .output_allowance(req.max_output_tokens)
             .or_else(|| (req.api_format == ModelApiFormat::AnthropicMessages).then_some(64_000));
         RequestBudget::new(
-            context.or(self.limits.context_window_tokens),
+            req.options.context_window_tokens,
             self.max_tokens_per_turn,
             tokens_used,
             preferred,
@@ -277,11 +278,9 @@ impl AgentRuntimeService {
         let agent = self.get_agent_internal(agent_id).await?;
         let cfg = self.get_agent_config(agent.current_config_id).await?;
         let configured = &cfg.compiled.definition.model;
-        let binding = if configured.provider_config == provider_config && configured.name == name {
-            cfg.configured_model_id
-        } else {
-            None
-        };
+        let same = configured.provider_config == provider_config && configured.name == name;
+        let binding = cfg.configured_model_id.filter(|_| same);
+        let context = configured.context_window_tokens.filter(|_| same);
         let selected = self
             .select_model(
                 agent.org_id,
@@ -298,28 +297,57 @@ impl AgentRuntimeService {
         let mut req = connection.request(selected.provider_slug.clone(), instruction);
         req.messages = vec![ModelChatMessage::User { content }];
         req.max_output_tokens = Some(limit);
-        selected.apply_options(&mut req, agent_id, None);
+        let granted = selected.limits.context_window_tokens;
+        selected.apply_options(&mut req, agent_id, None, granted.or(context));
         req.reasoning_effort
             .clone_from(&selected.limits.options.default_reasoning_effort);
-        req.max_output_tokens = selected
-            .request_budget(&req, None, 0)?
-            .fit(estimate_request_tokens(&req)?)?;
+        let input = estimate_request_tokens(&req)?;
+        let output = selected.request_budget(&req, 0)?.fit(input)?;
+        // Ollama reloads a model whose window changes. Keep the agent's own
+        // unless this request needs more of what was granted.
+        if let (Some(own), Some(most)) = (context, granted)
+            && own < most
+        {
+            req.options.context_window_tokens = Some(own);
+            if selected.request_budget(&req, 0)?.fit(input).ok() != Some(output) {
+                req.options.context_window_tokens = granted;
+            }
+        }
+        req.max_output_tokens = output;
         let scope = self
             .authorize_model_dispatch(&agent, &selected, provider_config, name, binding, &mut req)
             .await?;
         let started_at = self.deps.clock.now();
-        let response = self.deps.model_provider.invoke(req).await?;
-        self.record_usage(
-            &agent,
+        let start = std::time::Instant::now();
+        let result = self.deps.model_provider.invoke(req).await;
+        // A completed call is charged even if its answer is invalid.
+        let billed = match &result {
+            Ok(response) => Some(&response.usage),
+            Err(error) => error.billed_usage.as_deref(),
+        };
+        let (input, output) =
+            billed.map_or((0, 0), |u| (u.input_tokens_total, u.output_tokens_total));
+        self.deps.metrics.record_model_call(
             provider_config,
             name,
-            &response.usage,
-            &selected,
-            scope,
-            started_at,
-        )
-        .await?;
-        Ok(response)
+            input,
+            output,
+            start.elapsed().as_secs_f64(),
+            result.is_ok(),
+        );
+        if let Some(usage) = billed {
+            self.record_usage(
+                &agent,
+                provider_config,
+                name,
+                usage,
+                &selected,
+                scope,
+                started_at,
+            )
+            .await?;
+        }
+        result
     }
 
     /// Preparing history, discovering tools and waiting to retry may take
@@ -421,6 +449,43 @@ impl AgentRuntimeService {
             }
             root.agent_profile_id
         };
+        // An edit can commit while the ledger is loading. Reject only if the
+        // same limits were still in force afterwards. An admission needs no
+        // second look: recorded spend only grows, so it was also within the
+        // limits when they were read. Every retry checks the newer limits and
+        // the last one ends in its rejection, so edits cannot bypass them.
+        const MAX_RETRIES: usize = 2;
+        let mut budgets = self.applicable_budgets(agent, root_profile).await?;
+        let mut retries = 0;
+        loop {
+            if budgets.is_empty() || selected.pricing.as_ref().is_some_and(ModelPricing::is_zero) {
+                return Ok(root_profile);
+            }
+            let now = self.deps.clock.now();
+            let ledger = Ledger::for_budgets(&self.deps, agent.org_id, &budgets, now).await?;
+            let applicable: Vec<_> = budgets
+                .iter()
+                .map(|b| (b.clone(), ledger.spend(b, now)))
+                .collect();
+            let Err(rejection) =
+                check_budget_enforcement(&applicable, false, selected.pricing.is_some())
+            else {
+                return Ok(root_profile);
+            };
+            let current = self.applicable_budgets(agent, root_profile).await?;
+            if current == budgets || retries == MAX_RETRIES {
+                return Err(rejection);
+            }
+            budgets = current;
+            retries += 1;
+        }
+    }
+
+    async fn applicable_budgets(
+        &self,
+        agent: &AgentRecord,
+        root_profile: Option<PublicId>,
+    ) -> DomainResult<Vec<Budget>> {
         let org = agent.org_id.encode();
         let store = &self.deps.resources;
         let budget_rows = store
@@ -441,19 +506,6 @@ impl AgentRuntimeService {
                 budgets.push(b);
             }
         }
-        if budgets.is_empty() || selected.pricing.as_ref().is_some_and(ModelPricing::is_zero) {
-            return Ok(root_profile);
-        }
-        let ledger = Ledger::load(&self.deps, agent.org_id, None).await?;
-        let now = self.deps.clock.now();
-        let applicable: Vec<_> = budgets
-            .into_iter()
-            .map(|b| {
-                let spend = ledger.spend(&b, now);
-                (b, spend)
-            })
-            .collect();
-        check_budget_enforcement(&applicable, false, selected.pricing.is_some())?;
-        Ok(root_profile)
+        Ok(budgets)
     }
 }

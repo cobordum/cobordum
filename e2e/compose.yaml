@@ -1,0 +1,108 @@
+# Disposable end-to-end stack. e2e/run.py creates it under a unique project name
+# and removes it with its volumes. Nothing is published on a host port. Every
+# credential below is a public fixture for this private network.
+#
+# Cobordum permits plain HTTP to an allowlisted private IP literal, not to a DNS
+# name, so services that it calls have fixed addresses.
+name: cobordum-e2e
+
+x-cobordum: &cobordum
+  image: ${COBORDUM_E2E_IMAGE:-cobordum:e2e}
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
+  environment: &cobordum-env
+    COBORDUM_DATABASE_URL: postgres://cobordum:cobordum@172.30.77.5:5432/cobordum?sslmode=disable
+    COBORDUM_PUBLIC_URL: http://172.30.77.2:8000
+    COBORDUM_ALLOW_INSECURE_DEV_DEFAULTS: "0"
+    COBORDUM_LOG_LEVEL: info,sqlx=warn
+    COBORDUM_DOCKER_POOLS_ENABLED: "1"
+    COBORDUM_PRIVATE_ENDPOINT_CIDRS: 172.30.77.0/24
+    COBORDUM_PQC_SIGNING_SEED_B64: Y29ib3JkdW0ta2luZC1kZXYtb25seS1wcWMtc2VlZCE=
+    COBORDUM_SECRET_ENCRYPTION_KEYS: '{"dev-v1":"Y29ib3JkdW0tZGV2LWtleS0zMi1ieXRlcy0xMjM0NTY="}'
+    COBORDUM_SECRET_ENCRYPTION_ACTIVE_KEY_ID: dev-v1
+    COBORDUM_SKILL_DOWNLOAD_SIGNING_KEY: Y29ib3JkdW0tc2tpbGwta2V5LTMyLWJ5dGVzLTEyMzQ=
+    COBORDUM_EMAIL_WEBHOOK_URL: http://172.30.77.20:9000/emails
+    OLLAMA_BASE_URL: http://172.30.77.20:9000
+
+services:
+  postgres:
+    image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+    environment: {POSTGRES_USER: cobordum, POSTGRES_PASSWORD: cobordum, POSTGRES_DB: cobordum}
+    tmpfs: ["/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U cobordum -d cobordum"]
+      interval: 1s
+      timeout: 2s
+      retries: 60
+    networks: {e2e: {ipv4_address: 172.30.77.5}}
+
+  migrate:
+    <<: *cobordum
+    command: [migrate]
+    depends_on: {postgres: {condition: service_healthy}}
+    networks: [e2e]
+
+  # Separate processes, as in deploy/k8s/base. A single `serve` process would
+  # hide every assumption that two roles share memory.
+  api:
+    <<: *cobordum
+    command: [api]
+    depends_on: {migrate: {condition: service_completed_successfully}}
+    networks: {e2e: {ipv4_address: 172.30.77.2}}
+  worker:
+    <<: *cobordum
+    command: [worker]
+    depends_on: {migrate: {condition: service_completed_successfully}}
+    networks: [e2e]
+  maintenance:
+    <<: *cobordum
+    command: [maintenance, --interval-secs, "1"]
+    depends_on: {migrate: {condition: service_completed_successfully}}
+    networks: [e2e]
+
+  rauthy:
+    image: ghcr.io/sebadob/rauthy:0.38.4@sha256:59681c630b6665947a28561fd25267741c6163663eb5ec7acd048bb2846fe51c
+    volumes:
+      - ./services/rauthy/config.toml:/app/config.toml:ro
+      - ./services/rauthy/bootstrap:/app/bootstrap:ro
+    networks: {e2e: {ipv4_address: 172.30.77.10}}
+
+  openobserve:
+    image: public.ecr.aws/zinclabs/openobserve:v1.2.0@sha256:896361d533cac56ef346d940b1ddd6664e04d5f9606bd80b4a2e28069a33020e
+    environment:
+      ZO_ROOT_USER_EMAIL: e2e@example.test
+      ZO_ROOT_USER_PASSWORD: E2e-local-only-1
+      ZO_TELEMETRY: "false"
+    networks: {e2e: {ipv4_address: 172.30.77.12}}
+
+  forgejo:
+    image: codeberg.org/forgejo/forgejo:15.0.14-rootless@sha256:76676e68161612c8e55fea0e85a6e7977ffd8896b997702e48b523f7a0eb4c51
+    environment:
+      FORGEJO__security__INSTALL_LOCK: "true"
+      FORGEJO__database__DB_TYPE: sqlite3
+      FORGEJO__server__ROOT_URL: http://172.30.77.11:3000/
+      FORGEJO__server__OFFLINE_MODE: "true"
+      FORGEJO__service__DISABLE_REGISTRATION: "true"
+      FORGEJO__webhook__ALLOWED_HOST_LIST: 172.30.77.2
+    networks: {e2e: {ipv4_address: 172.30.77.11}}
+
+  # A nested Engine for real sandbox provisioning. Its unauthenticated API is
+  # reachable only on this network, never from the host.
+  engine:
+    image: docker:29-dind@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c
+    privileged: true
+    command: ["dockerd", "--host=unix:///var/run/docker.sock", "--host=tcp://0.0.0.0:2375", "--tls=false"]
+    environment: {DOCKER_TLS_CERTDIR: ""}
+    networks: {e2e: {ipv4_address: 172.30.77.13}}
+
+  driver:
+    image: ${COBORDUM_E2E_DRIVER:-cobordum-e2e-driver:local}
+    profiles: [test]
+    networks: {e2e: {ipv4_address: 172.30.77.20}}
+
+networks:
+  e2e:
+    # Keep automatic addresses clear of the fixed ones above.
+    ipam: {config: [{subnet: 172.30.77.0/24, ip_range: 172.30.77.128/25}]}

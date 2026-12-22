@@ -81,6 +81,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 use worker::run_worker_loop;
@@ -158,13 +159,9 @@ struct Cli {
     listen_addr: SocketAddr,
 
     /// Dedicated internal observability HTTP listen address (`/metrics`, `/healthz`, `/readyz`).
-    #[arg(
-        long,
-        global = true,
-        env = "COBORDUM_METRICS_ADDR",
-        default_value = "0.0.0.0:9090"
-    )]
-    metrics_addr: SocketAddr,
+    /// `serve` and `api` default to 0.0.0.0:9090. Workers and maintenance listen only when it is set.
+    #[arg(long, global = true, env = "COBORDUM_METRICS_ADDR")]
+    metrics_addr: Option<SocketAddr>,
 
     /// Public origin URL.
     #[arg(
@@ -1313,7 +1310,7 @@ async fn compose_application(
                         "COBORDUM_PQC_SIGNING_SEED_B64 is required in production (COBORDUM_ALLOW_INSECURE_DEV_DEFAULTS=0)",
                     ));
                 }
-                None => Arc::new(HybridPqcSigner::generate(&pqc_key_id)?),
+                None => Arc::new(HybridPqcSigner::dev_default(&pqc_key_id)?),
             }
         }
     };
@@ -1577,32 +1574,91 @@ async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
 }
 
 async fn shutdown_signal() {
+    let (name, _) = stop_signal(false).await;
+    tracing::info!("received {name}, draining gracefully");
+}
+
+/// The first stop signal and the exit code that shells use for it.
+/// With `hangup`, closing the terminal counts too.
+async fn stop_signal(hangup: bool) -> (&'static str, u8) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
     #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
-        } else {
-            std::future::pending::<()>().await;
+    let received = |kind| async move {
+        match tokio::signal::unix::signal(kind) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending().await,
         }
     };
+    #[cfg(unix)]
+    let (terminate, closed) = {
+        use tokio::signal::unix::SignalKind;
+        let closed = async move {
+            if !hangup {
+                std::future::pending::<()>().await;
+            }
+            received(SignalKind::hangup()).await;
+        };
+        (received(SignalKind::terminate()), closed)
+    };
     #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+    let (terminate, closed) = {
+        let _ = hangup;
+        (std::future::pending::<()>(), std::future::pending::<()>())
+    };
 
     tokio::select! {
-        _ = ctrl_c => tracing::info!("received SIGINT, draining gracefully"),
-        _ = terminate => tracing::info!("received SIGTERM, draining gracefully"),
+        _ = ctrl_c => ("SIGINT", 130),
+        _ = terminate => ("SIGTERM", 143),
+        _ = closed => ("SIGHUP", 129),
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+/// `nohup` starts a command with SIGHUP ignored, and handling the signal would
+/// undo that. A child inherits an ignored signal, so ask a shell.
+#[cfg(unix)]
+fn survives_hangup() -> bool {
+    std::process::Command::new("/bin/sh")
+        .args(["-c", "kill -HUP $$"])
+        .status()
+        .is_ok_and(|status| status.success())
+}
 
+#[cfg(not(unix))]
+fn survives_hangup() -> bool {
+    true
+}
+
+fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    let local_work = matches!(
+        cli.command,
+        Commands::Run { .. }
+            | Commands::Swarm { .. }
+            | Commands::Eval { .. }
+            | Commands::Factory { .. }
+    );
+    let hangup = local_work && !survives_hangup();
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(async {
+        if !local_work {
+            return run_command(&cli).await;
+        }
+        tokio::select! {
+            result = run_command(&cli) => result,
+            (_, code) = stop_signal(hangup) => Ok(ExitCode::from(code)),
+        }
+    });
+    // Commands on this host run in their own process groups, which a terminal
+    // does not signal. Dropping the tasks that wait for them kills them.
+    runtime.shutdown_timeout(Duration::from_secs(5));
+    result
+}
+
+async fn run_command(cli: &Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let is_one_shot_cli = matches!(
         cli.command,
         Commands::AuditVerify { .. }
@@ -1624,14 +1680,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!("schema migrations completed successfully");
         }
         Commands::Serve | Commands::Api => {
-            let listeners =
-                lifecycle::HttpListeners::bind(cli.listen_addr, cli.metrics_addr).await?;
+            let metrics_addr = cli.metrics_addr.unwrap_or(lifecycle::DEFAULT_METRICS_ADDR);
+            let listeners = lifecycle::HttpListeners::bind(cli.listen_addr, metrics_addr).await?;
             let role = if matches!(cli.command, Commands::Serve) {
                 RuntimeRole::DevAllInOne
             } else {
                 RuntimeRole::Api
             };
-            let app = compose_application(&cli, role, &LocalComposeOverrides::default()).await?;
+            let app = compose_application(cli, role, &LocalComposeOverrides::default()).await?;
             if role == RuntimeRole::DevAllInOne {
                 listeners.serve_all(app).await?;
             } else {
@@ -1644,40 +1700,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Commands::ExecWorker => RuntimeRole::ExecSandbox,
                 _ => RuntimeRole::UnifiedWorker,
             };
-            let app = compose_application(&cli, role, &LocalComposeOverrides::default()).await?;
+            let app = compose_application(cli, role, &LocalComposeOverrides::default()).await?;
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let sig_tx = shutdown_tx.clone();
             let sig_handle = tokio::spawn(async move {
                 shutdown_signal().await;
                 let _ = sig_tx.send(true);
             });
-            let res = run_worker_loop(app, role, shutdown_rx).await;
+            let metrics = lifecycle::bind_role_metrics(cli.metrics_addr).await;
+            let work = run_worker_loop(app.clone(), role, shutdown_rx);
+            let res = lifecycle::with_metrics(app, metrics, work).await;
             let _ = shutdown_tx.send(true);
             sig_handle.abort();
             res?;
         }
         Commands::Maintenance { interval_secs } => {
             let app = compose_application(
-                &cli,
+                cli,
                 RuntimeRole::Maintenance,
                 &LocalComposeOverrides::default(),
             )
             .await?;
             let interval = *interval_secs;
             tracing::info!(interval_secs = interval, "maintenance leader loop online");
-            lifecycle::run_maintenance(
-                app,
+            let metrics = lifecycle::bind_role_metrics(cli.metrics_addr).await;
+            let work = lifecycle::run_maintenance(
+                app.clone(),
                 Duration::from_secs(interval.max(1)),
                 false,
                 shutdown_signal(),
-            )
-            .await?;
+            );
+            lifecycle::with_metrics(app, metrics, work).await?;
         }
         Commands::AuditVerify {
             pqc_public_key_file,
         } => {
             let app = compose_application(
-                &cli,
+                cli,
                 RuntimeRole::AuditVerify,
                 &LocalComposeOverrides {
                     pqc_public_key_file: pqc_public_key_file.clone(),
@@ -1694,13 +1753,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }))?
             );
             if !verification.valid {
-                std::process::exit(1);
+                return Ok(ExitCode::FAILURE);
             }
         }
         Commands::Validate { file, kind, json } => {
             if let Err(err) = cmd_validate(file, *kind, *json) {
                 eprintln!("Validation failed: {err}");
-                std::process::exit(1);
+                return Ok(ExitCode::FAILURE);
             }
         }
         Commands::Run {
@@ -1717,7 +1776,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             remote,
         } => {
             if let Err(err) = cmd_run_agent(
-                &cli,
+                cli,
                 agent_yaml,
                 message,
                 name.as_deref(),
@@ -1733,14 +1792,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await
             {
                 eprintln!("Agent run failed: {err}");
-                std::process::exit(1);
+                return Ok(ExitCode::FAILURE);
             }
         }
         Commands::Swarm { subcommand } => match subcommand {
             SwarmCommands::Validate { swarm_yaml, json } => {
                 if let Err(err) = cmd_validate_swarm(swarm_yaml, *json) {
                     eprintln!("Swarm validation failed: {err}");
-                    std::process::exit(1);
+                    return Ok(ExitCode::FAILURE);
                 }
             }
             SwarmCommands::Run {
@@ -1752,7 +1811,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 remote,
             } => {
                 if let Err(err) = cmd_run_swarm(
-                    &cli,
+                    cli,
                     swarm_yaml,
                     message.as_deref(),
                     *allow_local_exec,
@@ -1763,7 +1822,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await
                 {
                     eprintln!("Swarm run failed: {err}");
-                    std::process::exit(1);
+                    return Ok(ExitCode::FAILURE);
                 }
             }
         },
@@ -1779,7 +1838,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 json,
                 remote,
             } => match cmd_eval_run(
-                &cli,
+                cli,
                 agent_yaml,
                 suite,
                 provider_url.as_deref(),
@@ -1794,12 +1853,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 Ok(passed) => {
                     if !passed {
-                        std::process::exit(1);
+                        return Ok(ExitCode::FAILURE);
                     }
                 }
                 Err(err) => {
                     eprintln!("Eval run failed: {err}");
-                    std::process::exit(1);
+                    return Ok(ExitCode::FAILURE);
                 }
             },
         },
@@ -1811,7 +1870,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } => {
                 if let Err(err) = cmd_factory_validate(factory_dir, imports, *json) {
                     eprintln!("Factory validation failed: {err}");
-                    std::process::exit(1);
+                    return Ok(ExitCode::FAILURE);
                 }
             }
             FactoryCommands::Run {
@@ -1832,7 +1891,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 remote,
             } => {
                 if let Err(err) = cmd_factory_run(
-                    &cli,
+                    cli,
                     factory_dir,
                     message.as_deref(),
                     stage.as_deref(),
@@ -1852,25 +1911,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await
                 {
                     eprintln!("Factory run failed: {err}");
-                    std::process::exit(1);
+                    return Ok(ExitCode::FAILURE);
                 }
             }
             FactoryCommands::List(query) => {
-                if let Err(err) = query.execute(&cli).await {
+                if let Err(err) = query.execute(cli).await {
                     eprintln!("Factory list failed: {err}");
-                    std::process::exit(1);
+                    return Ok(ExitCode::FAILURE);
                 }
             }
             FactoryCommands::Status(run) => {
-                if let Err(err) = run.execute(&cli, None, false).await {
+                if let Err(err) = run.execute(cli, None, false).await {
                     eprintln!("Factory status failed: {err}");
-                    std::process::exit(1);
+                    return Ok(ExitCode::FAILURE);
                 }
             }
             FactoryCommands::Worker(worker) => {
-                if let Err(err) = worker.execute(&cli).await {
+                if let Err(err) = worker.execute(cli).await {
                     eprintln!("Factory worker failed: {err}");
-                    std::process::exit(1);
+                    return Ok(ExitCode::FAILURE);
                 }
             }
             FactoryCommands::Resume {
@@ -1878,9 +1937,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 options,
                 allow_local_exec,
             } => {
-                if let Err(err) = run.execute(&cli, Some(options), *allow_local_exec).await {
+                if let Err(err) = run.execute(cli, Some(options), *allow_local_exec).await {
                     eprintln!("Factory resume failed: {err}");
-                    std::process::exit(1);
+                    return Ok(ExitCode::FAILURE);
                 }
             }
             FactoryCommands::Benchmark {
@@ -1897,7 +1956,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 remote,
             } => {
                 if let Err(err) = cmd_factory_benchmark(
-                    &cli,
+                    cli,
                     factory_dir,
                     suite,
                     controls,
@@ -1913,7 +1972,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await
                 {
                     eprintln!("Factory benchmark failed: {err}");
-                    std::process::exit(1);
+                    return Ok(ExitCode::FAILURE);
                 }
             }
             FactoryCommands::Trigger {
@@ -1937,7 +1996,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 remote,
             } => {
                 if let Err(err) = cmd_factory_trigger(
-                    &cli,
+                    cli,
                     factory_dir,
                     provider,
                     event,
@@ -1960,12 +2019,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await
                 {
                     eprintln!("Factory trigger failed: {err}");
-                    std::process::exit(1);
+                    return Ok(ExitCode::FAILURE);
                 }
             }
         },
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 // ==================== YAML / SWARM / EVAL CLI HANDLERS ====================
@@ -1989,9 +2048,13 @@ fn read_manifest_file(path: &Path) -> DomainResult<(String, ConfigSourceFormat)>
     Ok((raw, format_from_path(path)))
 }
 
-fn detect_manifest_kind(raw: &str) -> DomainResult<ManifestKindArg> {
-    let val: serde_yaml::Value = serde_yaml::from_str(raw)
-        .map_err(|e| DomainError::validation(format!("failed to parse YAML/JSON: {e}")))?;
+fn detect_manifest_kind(raw: &str, fmt: ConfigSourceFormat) -> DomainResult<ManifestKindArg> {
+    // YAML rejects the surrogate pairs that JSON uses to escape some characters.
+    let val: serde_yaml::Value = match fmt {
+        ConfigSourceFormat::Json => serde_json::from_str(raw).map_err(|e| e.to_string()),
+        ConfigSourceFormat::Yaml => serde_yaml::from_str(raw).map_err(|e| e.to_string()),
+    }
+    .map_err(|e| DomainError::validation(format!("failed to parse YAML/JSON: {e}")))?;
     let Some(map) = val.as_mapping() else {
         return Err(DomainError::validation(
             "manifest root must be a YAML/JSON mapping object",
@@ -2070,7 +2133,7 @@ fn cmd_validate(file: &Path, kind: ManifestKindArg, json_out: bool) -> DomainRes
 
     let (raw, fmt) = read_manifest_file(file)?;
     let effective_kind = if kind == ManifestKindArg::Auto {
-        detect_manifest_kind(&raw)?
+        detect_manifest_kind(&raw, fmt)?
     } else {
         kind
     };
@@ -3578,24 +3641,18 @@ async fn cmd_factory_trigger(
             .map_err(|e| DomainError::internal(format!("remote factory trigger failed: {e}")))?;
         let body = parse_remote_json_response(resp, "remote factory trigger").await?;
         let report_val = body.get("report").unwrap_or(&body);
-        if json_out {
-            println!(
+        let report = serde_json::from_value::<AutomationTriggerReport>(report_val.clone()).ok();
+        match &report {
+            Some(report) if !json_out => print_factory_trigger_report(report, true),
+            _ => println!(
                 "{}",
                 serde_json::to_string_pretty(report_val)
                     .map_err(|e| DomainError::internal(e.to_string()))?
-            );
-        } else if let Ok(report) =
-            serde_json::from_value::<AutomationTriggerReport>(report_val.clone())
-        {
-            print_factory_trigger_report(&report, true);
-        } else {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(report_val)
-                    .map_err(|e| DomainError::internal(e.to_string()))?
-            );
+            ),
         }
-        return Ok(());
+        return report
+            .as_ref()
+            .map_or(Ok(()), check_factory_trigger_failures);
     }
 
     let webhook_secret_override = if let Some(env_var) = webhook_secret_env {
@@ -3668,7 +3725,7 @@ async fn cmd_factory_trigger(
     } else {
         print_factory_trigger_report(&report, !ephemeral);
     }
-    Ok(())
+    check_factory_trigger_failures(&report)
 }
 
 fn print_factory_trigger_report(report: &AutomationTriggerReport, persistent: bool) {
@@ -3684,6 +3741,25 @@ fn print_factory_trigger_report(report: &AutomationTriggerReport, persistent: bo
         println!("  automation '{}':", r.automation_name);
         print_factory_run_report(&r.report, persistent);
     }
+    for f in &report.failures {
+        println!("  automation '{}' failed: {}", f.automation_name, f.message);
+    }
+}
+
+/// The report is printed either way. The exit code still has to tell a script
+/// that part of the event was not handled.
+fn check_factory_trigger_failures(report: &AutomationTriggerReport) -> DomainResult<()> {
+    let Some(first) = report.failures.first() else {
+        return Ok(());
+    };
+    Err(DomainError::new(
+        first.error_code,
+        format!(
+            "{} of {} matched automations failed",
+            report.failures.len(),
+            report.matched_automations.len()
+        ),
+    ))
 }
 
 #[cfg(test)]
@@ -3706,6 +3782,52 @@ mod tests {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
+    /// compose.yaml points at Ollama on the Docker host. Its own defaults must
+    /// let that endpoint through, on that port only.
+    #[test]
+    fn compose_defaults_allow_exactly_the_configured_ollama_endpoint() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compose.yaml");
+        let compose: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let service = &compose["services"]["cobordum"];
+        let default = |name: &str| {
+            service["environment"][name]
+                .as_str()
+                .and_then(|v| v.strip_prefix(&format!("${{{name}:-")))
+                .and_then(|v| v.strip_suffix('}'))
+                .unwrap()
+                .to_owned()
+        };
+        let policy =
+            SsrfPolicy::parse_allowlist(&default("COBORDUM_PRIVATE_ENDPOINT_CIDRS"), true).unwrap();
+        let url = policy
+            .validate_endpoint_url(&default("OLLAMA_BASE_URL"), "model_provider")
+            .unwrap();
+        let (host, port) = (url.host_str().unwrap(), url.port().unwrap());
+        // Docker Engine, Docker Desktop (both families), Colima and OrbStack.
+        for gateway in [
+            "172.17.0.1",
+            "192.168.65.254",
+            "fdc4:f303:9324::254",
+            "192.168.5.2",
+            "0.250.250.254",
+        ] {
+            let ip = gateway.parse().unwrap();
+            assert!(policy.is_resolved_ip_allowed(host, ip, port), "{gateway}");
+            assert!(!policy.is_ip_allowed(ip, 80), "{gateway}");
+        }
+        assert!(
+            policy
+                .validate_endpoint_url("http://host.docker.internal:8000", "webhook")
+                .is_err()
+        );
+        // Docker Engine on Linux defines the name only on request.
+        assert_eq!(
+            service["extra_hosts"][0],
+            "host.docker.internal:host-gateway"
+        );
+    }
+
     #[test]
     fn cli_parses_global_server_flags_after_subcommand_and_new_options() {
         // Global server flags after `serve`
@@ -3724,7 +3846,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(cli.listen_addr.to_string(), "127.0.0.1:8080");
-        assert_eq!(cli.metrics_addr.to_string(), "127.0.0.1:9091");
+        assert_eq!(cli.metrics_addr, "127.0.0.1:9091".parse().ok());
         assert_eq!(cli.public_url, "https://agents.example.com");
         assert!(cli.log_json);
         assert_eq!(cli.log_level, "debug");
@@ -4129,6 +4251,39 @@ mod tests {
             .unwrap();
         assert!(v_with_cp.valid);
         assert!(cp_some.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_development_installation_keeps_its_signer_across_restarts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}?mode=rwc", tmp.path().join("dev.db").display());
+        let cli = Cli::try_parse_from(["cobordum", "--database-url", &url, "serve"]).unwrap();
+        for _ in 0..2 {
+            let overrides = LocalComposeOverrides {
+                allow_insecure_dev_override: Some(true),
+                ..LocalComposeOverrides::default()
+            };
+            let app = compose_application(&cli, RuntimeRole::DevAllInOne, &overrides)
+                .await
+                .unwrap();
+            app.audit
+                .record(
+                    None,
+                    None,
+                    None,
+                    AuditCategory::ContractBroker,
+                    "test.audit_entry",
+                    None,
+                    AuditOutcome::Succeeded,
+                    Some("test"),
+                    serde_json::json!({}),
+                )
+                .await
+                .unwrap();
+            let (chain, checkpoint) = app.audit.verify_and_checkpoint(true).await.unwrap();
+            assert!(chain.valid, "{chain:?}");
+            assert!(checkpoint.is_some());
+        }
     }
 
     #[tokio::test]

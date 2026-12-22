@@ -76,6 +76,12 @@ impl HybridPqcSigner {
         Self::from_seed(key_id, &seed)
     }
 
+    /// A signer with a public seed, for development installations without their
+    /// own. A random one would invalidate the checkpoints at every restart.
+    pub fn dev_default(key_id: impl Into<String>) -> DomainResult<Self> {
+        Self::from_seed(key_id, b"cobordum-insecure-dev-signer-v1!")
+    }
+
     /// Deterministically derives both Ed25519 and NIST FIPS 204 ML-DSA-65 keypairs from a persistent 32-byte seed,
     /// enabling consistent PQC verification across pod restarts and multi-replica K8s deployments.
     pub fn from_seed(key_id: impl Into<String>, master_seed: &[u8; 32]) -> DomainResult<Self> {

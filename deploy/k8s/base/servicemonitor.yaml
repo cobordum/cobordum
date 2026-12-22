@@ -13,6 +13,27 @@ spec:
       path: /metrics
       interval: 15s
 ---
+# Queued turns record their model, tool, guardrail and contract metrics in the workers, which have no Service.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: cobordum-workers
+  namespace: cobordum
+spec:
+  selector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values:
+          - cobordum-worker
+          - cobordum-llm-worker
+          - cobordum-exec-worker
+          - cobordum-maintenance
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      interval: 15s
+---
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -23,19 +44,25 @@ spec:
     - name: cobordum.security-and-slo
       rules:
         - alert: CobordumContractViolationsSpike
-          expr: rate(cobordum_contract_broker_verdicts_total{verdict="denied"}[5m]) > 1
+          expr: sum(rate(cobordum_contract_broker_verdicts_total{verdict="denied"}[5m])) > 1
           for: 2m
           labels:
             severity: warning
           annotations:
             summary: "Elevated Dual-Sandbox Contract Broker denials"
         - alert: CobordumGuardrailBlocksSpike
-          expr: rate(cobordum_guardrail_triggers_total{action="block"}[5m]) > 0.5
+          expr: sum(rate(cobordum_guardrail_triggers_total{action="block"}[5m])) > 0.5
           for: 2m
           labels:
             severity: warning
           annotations:
             summary: "Elevated guardrail block rate detected"
+        - alert: CobordumAuditChainInvalid
+          expr: sum(increase(cobordum_audit_verification_failures_total[15m])) > 0
+          labels:
+            severity: critical
+          annotations:
+            summary: "Audit log verification failed: an entry or checkpoint was changed or removed"
         - alert: CobordumHighApiErrorRate
           expr: sum(rate(cobordum_http_requests_total{status=~"5.."}[5m])) / sum(rate(cobordum_http_requests_total[5m])) > 0.01
           for: 5m

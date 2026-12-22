@@ -89,7 +89,7 @@ impl Resolve for PortScopedSsrfResolver {
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
             let mut safe_addrs: Vec<SocketAddr> = Vec::new();
             for addr in resolved {
-                if !policy.is_ip_allowed(addr.ip(), target_port) {
+                if !policy.is_resolved_ip_allowed(&host, addr.ip(), target_port) {
                     return Err(Box::new(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         format!(
@@ -252,6 +252,18 @@ mod tests {
     use std::str::FromStr;
 
     #[tokio::test]
+    async fn localhost_follows_the_loopback_setting_with_both_address_families() {
+        for allowed in [true, false] {
+            let policy = SsrfPolicy::parse_allowlist("", allowed).unwrap();
+            let name = || Name::from_str("localhost").unwrap();
+            let scoped = PortScopedSsrfResolver::new(policy.clone(), 11434);
+            assert_eq!(scoped.resolve(name()).await.is_ok(), allowed);
+            let any = SsrfValidatingResolver::new(policy);
+            assert_eq!(any.resolve(name()).await.is_ok(), allowed);
+        }
+    }
+
+    #[tokio::test]
     async fn port_agnostic_resolver_only_allows_unscoped_entries_and_blocks_port_scoped_bypass() {
         // Unscoped allowlist entry (port == 0) is allowed by SsrfValidatingResolver
         let unscoped = SsrfPolicy::parse_allowlist("127.0.0.1", false).unwrap();
@@ -310,6 +322,15 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_plain_http_host_is_still_checked_at_dial_time() {
+        let name = || Name::from_str("localhost").unwrap();
+        let policy = SsrfPolicy::parse_allowlist("http://localhost:11434", false).unwrap();
+        let resolver = PortScopedSsrfResolver::new(policy, 11434);
+        let error = resolver.resolve(name()).await.err().unwrap();
+        assert!(error.to_string().contains("SSRF policy blocked"), "{error}");
     }
 
     #[test]

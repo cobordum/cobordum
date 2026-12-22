@@ -59,7 +59,20 @@ impl AgentRuntimeService {
         budget: RequestBudget,
         req: &mut ModelInvokeRequest,
     ) -> DomainResult<()> {
-        let mut events = self.list_all_agent_events(agent.id).await?;
+        // Everything through the latest checkpoint is already summarized. The
+        // checkpoint itself has a later sequence and stays in the window.
+        let summarized = match self.deps.events.latest_context_checkpoint(agent.id).await? {
+            Some(AgentEvent {
+                payload:
+                    AgentEventPayload::ContextCheckpoint {
+                        summarized_through_event_sequence,
+                        ..
+                    },
+                ..
+            }) => summarized_through_event_sequence,
+            _ => 0,
+        };
+        let mut events = self.list_agent_events_after(agent.id, summarized).await?;
         let immediate_tools = req.tools.len();
         req.messages = build_messages_from_events(&events);
         load_deferred_tools(compiled, req);

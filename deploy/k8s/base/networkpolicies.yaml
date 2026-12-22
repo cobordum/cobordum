@@ -9,7 +9,21 @@ spec:
     matchLabels:
       cobordum.io/zone: llm-sandbox
   policyTypes: ["Ingress", "Egress"]
-  ingress: []
+  ingress:
+    # Prometheus only
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+        - namespaceSelector:
+            matchLabels:
+              cobordum.io/metrics-scrape: "true"
+      ports:
+        - protocol: TCP
+          port: 9090
   egress:
     # Cluster DNS in kube-system only (UDP + TCP fallback)
     - to:
@@ -56,7 +70,21 @@ spec:
     matchLabels:
       cobordum.io/zone: exec-sandbox
   policyTypes: ["Ingress", "Egress"]
-  ingress: []
+  ingress:
+    # Prometheus only
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+        - namespaceSelector:
+            matchLabels:
+              cobordum.io/metrics-scrape: "true"
+      ports:
+        - protocol: TCP
+          port: 9090
   egress:
     - to:
         - namespaceSelector:
@@ -142,6 +170,34 @@ spec:
     - ports:
         - protocol: TCP
           port: 8000
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+        - namespaceSelector:
+            matchLabels:
+              cobordum.io/metrics-scrape: "true"
+      ports:
+        - protocol: TCP
+          port: 9090
+---
+# Workers and maintenance accept nothing but metrics scrapes
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cobordum-worker-ingress
+  namespace: cobordum
+spec:
+  podSelector:
+    matchExpressions:
+      - key: cobordum.io/zone
+        operator: In
+        values: ["worker", "maintenance"]
+  policyTypes: ["Ingress"]
+  ingress:
     - from:
         - namespaceSelector:
             matchLabels:

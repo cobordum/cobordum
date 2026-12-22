@@ -238,6 +238,107 @@ async fn errors_inside_successful_http_responses_are_not_empty_answers() {
 }
 
 #[tokio::test]
+async fn an_unusable_completed_response_reports_its_usage() {
+    let tokens = json!({"input_tokens":7,"output_tokens":3});
+    let chat = |choice: Value| json!({"choices":[choice],"usage":{"prompt_tokens":7,"completion_tokens":3}});
+    let call = vec![function("one", json!("{"))];
+    let responses = json!({
+        "status":"completed","output":[response_item("one", json!("{"))],"usage":tokens
+    });
+    let conflict = json!({"status":"completed","output":[],"usage":tokens});
+    let item = json!({"type":"function_call","call_id":"one","name":"run","arguments":""});
+    for (fmt, stream, wire) in [
+        (
+            Chat,
+            false,
+            chat(json!({"finish_reason":"tool_calls","message":{"tool_calls":call}})).to_string(),
+        ),
+        (
+            Chat,
+            true,
+            sse(&[chat(json!({"finish_reason":"stop","delta":{"tool_calls":[
+                {"index":0,"id":"one","function":{"name":"run","arguments":"{}"}}
+            ]}}))])
+                + "data: [DONE]\n\n",
+        ),
+        (Responses, false, responses.to_string()),
+        (
+            Responses,
+            true,
+            sse(&[
+                json!({"type":"response.output_item.added","output_index":0,"item":item}),
+                json!({"type":"response.completed","response":conflict}),
+            ]),
+        ),
+        (
+            Messages,
+            false,
+            json!({"stop_reason":"tool_use","content":[],"usage":tokens}).to_string(),
+        ),
+    ] {
+        let error = invoke(fmt, stream, wire).await.unwrap_err();
+        let usage = error.billed_usage.expect("reported usage");
+        assert_eq!(
+            (usage.input_tokens_total, usage.output_tokens_total),
+            (7, 3),
+            "{fmt:?} {stream}"
+        );
+    }
+    let tail = json!({"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}});
+    let ollama = json!({"message":{"content":"hi"},"done":true,"done_reason":"new_reason",
+        "prompt_eval_count":7,"eval_count":3})
+    .to_string();
+    for (fmt, stream, wire) in [
+        (
+            Chat,
+            false,
+            chat(json!({"finish_reason":"eos","message":{"content":"hi"}})).to_string(),
+        ),
+        (
+            Chat,
+            true,
+            sse(&[
+                json!({"choices":[{"finish_reason":"eos","delta":{"content":"hi"}}]}),
+                tail,
+            ]) + "data: [DONE]\n\n",
+        ),
+        (
+            Responses,
+            false,
+            json!({"status":"completed","usage":tokens}).to_string(),
+        ),
+        (
+            Messages,
+            false,
+            json!({"stop_reason":"new_reason","content":[],"usage":tokens}).to_string(),
+        ),
+        (
+            Messages,
+            true,
+            sse(&[
+                json!({"type":"message_start","message":{"usage":{"input_tokens":7}}}),
+                json!({"type":"message_delta","delta":{"stop_reason":"new_reason"},
+                    "usage":{"output_tokens":3}}),
+                json!({"type":"message_stop"}),
+            ]),
+        ),
+        (Ollama, false, ollama.clone()),
+        (Ollama, true, ollama),
+    ] {
+        let error = invoke(fmt, stream, wire).await.unwrap_err();
+        let usage = error.billed_usage.expect("reported usage");
+        let total = (usage.input_tokens_total, usage.output_tokens_total);
+        assert_eq!(total, (7, 3), "{fmt:?} {stream}");
+    }
+    let full = json!({"stop_reason":"model_context_window_exceeded",
+        "content":[{"type":"text","text":"partial"}],"usage":tokens});
+    let cut = invoke(Messages, false, full.to_string()).await.unwrap();
+    assert_eq!(cut.stop_reason, ModelOutputStopReason::MaxTokens);
+    let failed = invoke(Chat, false, "{}").await.unwrap_err();
+    assert!(failed.billed_usage.is_none());
+}
+
+#[tokio::test]
 async fn invalid_tool_arguments_never_become_an_executable_empty_object() {
     for args in [
         json!("{"),
@@ -510,6 +611,35 @@ async fn multiline_sse_and_trailing_usage_preserve_cached_totals() {
 }
 
 #[tokio::test]
+async fn openrouter_repeats_an_empty_choice_next_to_the_usage() {
+    let last = |choice: Value| {
+        sse(&[
+            json!({"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}]}),
+            json!({"choices":[choice],"usage":{"prompt_tokens":10,"completion_tokens":5}}),
+        ]) + "data: [DONE]\n\n"
+    };
+    for finish in [json!("stop"), json!(null)] {
+        let choice = json!({"index":0,"delta":{"role":"assistant","content":""},
+            "finish_reason":finish,"native_finish_reason":finish});
+        let resp = invoke(Chat, true, last(choice)).await.unwrap();
+        assert_stop(&resp, ModelOutputStopReason::EndTurn);
+        assert_eq!(resp.text, "ok");
+        assert_eq!(resp.usage.input_tokens_total, 10);
+        assert_eq!(resp.usage.output_tokens_total, 5);
+    }
+    for choice in [
+        json!({"index":0,"delta":{"content":"more"},"finish_reason":null}),
+        json!({"index":0,"delta":{"reasoning":"more"},"finish_reason":"stop"}),
+        json!({"index":0,"delta":{"tool_calls":[{"index":0}]},"finish_reason":"stop"}),
+        json!({"index":0,"delta":{"content":""},"finish_reason":"length"}),
+    ] {
+        let error = invoke(Chat, true, last(choice.clone())).await.unwrap_err();
+        assert!(error.message.contains("after finish_reason"), "{choice}");
+    }
+}
+
+#[tokio::test]
 async fn requests_preserve_instructions_policy_and_per_route_options() {
     use ModelApiVariant::{Default as Direct, Openrouter};
     for (fmt, variant) in [
@@ -534,6 +664,7 @@ async fn requests_preserve_instructions_policy_and_per_route_options() {
         req.api_variant = variant;
         req.options.conversation_key = Some("stable".to_owned());
         req.options.cache_retention = CacheRetention::Long;
+        req.options.context_window_tokens = Some(32768);
         req.options.variant=json!({
             "model":"override", "messages":[], "input":[], "instructions":"override",
             "system":"override", "stream":true, "store":true, "tools":[{}], "think":false,
@@ -577,7 +708,7 @@ async fn requests_preserve_instructions_policy_and_per_route_options() {
                 } else {
                     assert_eq!(
                         sent["options"],
-                        json!({"num_predict":23,"temperature":0.2,"top_k":4})
+                        json!({"num_predict":23,"num_ctx":32768,"temperature":0.2,"top_k":4})
                     );
                     assert_eq!(sent["think"], true);
                 }
@@ -648,6 +779,49 @@ async fn discovery_preserves_routable_ids_and_checked_token_limits() {
 }
 
 #[tokio::test]
+async fn discovery_reads_what_anthropic_and_ollama_publish() {
+    for (format, reply, limits, tools, reasoning) in [
+        (
+            Messages,
+            json!({"data":[{"type":"model","id":"small","max_input_tokens":200000,"max_tokens":64000,
+                "capabilities":{"effort":{"supported":false},"thinking":{"supported":true}}}]}),
+            (Some(200_000), Some(64_000)),
+            true,
+            false,
+        ),
+        (
+            Ollama,
+            json!({"models":[{"name":"small","capabilities":["completion","thinking"]}]}),
+            (None, None),
+            false,
+            true,
+        ),
+        (
+            Ollama,
+            json!({"models":[{"name":"small"}]}),
+            (None, None),
+            true,
+            true,
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+            .mount(&server)
+            .await;
+        let models = provider()
+            .list_models(format, &server.uri(), None)
+            .await
+            .unwrap();
+        let model = &models[0];
+        let found = (model.context_window_tokens, model.max_output_tokens);
+        assert_eq!(found, limits);
+        assert_eq!(model.supports_tools, tools);
+        assert_eq!(model.supports_reasoning, reasoning);
+    }
+}
+
+#[tokio::test]
 async fn streamed_tool_between_text_blocks_preserves_preview_order() {
     let events = sse(&[
         json!({"type":"message_start","message":{}}),
@@ -706,6 +880,67 @@ async fn premature_tool_data_and_named_sse_errors_are_terminal() {
         json!({"type":"response.completed","response":{"status":"completed"}}),
     ]);
     assert!(invoke(Responses, true, incomplete).await.is_err());
+}
+
+#[tokio::test]
+async fn an_overload_inside_a_stream_is_transient_like_its_http_status() {
+    for (kind, transient) in [("overloaded_error", true), ("api_error", false)] {
+        let event = json!({"type":"error","error":{"type":kind,"message":"Overloaded"}});
+        let body = format!("event: error\ndata: {event}\n\n");
+        let error = invoke(Messages, true, body).await.unwrap_err();
+        assert_eq!(error.transient, transient);
+    }
+}
+
+#[test]
+fn only_openai_hosts_get_the_new_chat_output_limit_field() {
+    for (base, field, other) in [
+        (
+            "https://api.openai.com/v1",
+            "max_completion_tokens",
+            "max_tokens",
+        ),
+        (
+            "https://eu.api.openai.com/v1",
+            "max_completion_tokens",
+            "max_tokens",
+        ),
+        (
+            "https://example.openai.azure.com/openai/v1",
+            "max_completion_tokens",
+            "max_tokens",
+        ),
+        (
+            "http://127.0.0.1:8080/v1",
+            "max_tokens",
+            "max_completion_tokens",
+        ),
+        (
+            "https://api.openai.com.example/v1",
+            "max_tokens",
+            "max_completion_tokens",
+        ),
+        (
+            "https://notapi.openai.com/v1",
+            "max_tokens",
+            "max_completion_tokens",
+        ),
+    ] {
+        let connection = ModelConnection {
+            api_format: Chat,
+            api_variant: ModelApiVariant::Default,
+            base_url: base.into(),
+            endpoint_path: None,
+            auth: None,
+            headers: vec![],
+            transport: Default::default(),
+        };
+        let mut req = connection.request("test-model".into(), "question".into());
+        req.max_output_tokens = Some(23);
+        let body = chat_body(&req);
+        assert_eq!(body[field], 23, "{base}");
+        assert!(body.get(other).is_none(), "{base}");
+    }
 }
 
 #[tokio::test]
@@ -893,11 +1128,15 @@ async fn fallback_keys_are_single_use_per_attempt_and_shared_with_discovery() {
 
 #[tokio::test]
 async fn upstream_rejection_only_rotates_credentials_for_explicit_credential_statuses() {
-    for status in [400, 401, 402, 403, 404, 429, 500] {
+    for status in [400, 401, 402, 403, 404, 429, 500, 529] {
         let server = MockServer::start().await;
         let expected = if (401..=403).contains(&status) { 2 } else { 1 };
         Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(status).set_body_string("reflected first-secret"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .insert_header("Retry-After", "7")
+                    .set_body_string("reflected first-secret"),
+            )
             .expect(expected)
             .mount(&server)
             .await;
@@ -905,7 +1144,8 @@ async fn upstream_rejection_only_rotates_credentials_for_explicit_credential_sta
             .invoke(connection(&server).request("test-model".into(), "question".into()))
             .await
             .unwrap_err();
-        assert_eq!(error.transient, matches!(status, 429 | 500));
+        assert_eq!(error.transient, matches!(status, 429 | 500 | 529));
+        assert_eq!(error.retry_after_seconds, error.transient.then_some(7));
         assert!(!error.message.contains("first-secret"));
     }
 }

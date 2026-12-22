@@ -71,7 +71,10 @@ pub const COBORDUM_MCP_SERVER_TOOLS: &[(&str, &str)] = &[
     ("secrets_list", "List secrets metadata"),
     ("secrets_get", "Get secret metadata"),
     ("secrets_create", "Create an encrypted secret"),
-    ("secrets_update", "Update secret metadata"),
+    (
+        "secrets_update",
+        "Replace the value of a secret with a new version",
+    ),
     ("secrets_delete", "Delete a secret"),
     // Skills (3)
     ("skills_list", "List skills"),

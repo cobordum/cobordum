@@ -1,0 +1,42 @@
+# Public fixture for the disposable e2e network. Never deploy these values.
+[access]
+cookie_mode = 'danger-insecure'
+
+[bootstrap]
+admin_email = 'admin@example.test'
+password_plain = 'E2e-local-only-1'
+bootstrap_dir = '/app/bootstrap'
+
+[cluster]
+node_id = 1
+nodes = ["1 localhost:8100 localhost:8200"]
+secret_raft = "SuperSecureSecret1337"
+secret_api = "SuperSecureSecret1337"
+
+[email]
+rauthy_admin_email = 'admin@example.test'
+
+[encryption]
+keys = ['bVCyTsGaggVy5yqQ/UzluN29DZW41M3hTSkx6Y3NtZmRuQkR2TnJxUTYzcjQ=']
+key_active = 'bVCyTsGaggVy5yqQ'
+
+[ephemeral_clients]
+enable = true
+allowed_flows = ['authorization_code', 'refresh_token']
+allowed_resources = ['http://172.30.77.20:9000/mcp']
+danger_allow_private_addresses = true
+
+[http_client]
+danger_unencrypted = true
+
+[pow]
+difficulty = 10
+
+[server]
+scheme = 'http'
+pub_url = '172.30.77.10:8080'
+http_workers = 1
+
+[webauthn]
+rp_id = 'localhost'
+rp_origin = 'http://localhost:8080'

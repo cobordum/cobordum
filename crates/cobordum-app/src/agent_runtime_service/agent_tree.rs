@@ -230,6 +230,7 @@ impl AgentRuntimeService {
         ids.push(target.id);
         ids.sort_by_key(|id| id.encode());
         let mut archived = BTreeMap::new();
+        let mut paused = BTreeSet::new();
         for id in ids {
             let prior = tx
                 .lock(KIND_AGENT, &id.encode())
@@ -262,6 +263,9 @@ impl AgentRuntimeService {
                 }
             }
             if record.state != AgentState::Archived {
+                if record.activity_state == AgentActivityState::WaitingOnInteraction {
+                    paused.insert(id);
+                }
                 record.state = AgentState::Archived;
                 record.activity_state = AgentActivityState::Archived;
                 record.archived_at = Some(now);
@@ -324,9 +328,10 @@ impl AgentRuntimeService {
         let mut root = archived
             .remove(&target.id)
             .ok_or_else(|| DomainError::internal("missing archived root"))?;
-        self.stop_turn(&mut root).await?;
-        for agent in archived.values_mut() {
-            self.stop_turn(agent).await?;
+        self.stop_archived_turn(&mut root, paused.contains(&target.id))
+            .await?;
+        for (id, agent) in &mut archived {
+            self.stop_archived_turn(agent, paused.contains(id)).await?;
         }
         Ok(Some((root, descendants)))
     }

@@ -149,7 +149,7 @@ impl AgentRuntimeService {
             ));
         }
         let input_lock = self.get_input_lock(agent_id).await;
-        let (input, inserted, paused) = {
+        let (mut input, inserted, paused) = {
             let _guard = input_lock.lock().await;
             let agent = self.get_agent_internal(agent_id).await?;
             let input = self.content_input(
@@ -184,7 +184,20 @@ impl AgentRuntimeService {
             if execute_synchronously {
                 if let Some(head) = self.next_runnable_input(agent_id).await? {
                     if head.id == input.id {
-                        summary = Some(self.run_inline_turn(agent_id, input.clone()).await?);
+                        summary = self.try_inline_turn(agent_id, input.clone()).await?;
+                        if summary.is_none() {
+                            // The message is saved and runs after the current
+                            // turn. An error would make the client send it twice.
+                            self.dispatch_async(input.clone()).await;
+                            if let Some(row) = self
+                                .deps
+                                .resources
+                                .get(KIND_AGENT_INPUT, &input.id.encode())
+                                .await?
+                            {
+                                input = configuration::decode(&row)?;
+                            }
+                        }
                     } else {
                         self.dispatch_async(head).await;
                     }
@@ -238,13 +251,12 @@ impl AgentRuntimeService {
                 .await?;
             let response = self.stage_canceled_continuation(&mut *tx, &events).await?;
             let input: AgentInputRecord = configuration::decode(&row)?;
-            self.commit_events(tx, &events).await?;
-            self.publish_cancellation_updates(&agent, cancellations)
-                .await?;
+            let updates = self.cancellation_updates(&agent, &cancellations)?;
+            self.commit_tool_changes(tx, &events, &updates).await?;
             (agent, input, response)
         };
         if let Some(response) = response {
-            self.dispatch_async(response).await;
+            self.resume(response).await;
         } else if agent.activity_state == AgentActivityState::Idle {
             self.dispatch_async(input.clone()).await;
         }
@@ -613,13 +625,10 @@ impl AgentRuntimeService {
             return Ok((saved, false));
         }
         let response = self.stage_canceled_continuation(&mut *tx, &events).await?;
-        self.commit_events(tx, &events).await?;
-        if !cancellations.is_empty() {
-            self.publish_cancellation_updates(agent, cancellations)
-                .await?;
-        }
+        let updates = self.cancellation_updates(agent, &cancellations)?;
+        self.commit_tool_changes(tx, &events, &updates).await?;
         if let Some(response) = response {
-            self.dispatch_async(response).await;
+            self.resume(response).await;
         }
         Ok((saved, inserted))
     }
@@ -642,6 +651,8 @@ impl AgentRuntimeService {
 }
 
 impl AgentRuntimeService {
+    /// Returns `None` if a guardrail denied the input. It is consumed and
+    /// audited, and the caller decides whether the turn can continue.
     pub(super) async fn admit_input(
         &self,
         agent: &mut AgentRecord,
@@ -649,7 +660,7 @@ impl AgentRuntimeService {
         owner: turn_lease::TurnOwner,
         is_opening_event: bool,
         triggered_guardrails: &mut Vec<String>,
-    ) -> DomainResult<(AgentInputRecord, i64)> {
+    ) -> DomainResult<Option<(AgentInputRecord, i64)>> {
         let turn_lease::TurnInput {
             record: opening_input,
             tx,
@@ -731,12 +742,10 @@ impl AgentRuntimeService {
                     Some(agent.id.encode()),
                     AuditOutcome::Denied,
                     Some("contract_broker"),
-                    serde_json::json!({"violations": violations}),
+                    serde_json::json!({"input_id": opening_input.id, "violations": violations}),
                 )
                 .await;
-            return Err(DomainError::contract_violation(
-                "inbound message blocked by guardrail policy",
-            ));
+            return Ok(None);
         }
         let mut open_ev = AgentEvent {
             id: PublicId::new(IdKind::AgentEvent),
@@ -768,7 +777,7 @@ impl AgentRuntimeService {
         self.commit_events(tx, std::slice::from_ref(&open_ev))
             .await?;
         observe();
-        Ok((opening_input, open_ev.sequence))
+        Ok(Some((opening_input, open_ev.sequence)))
     }
 
     /// Steering joins the current turn at the next model boundary, only
@@ -808,9 +817,12 @@ impl AgentRuntimeService {
                 .await
             {
                 Ok((_, snapshot)) => {
-                    self.admit_input(agent, snapshot, owner, false, triggered)
-                        .await?;
-                    admitted = true;
+                    // A denied message must not end the turn it tried to
+                    // join. The model never sees it.
+                    admitted |= self
+                        .admit_input(agent, snapshot, owner, false, triggered)
+                        .await?
+                        .is_some();
                 }
                 Err(error) if error.code == ErrorCode::StateTransitionConflict => {}
                 Err(error) => return Err(error),

@@ -3,8 +3,11 @@
 use super::*;
 use cobordum_app::platform_service::{KIND_INTEGRATION, KIND_INTEGRATION_SUB};
 use cobordum_domain::agent_config::ConfigSourceFormat;
+use cobordum_domain::error::DomainResult;
 use cobordum_domain::sandbox_contract::TaintLevel;
+use cobordum_domain::secret::{EncryptedSecretEnvelope, SecretEnvelopeAad};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use tokio::time::{Duration, sleep, timeout};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -91,7 +94,11 @@ impl Fixture {
     }
     async fn integration(&self, kind: &str, settings: Value) -> String {
         let created = self
-            .post("integrations", json!({"name":"fixture","kind":kind}), 201)
+            .post(
+                "integrations",
+                json!({"name":format!("f{:.24}", Uuid::new_v4().simple().to_string()),"kind":kind}),
+                201,
+            )
             .await;
         let id = created["integration"]["id"].as_str().unwrap();
         self.post(
@@ -106,7 +113,10 @@ impl Fixture {
         self.post(&format!("integrations/{id}/subscriptions"),json!({"agent_id":agent,"event_kinds":["message"],"conversation_kind":"channel","conversation_key":"C100"}),status).await
     }
     async fn slack(&self, id: &str, team: &str) -> usize {
-        let body=json!({"team_id":team,"event_id":id,"event":{"type":"message","channel":"C100","text":"fixture"}}).to_string();
+        self.slack_event(json!({"team_id":team,"event_id":id,"event":{"type":"message","channel":"C100","text":"fixture"}})).await
+    }
+    async fn slack_event(&self, body: Value) -> usize {
+        let body = body.to_string();
         let ts = self.app.deps.clock.now().timestamp();
         let mut mac = HmacSha256::new_from_slice(b"test-key").unwrap();
         mac.update(format!("v0:{ts}:{body}").as_bytes());
@@ -135,6 +145,206 @@ impl Fixture {
             .list(KIND_AGENT_INPUT, Some(&self.org), None, Some(agent), false)
             .await
             .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn one_slack_message_starts_one_turn() {
+    let f = Fixture::new().await;
+    let itg = f.integration("slack_thread", json!({})).await;
+    f.attach(&itg, &f.agent, 201).await;
+    let send = async |id: &str, event: Value| {
+        let mut full = json!({"channel":"C100","type":"message","text":"deploy","user":"U1"});
+        full.as_object_mut()
+            .unwrap()
+            .extend(event.as_object().unwrap().clone());
+        f.slack_event(json!({"team_id":"T1","api_app_id":"A1","event_id":id,"event":full}))
+            .await
+    };
+    // One mention arrives as two events with different IDs.
+    assert_eq!(
+        send("E1", json!({"type":"app_mention","ts":"1.1"})).await,
+        1
+    );
+    assert_eq!(send("E2", json!({"ts":"1.1"})).await, 0);
+    for (id, ignored) in [
+        (
+            "E3",
+            json!({"ts":"1.2","subtype":"message_changed","text":null}),
+        ),
+        ("E4", json!({"ts":"1.3","subtype":"message_deleted"})),
+        ("E5", json!({"ts":"1.4","subtype":"channel_join"})),
+        ("E6", json!({"ts":"1.5","text":" "})),
+        ("E7", json!({"ts":"1.6","bot_id":"B1","app_id":"A1"})),
+        (
+            "E8",
+            json!({"ts":"1.7","bot_id":"B1","bot_profile":{"app_id":"A1"}}),
+        ),
+    ] {
+        assert_eq!(send(id, ignored).await, 0, "{id}");
+    }
+    for (id, accepted) in [
+        ("E9", json!({"ts":"1.8"})),
+        ("E10", json!({"ts":"1.9","subtype":"thread_broadcast"})),
+        (
+            "E11",
+            json!({"ts":"2.0","subtype":"bot_message","bot_id":"B2","app_id":"A2"}),
+        ),
+    ] {
+        assert_eq!(send(id, accepted).await, 1, "{id}");
+    }
+    assert_eq!(f.inputs(&f.agent).await.len(), 4);
+}
+
+#[tokio::test]
+async fn only_new_github_content_starts_a_turn() {
+    let f = Fixture::new().await;
+    let created = f
+        .post(
+            "integrations",
+            json!({"name":"hub","kind":"github_pr"}),
+            201,
+        )
+        .await;
+    let prefix = format!("integrations/{}", created["id"].as_str().unwrap());
+    let credentials = json!({"app_id":"98765","private_key":"unused","webhook_secret":"test-key"});
+    f.post(
+        &format!("{prefix}/setup"),
+        json!({"credentials":credentials}),
+        200,
+    )
+    .await;
+    let settings = json!({"settings":{"app_slug":"pay-bot"}});
+    f.post(&format!("{prefix}/setup"), settings, 200).await;
+    let subscription = json!({
+        "agent_id":f.agent,"event_kinds":["discussion_comment","review_comment","commit"],
+        "conversation_kind":"repository","conversation_key":"acme/pay"
+    });
+    f.post(&format!("{prefix}/subscriptions"), subscription, 201)
+        .await;
+    let comment = |action: &str, app: Value| {
+        json!({"action":action,"issue":{"number":7},
+            "comment":{"body":"please check","performed_via_github_app":app}})
+    };
+    let review = |login: &str| {
+        json!({"action":"created","pull_request":{"number":7},
+            "comment":{"body":"see here","user":{"login":login,"type":"Bot"}}})
+    };
+    let pull = |action: &str| json!({"action":action,"pull_request":{"number":7,"title":"Pay"}});
+    for (index, (event, mut body, expected)) in [
+        ("issue_comment", comment("created", Value::Null), 1),
+        ("issue_comment", comment("edited", Value::Null), 0),
+        ("issue_comment", comment("deleted", Value::Null), 0),
+        ("issue_comment", comment("created", json!({"id":98765})), 0),
+        ("issue_comment", comment("created", json!({"id":5})), 1),
+        (
+            "pull_request_review_comment",
+            comment("deleted", Value::Null),
+            0,
+        ),
+        ("pull_request_review_comment", review("pay-bot[bot]"), 0),
+        ("pull_request_review_comment", review("lint-bot[bot]"), 1),
+        ("pull_request", pull("opened"), 1),
+        ("pull_request", pull("synchronize"), 1),
+        ("pull_request", pull("labeled"), 0),
+        ("push", json!({"head_commit":{"message":"fix"}}), 1),
+        ("push", json!({"deleted":true,"head_commit":null}), 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        body["repository"] = json!({"id":42,"full_name":"acme/pay"});
+        let raw = body.to_string();
+        let mut mac = HmacSha256::new_from_slice(b"test-key").unwrap();
+        mac.update(raw.as_bytes());
+        let signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+        let request = f
+            .client
+            .post(format!("{}/api/integrations/github/events", f.base))
+            .header("x-github-delivery", format!("delivery-{index}"))
+            .header("x-github-event", event)
+            .header("x-hub-signature-256", signature)
+            .body(raw);
+        let response = request.send().await.unwrap().error_for_status().unwrap();
+        let result: Value = response.json().await.unwrap();
+        assert_eq!(result["dispatched"], expected, "{event} {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_button_in_a_slack_thread_reaches_the_agent_of_that_thread() {
+    let f = Fixture::new().await;
+    let itg = f.integration("slack_thread", json!({})).await;
+    let thread = json!({"channel_id":"C1","thread_ts":"1700000000.000100"});
+    f.post(
+        &format!("integrations/{itg}/subscriptions"),
+        json!({"agent_id":f.agent,"conversation":thread}),
+        201,
+    )
+    .await;
+    for (index, (place, expected)) in [
+        (
+            json!({"message":{"ts":"1700000001.1","thread_ts":"1700000000.000100"}}),
+            1,
+        ),
+        (json!({"container":{"thread_ts":"1700000000.000100"}}), 1),
+        (json!({"message":{"ts":"1700000000.000100"}}), 1),
+        (json!({"message":{"ts":"1700000002.1"}}), 0),
+        (
+            json!({"message":{"ts":"1700000000.000100"},"actions":[{"action_id":"env",
+                "selected_option":{"text":{"type":"plain_text","text":"Production"},"value":"prod"}}]}),
+            1,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut body = json!({"channel":{"id":"C1"},"trigger_id":format!("T{index}"),
+            "actions":[{"action_id":"retry","value":"retry build"}]});
+        body.as_object_mut()
+            .unwrap()
+            .extend(place.as_object().unwrap().clone());
+        let raw = body.to_string();
+        let ts = f.app.deps.clock.now().timestamp();
+        let mut mac = HmacSha256::new_from_slice(b"test-key").unwrap();
+        mac.update(format!("v0:{ts}:{raw}").as_bytes());
+        let request = f
+            .client
+            .post(format!("{}/api/integrations/slack/actions", f.base))
+            .header("content-type", "application/json")
+            .header("x-slack-request-timestamp", ts)
+            .header(
+                "x-slack-signature",
+                format!("v0={}", hex::encode(mac.finalize().into_bytes())),
+            )
+            .body(raw);
+        let response = request.send().await.unwrap().error_for_status().unwrap();
+        let result: Value = response.json().await.unwrap();
+        assert_eq!(result["dispatched"], expected, "{body}");
+    }
+    let inputs = f.inputs(&f.agent).await;
+    for text in [
+        "[Slack action retry]: retry build",
+        "[Slack action env]: prod",
+    ] {
+        let found = |row: &StoredResource| row.payload.to_string().contains(text);
+        assert!(inputs.iter().any(found), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn canceling_the_backlog_keeps_an_answer_to_a_paused_turn() {
+    let f = Fixture::new().await;
+    let itg = f.integration("slack_thread", json!({})).await;
+    f.attach(&itg, &f.agent, 201).await;
+    assert_eq!(f.slack("E1", "T1").await, 1);
+    let resources = &f.app.deps.resources;
+    let mut row = f.inputs(&f.agent).await.pop().unwrap();
+    for (kind, status) in [("interaction_response", 409), ("content", 200)] {
+        row.payload["input_kind"] = json!(kind);
+        resources.upsert(row.clone()).await.unwrap();
+        let path = format!("agents/{}/inputs/{}/cancel", f.agent, row.id);
+        f.post(&path, json!({}), status).await;
     }
 }
 
@@ -322,6 +532,35 @@ async fn exporter_rejects_missing_credentials_and_preserves_endpoint_settings() 
     assert_eq!(created["secret_headers"], json!({}));
 }
 
+/// Earlier versions saved header values that no request can carry.
+#[tokio::test]
+async fn a_saved_exporter_that_breaks_a_newer_rule_can_be_corrected() {
+    let f = Fixture::new().await;
+    let created = f
+        .post(
+            "otel-exporters",
+            json!({"endpoint":f.base,"headers":{"x-team":"design"}}),
+            201,
+        )
+        .await;
+    let id = created["id"].as_str().unwrap();
+    let resources = &f.app.deps.resources;
+    let mut tx = resources.begin_resource_write().await.unwrap();
+    let prior = tx.lock("otel_exporter", id).await.unwrap().unwrap();
+    let mut old = prior.clone();
+    old.payload["headers"]["x-team"] = json!("diseño");
+    tx.replace(&prior, &old).await.unwrap();
+    tx.commit().await.unwrap();
+    let path = f.url(&format!("otel-exporters/{id}"));
+    let edit = async |change: Value| {
+        let edit = f.client.patch(&path).bearer_auth(&f.token).json(&change);
+        edit.send().await.unwrap().status()
+    };
+    assert_eq!(edit(json!({"name":"unchanged header"})).await, 400);
+    let correction = json!({"enabled":false,"headers":{"x-team":"design"}});
+    assert_eq!(edit(correction).await, 200);
+}
+
 #[tokio::test]
 async fn webhook_scope_and_duplicate_selection_are_enforced() {
     let f = Fixture::new().await;
@@ -344,6 +583,60 @@ async fn webhook_scope_and_duplicate_selection_are_enforced() {
     f.post("event-webhooks", request, 201).await;
     assert_eq!(edit(true).await.unwrap().status(), 409);
     f.post("event-webhooks",json!({"scope_type":"project","agent_id":f.agent,"url":f.base,"event_types":["agent_input"]}),400).await;
+}
+
+/// Agents of a deleted profile keep running, so its webhook still delivers.
+#[tokio::test]
+async fn a_webhook_can_be_changed_after_its_profile_was_deleted() {
+    let f = Fixture::new().await;
+    let post = async |path: String, body: Value| -> Value {
+        let url = format!("{}/{path}", f.org_url());
+        let sent = f.client.post(url).bearer_auth(&f.token).json(&body).send();
+        let response = sent.await.unwrap().error_for_status().unwrap();
+        response.json().await.unwrap()
+    };
+    let secret = json!({"name":"signing","kind":"generic","owner_kind":"org","payload":{"value":"local-only"}});
+    let secret = post("secrets".into(), secret).await["secret"]["id"].clone();
+    let grants = format!("secrets/{}/grants", secret.as_str().unwrap());
+    let grant = post(grants.clone(), json!({"target_project_id":f.project})).await;
+    let agent = f.app.deps.resources.get("agent", &f.agent).await;
+    let config = agent.unwrap().unwrap().payload["current_config_id"].clone();
+    let profile = f
+        .post(
+            "agent-profiles",
+            json!({"name":"temporary","config":config}),
+            201,
+        )
+        .await;
+    let profile = profile["id"].as_str().unwrap();
+    let hook = f
+        .post("event-webhooks", json!({"scope":{"type":"profile","agent_profile_id":profile},"url":f.base,"event_types":["agent_input"],"signing_secret_id":secret}), 201)
+        .await;
+    let delete = |path: String| f.client.delete(path).bearer_auth(&f.token).send();
+    let deleted = delete(f.url(&format!("agent-profiles/{profile}"))).await;
+    assert!(deleted.unwrap().status().is_success());
+    let path = f.url(&format!("event-webhooks/{}", hook["id"].as_str().unwrap()));
+    let edit = async |change: Value| {
+        let edit = f.client.patch(&path).bearer_auth(&f.token).json(&change);
+        edit.send().await.unwrap().status()
+    };
+    for change in [
+        json!({"url":format!("{}/moved", f.base)}),
+        json!({"enabled":false}),
+        json!({"enabled":true}),
+    ] {
+        assert_eq!(edit(change.clone()).await, 200, "{change}");
+    }
+    // Without its secret grant the webhook can still be switched off, but not on.
+    let deleted = delete(format!(
+        "{}/{grants}/{}",
+        f.org_url(),
+        grant["id"].as_str().unwrap()
+    ))
+    .await;
+    assert!(deleted.unwrap().status().is_success());
+    assert_eq!(edit(json!({"enabled":false})).await, 200);
+    assert_eq!(edit(json!({"enabled":true})).await, 404);
 }
 
 impl Fixture {
@@ -794,7 +1087,7 @@ async fn github_authenticates_repository_discovery_and_filters_inbound_installat
         (101, 42, 7, 0),
     ] {
         let body=json!({"installation":{"id":installation},"repository":{"id":repo,"full_name":"local/fixture"},
-            "pull_request":{"number":number,"title":"hello"}}).to_string();
+            "action":"opened","pull_request":{"number":number,"title":"hello"}}).to_string();
         let mut mac = HmacSha256::new_from_slice(b"local-signing").unwrap();
         mac.update(body.as_bytes());
         let sig = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
@@ -841,14 +1134,9 @@ async fn discord_validates_signed_application_and_routes_only_the_selected_chann
         201,
     )
     .await;
-    for (application, channel, status, expected) in [
-        ("13", "321", 401, 0),
-        ("12", "322", 200, 0),
-        ("12", "321", 200, 1),
-        ("12", "321", 200, 1),
-    ] {
+    let send = async |body: Value, status: u16| {
         let ts = f.app.deps.clock.now().timestamp().to_string();
-        let body=json!({"application_id":application,"channel_id":channel,"id":"1","type":2,"data":{"name":"ping"}}).to_string();
+        let body = body.to_string();
         let sig = hex::encode(key.sign(format!("{ts}{body}").as_bytes()).to_bytes());
         let res = f
             .client
@@ -863,7 +1151,46 @@ async fn discord_validates_signed_application_and_routes_only_the_selected_chann
             .await
             .unwrap();
         assert_eq!(res.status(), status);
+    };
+    for (application, channel, status, expected) in [
+        ("13", "321", 401, 0),
+        ("12", "322", 200, 0),
+        ("12", "321", 200, 1),
+        ("12", "321", 200, 1),
+    ] {
+        let body = json!({"application_id":application,"channel_id":channel,"id":"1","type":2,"data":{"name":"ping"}});
+        send(body, status).await;
         assert_eq!(f.inputs(&f.agent).await.len(), expected);
+    }
+    // A completion request comes before the user submits anything.
+    let body = json!({"application_id":"12","channel_id":"321","id":"2","type":4,
+        "data":{"name":"deploy","options":[{"name":"env","value":"pr","focused":true}]}});
+    send(body, 200).await;
+    assert_eq!(f.inputs(&f.agent).await.len(), 1);
+    // The agent sees the command, every option and the button.
+    for (index, (kind, data, text)) in [
+        (2, json!({"name":"review","options":[{"name":"pr","type":4,"value":42}]}), "review pr=42"),
+        (2, json!({"name":"deploy","options":[{"name":"env","value":"prod"},{"name":"dry","value":true}]}), "deploy env=prod dry=true"),
+        (2, json!({"name":"ask","options":[{"name":"question","options":[{"name":"text","value":"why?"}]}]}), "ask question text=why?"),
+        (2, json!({"name":"Fix this","type":3,"target_id":"55","resolved":{"messages":{"55":{"content":"Login fails"}}}}), "Fix this message=55: Login fails"),
+        (2, json!({"name":"Greet","type":2,"target_id":"77"}), "Greet user=77"),
+        (3, json!({"custom_id":"abort","component_type":2}), "abort"),
+        (3, json!({"custom_id":"env","values":["prod","eu"]}), "env=prod,eu"),
+        (5, json!({"custom_id":"form","components":[{"components":[{"custom_id":"name","value":"Ada"}]}]}), "form name=Ada"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let body = json!({"application_id":"12","channel_id":"321","id":format!("i{index}"),
+            "type":kind,"data":data,"message":{"content":"Next step?"}});
+        send(body, 200).await;
+        let inputs = f.inputs(&f.agent).await;
+        assert_eq!(inputs.len(), index + 2, "{text}");
+        let expected = format!("[Discord 321]: {text}\"");
+        assert!(
+            inputs.iter().any(|row| row.payload.to_string().contains(&expected)),
+            "{expected}"
+        );
     }
 }
 
@@ -1097,6 +1424,64 @@ async fn invalid_manual_settings_never_advance_the_revision_or_store_a_secret() 
 }
 
 #[tokio::test]
+async fn ordinary_access_token_lists_user_repositories_across_short_pages() {
+    use wiremock::matchers::{header, query_param};
+    let f = Fixture::new().await;
+    let server = MockServer::start().await;
+    let page = |number: &str| {
+        Mock::given(method("GET"))
+            .and(path("/user/repos"))
+            .and(query_param("page", number))
+            .and(header("authorization", "Bearer personal"))
+    };
+    page("1")
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("link", "<http://forge/user/repos?page=2>; rel=\"next\"")
+                .set_body_json(json!([{"id":1,"name":"one","full_name":"ada/one"}])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    page("2")
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("link", "<http://forge/user/repos?page=1>; rel=\"prev\"")
+                .set_body_json(json!([{"id":2,"name":"two","full_name":"ada/two"}])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let row = f
+        .post(
+            "integrations",
+            json!({"name":"forge","kind":"github_pr"}),
+            201,
+        )
+        .await;
+    let prefix = format!("integrations/{}", row["id"].as_str().unwrap());
+    f.post(
+        &format!("{prefix}/setup"),
+        json!({"credentials":{"access_token":"personal"},"settings":{"api_base_url":server.uri()}}),
+        200,
+    )
+    .await;
+    let url = f.url(&format!("{prefix}/github-repositories"));
+    let get = |url: String| f.client.get(url).bearer_auth(&f.token).send();
+    let first: Value = get(url.clone()).await.unwrap().json().await.unwrap();
+    assert_eq!(first["data"], json!([{"id":1,"name":"one"}]), "{first}");
+    let next = first["next_cursor"].as_str().unwrap();
+    let second: Value = get(format!("{url}?cursor={next}"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(second["data"], json!([{"id":2,"name":"two"}]));
+    assert_eq!(second["next_cursor"], Value::Null);
+}
+
+#[tokio::test]
 async fn repository_cursor_is_scoped_to_the_integration_and_setup_revision() {
     let f = Fixture::new().await;
     let integration = f
@@ -1319,10 +1704,17 @@ async fn lost_mcp_callback_claim_rolls_back_both_secret_rows() {
     }
 }
 
-async fn trace_fixture(turns: u64) -> (Fixture, MockServer, MockServer, Value) {
+async fn trace_fixture(turns: u64, exports: u64) -> (Fixture, MockServer, MockServer, Value) {
+    trace_fixture_in(Fixture::new().await, turns, exports).await
+}
+
+async fn trace_fixture_in(
+    f: Fixture,
+    turns: u64,
+    exports: u64,
+) -> (Fixture, MockServer, MockServer, Value) {
     use cobordum_app::platform_service::KIND_MODEL_GRANT;
     use cobordum_ports::model_provider::{ModelApiFormat, ModelApiVariant};
-    let f = Fixture::new().await;
     let model = MockServer::start().await;
     let collector = MockServer::start().await;
     let chunk = json!({
@@ -1341,7 +1733,7 @@ async fn trace_fixture(turns: u64) -> (Fixture, MockServer, MockServer, Value) {
     Mock::given(method("POST"))
         .and(path("/sampled"))
         .respond_with(ResponseTemplate::new(200))
-        .expect(turns)
+        .expect(exports)
         .mount(&collector)
         .await;
     let ctx = f
@@ -1400,7 +1792,7 @@ async fn trace_fixture(turns: u64) -> (Fixture, MockServer, MockServer, Value) {
 
 #[tokio::test]
 async fn completed_turn_exports_the_same_trace_as_get_and_applies_sampling_once() {
-    let (f, _model, collector, exporter) = trace_fixture(1).await;
+    let (f, _model, collector, exporter) = trace_fixture(1, 1).await;
     let launched=f.post("agents",json!({
         "config_source":{"source_format":"json","source":{"instruction":"fixture","model":{"provider_config":"scripted","name":"demo"}}},
         "initial_input":{"content_blocks":[{"type":"text","text":"fixture-private-prompt"}]},
@@ -1456,3 +1848,120 @@ mod durable_webhook;
 
 #[path = "trace_context.rs"]
 mod trace_context;
+
+/// Count the credential decryptions that a request causes.
+struct CountingCrypto(Aes256GcmEnvelopeCrypto, std::sync::atomic::AtomicUsize);
+
+impl CountingCrypto {
+    fn take(&self) -> usize {
+        self.1.swap(0, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl cobordum_ports::crypto::SecretEnvelopePort for CountingCrypto {
+    fn active_key_id(&self) -> &str {
+        self.0.active_key_id()
+    }
+    fn encrypt_payload(
+        &self,
+        aad: &SecretEnvelopeAad,
+        payload: &BTreeMap<String, String>,
+    ) -> DomainResult<EncryptedSecretEnvelope> {
+        self.0.encrypt_payload(aad, payload)
+    }
+    fn decrypt_payload(
+        &self,
+        aad: &SecretEnvelopeAad,
+        envelope: &EncryptedSecretEnvelope,
+    ) -> DomainResult<BTreeMap<String, String>> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.decrypt_payload(aad, envelope)
+    }
+    fn rewrap_envelope(
+        &self,
+        aad: &SecretEnvelopeAad,
+        envelope: &EncryptedSecretEnvelope,
+    ) -> DomainResult<EncryptedSecretEnvelope> {
+        self.0.rewrap_envelope(aad, envelope)
+    }
+    fn seal_stateless_token(&self, purpose: &str, plaintext: &[u8]) -> DomainResult<String> {
+        self.0.seal_stateless_token(purpose, plaintext)
+    }
+    fn unseal_stateless_token(&self, purpose: &str, token: &str) -> DomainResult<Vec<u8>> {
+        self.0.unseal_stateless_token(purpose, token)
+    }
+}
+
+#[tokio::test]
+async fn unauthenticated_callbacks_cannot_decrypt_every_tenant_credential() {
+    let store = Arc::new(UnifiedSqlStore::connect("sqlite::memory:").await.unwrap());
+    let crypto = Arc::new(CountingCrypto(
+        Aes256GcmEnvelopeCrypto::dev_default().unwrap(),
+        Default::default(),
+    ));
+    let (addr, app) =
+        spawn_server_with(false, store, |deps| deps.secret_crypto = crypto.clone()).await;
+    let f = Fixture::at(addr, app).await;
+    let first = f.integration("slack_thread", json!({"team_id":"T1"})).await;
+    for team in ["T2", "T3", "T4"] {
+        f.integration("slack_thread", json!({"team_id":team})).await;
+    }
+    f.integration("github_pr", json!({"installation_id":"7"}))
+        .await;
+    f.attach(&first, &f.agent, 201).await;
+    crypto.take();
+
+    let now = f.app.deps.clock.now().timestamp();
+    let forged = format!("v0={}", "ab".repeat(32));
+    let send = async |path: &str, headers: &[(&str, String)]| {
+        let mut request = f
+            .client
+            .post(format!("{}/api/integrations/{path}", f.base))
+            .header("content-type", "application/json")
+            .body(json!({"team_id":"T1"}).to_string());
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        request.send().await.unwrap().status().as_u16()
+    };
+    let slack = |ts: i64, signature: &str| {
+        [
+            ("x-slack-request-timestamp", ts.to_string()),
+            ("x-slack-signature", signature.to_owned()),
+        ]
+    };
+    for headers in [
+        &[][..],
+        &slack(now, &forged)[..1],
+        &slack(now, "v0=ab"),
+        &slack(now - 301, &forged),
+        &slack(now + 400, &forged),
+        &slack(i64::MIN, &forged),
+    ] {
+        assert_eq!(send("slack/events", headers).await, 401, "{headers:?}");
+    }
+    assert_eq!(send("github/events", &[]).await, 401);
+    let short = [("x-hub-signature-256", "sha256=ab".to_owned())];
+    assert_eq!(send("github/events", &short).await, 401);
+    assert_eq!(crypto.take(), 0, "a malformed callback must not decrypt");
+
+    // The claimed team selects its own key, and other tenants stay untouched.
+    assert_eq!(f.slack("signed", "T1").await, 1);
+    assert_eq!(crypto.take(), 1);
+    // A signed callback for an unknown team is still acknowledged.
+    assert_eq!(f.slack("other", "T9").await, 0);
+    crypto.take();
+    // Forgeries exhaust the scan, but not the callbacks of a known team.
+    let mut limited = false;
+    for _ in 0..70 {
+        limited = send("slack/events", &slack(now, &forged)).await == 429;
+        if limited {
+            break;
+        }
+    }
+    assert!(limited, "the scan of other tenants must be limited");
+    crypto.take();
+    assert_eq!(send("slack/events", &slack(now, &forged)).await, 429);
+    assert_eq!(crypto.take(), 1);
+    assert_eq!(f.slack("later", "T1").await, 1);
+}

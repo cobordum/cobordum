@@ -33,7 +33,7 @@ pub fn builtin_tool_catalog() -> Vec<ToolCatalogEntry> {
     vec![
         entry(
             "run_command",
-            "Execute a shell command on an attached machine.",
+            "Execute a shell command on an attached machine. Its standard input stays open, so give commands their input files or redirect from /dev/null.",
             true,
             false,
             Capability::ShellExec,
@@ -159,7 +159,16 @@ pub fn builtin_tool_catalog() -> Vec<ToolCatalogEntry> {
             Capability::HumanInteraction,
             serde_json::json!({
                 "type": "object", "required": ["questions"],
-                "properties": {"questions": {"type": "array", "minItems": 1}}
+                "properties": {"questions": {"type": "array", "minItems": 1, "items": {
+                    "type": "object", "required": ["prompt"],
+                    "properties": {
+                        "prompt": {"type": "string"},
+                        "multiple": {"type": "boolean", "description": "Allow more than one choice."},
+                        "options": {"type": "array", "description": "Suggested answers. A free-text answer is always possible.", "items": {
+                            "type": "object", "required": ["label"], "properties": {"label": {"type": "string"}}
+                        }}
+                    }
+                }}}
             }),
         ),
         entry(
@@ -221,7 +230,12 @@ pub fn builtin_tool_catalog() -> Vec<ToolCatalogEntry> {
             true,
             Capability::MemoryRead,
             serde_json::json!({
-                "type": "object", "required": ["path", "args"], "properties": {"path": {"type": "string"}, "args": {"type": "array"}, "limit": {"type": "integer"}, "offset_line": {"type": "integer"}}
+                "type": "object", "required": ["path", "args"], "properties": {
+                    "path": {"type": "string", "description": "/memory, /memory/<store>, one file or directory in a store, /artifacts, or /artifacts/<id>."},
+                    "args": {"type": "array", "description": "The regex pattern. Add \"-i\" to ignore case."},
+                    "limit": {"type": "integer"},
+                    "offset_line": {"type": "integer", "description": "First line to search in every file."}
+                }
             }),
         ),
         entry(
@@ -415,6 +429,18 @@ pub fn builtin_tool(name: &str) -> Option<&'static ToolCatalogEntry> {
     builtin_tools().iter().find(|t| t.name == name)
 }
 
+/// A metric label for any tool name. The model chooses names and metric series
+/// are never freed, so only names from the catalog are used as they are.
+pub fn tool_metric_label(name: &str) -> &'static str {
+    if name.starts_with("mcp__") {
+        return "mcp";
+    }
+    if name.starts_with("int__") {
+        return "integration";
+    }
+    builtin_tool(name).map_or("other", |tool| tool.name)
+}
+
 /// Maps any tool name (built-in, MCP, integration, or custom) to its Dual-Sandbox Capability.
 pub fn capability_for_tool(name: &str) -> Capability {
     if name.starts_with("mcp__") {
@@ -433,6 +459,18 @@ pub fn capability_for_tool(name: &str) -> Capability {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metric_labels_come_only_from_the_catalog() {
+        for (name, label) in [
+            ("web_fetch", "web_fetch"),
+            ("mcp__server__any", "mcp"),
+            ("int__slack__read", "integration"),
+            ("t_8213", "other"),
+        ] {
+            assert_eq!(tool_metric_label(name), label);
+        }
+    }
 
     #[test]
     fn contains_all_33_builtin_tools() {

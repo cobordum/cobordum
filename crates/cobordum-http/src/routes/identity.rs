@@ -337,7 +337,14 @@ pub(super) async fn list_org_members(
         "name" | "-name" => page.take(
             &scope,
             members,
-            |m| (m.display_name.to_lowercase(), m.user_id.encode()),
+            // Older accounts can have names that are too long for a cursor.
+            |m| {
+                let name = m.display_name.to_lowercase();
+                (
+                    name.chars().take(128).collect::<String>(),
+                    m.user_id.encode(),
+                )
+            },
             sort.starts_with('-'),
         )?,
         "created_at" | "-created_at" => page.take(
@@ -768,11 +775,12 @@ pub(super) async fn get_actor(
 ) -> ApiResult<Json<Value>> {
     let oid = PublicId::parse(IdKind::Organization, &org_id)?;
     let pid = PublicId::parse(IdKind::Project, &project_id)?;
+    let actor_id = PublicId::parse(IdKind::Actor, &actor_id)?;
     app.auth_org.get_project(&ctx, oid, pid).await?;
     let rec = get_scoped_resource(
         &app,
         KIND_ACTOR,
-        &actor_id,
+        &actor_id.encode(),
         Some(&oid.encode()),
         Some(&pid.encode()),
         None,

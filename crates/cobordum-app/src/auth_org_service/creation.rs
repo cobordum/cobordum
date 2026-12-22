@@ -214,21 +214,16 @@ impl AuthOrgService {
         let project =
             insert_project(&mut *tx, org_id, ctx.principal_id, "Default", receipt, now).await?;
         stage_creation_budgets(&mut *tx, org_id, None, budgets, now).await?;
-        tx.commit().await?;
-        let _ = self
-            .audit
-            .record(
-                Some(org_id),
-                Some(project.id),
-                Some(ctx.principal_id),
-                AuditCategory::Rbac,
-                "org.created",
-                Some(org_id.encode()),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({"name": org.name}),
-            )
-            .await;
+        let entry = self.audit.succeeded(
+            Some(org_id),
+            Some(project.id),
+            Some(ctx.principal_id),
+            AuditCategory::Rbac,
+            "org.created",
+            Some(org_id.encode()),
+            serde_json::json!({"name": org.name}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
 
         Ok((
             OrganizationSetup {
@@ -283,7 +278,16 @@ impl AuthOrgService {
         let project =
             insert_project(&mut *tx, org_id, ctx.principal_id, name, receipt, now).await?;
         stage_creation_budgets(&mut *tx, org_id, Some(project.id), budgets, now).await?;
-        tx.commit().await?;
+        let entry = self.audit.succeeded(
+            Some(org_id),
+            Some(project.id),
+            Some(ctx.principal_id),
+            AuditCategory::Rbac,
+            "project.created",
+            Some(project.id.encode()),
+            serde_json::json!({"name": project.name}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok((project, true))
     }
 }

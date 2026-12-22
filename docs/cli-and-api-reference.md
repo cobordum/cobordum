@@ -18,7 +18,7 @@ All flags below apply globally to every `cobordum` subcommand:
 |---|---|---|---|
 | `--database-url <URL>` | `COBORDUM_DATABASE_URL` | `sqlite://cobordum.db?mode=rwc` | SQLite file/memory URL (`sqlite://...`, `sqlite::memory:`) or PostgreSQL URL (`postgres://...`). |
 | `--listen-addr <ADDR>` | `COBORDUM_LISTEN_ADDR` | `0.0.0.0:8000` | Public HTTP listener (REST API, SSE, Daemon WS, `/mcp`, OAuth/OIDC). |
-| `--metrics-addr <ADDR>` | `COBORDUM_METRICS_ADDR` | `0.0.0.0:9090` | Dedicated internal observability listener (`/metrics`, `/healthz`, `/readyz`). |
+| `--metrics-addr <ADDR>` | `COBORDUM_METRICS_ADDR` | `0.0.0.0:9090` for `serve` and `api`, otherwise off | Dedicated internal observability listener (`/metrics`, `/healthz`, `/readyz`). Workers and `maintenance` open it only when this is set. |
 | `--public-url <URL>` | `COBORDUM_PUBLIC_URL` | `http://localhost:8000` | Public origin URL used for CORS, OIDC discovery, OAuth redirects, and daemon install script. |
 | `--sandbox-mode <MODE>` | `COBORDUM_SANDBOX_MODE` | *(omitted)* | `direct` or `dual` (Dual-Sandbox Contract Broker). When omitted, standalone runs default to `direct` and swarms preserve their declared `sandbox_mode` (upgrade-only). |
 | `--log-json` | `COBORDUM_LOG_JSON` | `false` | Emit structured JSON logs instead of pretty terminal output. |
@@ -44,7 +44,7 @@ When `--url` (or `COBORDUM_URL`) is omitted, `cobordum run`, `cobordum swarm run
 | 3 | `worker` | `cobordum worker` | Stateless horizontally scalable unified worker pod (`direct` or `dual` mode). |
 | 4 | `llm-worker` | `cobordum llm-worker` | Dual-Sandbox **Zone A** (LLM reasoning only; forces `dual_sandbox`, strips exec/skill/OAuth KEKs and tool adapters). |
 | 5 | `exec-worker` | `cobordum exec-worker` | Dual-Sandbox **Zone B** (tool execution only; forces `dual_sandbox`, strips LLM provider access, verifies PQC `ExecutionGrant`s). |
-| 6 | `maintenance` | `cobordum maintenance [--interval-secs 5]` | Leader-elected maintenance loop with a renewable 30-second SQL lease. Of 30 registered jobs, 24 run and six report candidate counts only. Set the interval with `COBORDUM_MAINTENANCE_INTERVAL_SECS`. |
+| 6 | `maintenance` | `cobordum maintenance [--interval-secs 5]` | Leader-elected maintenance loop with a renewable 30-second SQL lease. Of 30 registered jobs, 24 run and six report candidate counts only. Set the interval with `COBORDUM_MAINTENANCE_INTERVAL_SECS`. The report's `audit_verification_scope` says whether the cycle verified the `full` audit chain or only the entries `since_checkpoint`. |
 | 7 | `migrate` | `cobordum migrate` | One-shot idempotent SQL schema migration job, then exits `0`. |
 | 8 | `audit-verify` | `cobordum audit-verify [--pqc-public-key-file <PATH>]` | Verifies the SHA3-256 tamper-evident audit chain and `Ed25519+ML-DSA-65` checkpoints, printing JSON evidence. Supports read-only verification via `--pqc-public-key-file` (`COBORDUM_PQC_PUBLIC_KEY_FILE`) without holding the signing seed. |
 | 9 | `validate` | `cobordum validate <FILE_OR_DIR> [--kind auto\|agent\|swarm\|eval\|factory] [--json]` | Validates an agent, swarm, evaluation suite, or Open Factory (`factory.yaml`) manifest offline. |
@@ -77,13 +77,13 @@ When `--url` (or `COBORDUM_URL`) is omitted, `cobordum run`, `cobordum swarm run
 | `COBORDUM_LLM_PROVIDER_KEYS_JSON` | Zone A optional | Static JSON map (`secret_id -> value` or key/value object) exposing only LLM provider keys to Zone A (`llm-worker`). |
 | `COBORDUM_LLM_SECRET_ENCRYPTION_KEYS` / `_ACTIVE_KEY_ID` | Zone A optional | Dedicated KEK ring for Zone A (`llm-worker`) scoped strictly to generic LLM provider secrets. |
 | `COBORDUM_SKILL_DOWNLOAD_SIGNING_KEY` | Yes (`dev=0`) | >=32-byte HMAC key (raw or base64) signing skill archive download tokens. |
-| `COBORDUM_ALLOW_LOCAL_HOST_EXEC` | Optional (`0`) | Set `1`/`true` to allow local worker-host `run_command` execution (ignored in Zone A / `audit-verify`). |
+| `COBORDUM_ALLOW_LOCAL_HOST_EXEC` | Optional (`0`) | Set `1`/`true` to allow local worker-host `run_command` execution (ignored in Zone A / `audit-verify`). A background job that still holds the output open 2 seconds after the command exits is stopped. |
 | `COBORDUM_DOCKER_POOLS_ENABLED` | Optional (`0`) | Set `1` to enable the `docker` machine pool provider. |
 | `COBORDUM_ALLOW_SIMULATED_PROVIDERS` | Dev only (`0`) | Requires `COBORDUM_ALLOW_INSECURE_DEV_DEFAULTS=1`; enables `mode: local_simulated` machine pools. |
-| `COBORDUM_PRIVATE_ENDPOINT_CIDRS` | Optional | Comma-separated CIDR allowlist for internal/private endpoints under SSRF protection. |
+| `COBORDUM_PRIVATE_ENDPOINT_CIDRS` | Optional | Comma-separated allowlist for internal/private endpoints under SSRF protection. An item is an IP or CIDR with an optional port (`10.0.1.0/24:11434`, `[fd12::/48]:11434`), or `http://hostname:port` to permit plain HTTP to that exact name and port. A hostname also needs the CIDR of each address it resolves to. For example, `http://ollama:11434,10.0.0.0/8:11434`. |
 | `COBORDUM_OAUTH_ALLOWED_REDIRECT_ORIGINS` | Optional | Comma-separated `https://` allowlist origins for OAuth 2.0 PKCE `redirect_uri`. |
-| `COBORDUM_OIDC_ISSUER` / `COBORDUM_OIDC_NAME` | Optional | Advertise an external OIDC SSO connector via `GET /api/auth/connectors`. |
-| `COBORDUM_EMAIL_WEBHOOK_URL` / `_FROM` / `_API_KEY` | Optional | HTTP email delivery adapter (defaults to console logger if unset). |
+| `COBORDUM_OIDC_ISSUER` / `COBORDUM_OIDC_NAME` | Optional | Advertise an external OIDC SSO connector via `GET /api/auth/connectors`. This only publishes the issuer for a client or proxy that handles SSO itself. Cobordum has no sign-in exchange for it. |
+| `COBORDUM_EMAIL_WEBHOOK_URL`, `COBORDUM_EMAIL_FROM`, `COBORDUM_EMAIL_API_KEY` | Optional | HTTP email delivery adapter (defaults to console logger if unset). |
 | `COBORDUM_LOG_EMAIL_BODIES` | Local development only | Set `1` to log the full console email body, including verification and reset links. Tokens are redacted by default. |
 | `OLLAMA_BASE_URL` | Optional | Default Ollama base URL (`http://127.0.0.1:11434`). |
 | `EXA_API_KEY` | Optional | Enables Exa-backed `web_search`. |
@@ -103,22 +103,26 @@ Unlike `cobordum`, these top-level `cobordum-daemon` CLI flags are **not** globa
 |---|---|---|---|
 | `--api-url <URL>` | `COBORDUM_API_URL` | `http://localhost:8000/api/v1` | Cobordum control-plane `/api/v1` base URL. |
 | `--machine-token <TOKEN>` | `COBORDUM_MACHINE_TOKEN` | *(from `config.json`)* | Machine daemon bearer token (`cobordum_daemon_v1_...`). Prefer env var over CLI arg so tokens stay out of `ps`. |
-| `--state-dir <DIR>` | `COBORDUM_DAEMON_STATE_DIR` | `~/.cobordum-daemon` | `0o700` directory holding `config.json` (`0o600`), PID file, IPC socket, and `skills/` cache. |
+| `--state-dir <DIR>` | `COBORDUM_DAEMON_STATE_DIR` | `~/.cobordum-daemon` | `0o700` directory holding `config.json` (`0o600`), `daemon.lock`, PID file, IPC socket, and `skills/` cache. |
 | `--ipc-socket <PATH>` | `COBORDUM_DAEMON_IPC_SOCK` | `<state-dir>/daemon.sock` | Local Unix domain socket path for `cobordum-daemon call`. |
 | `--broker-pubkey-json <JSON\|@PATH>` | `COBORDUM_BROKER_PUBKEY_JSON` | *(fetched/optional)* | Control-plane PQC public key JSON string or `@/path/to/pubkeys.json`. |
-| `--require-pqc-grants` | `COBORDUM_REQUIRE_PQC_GRANTS` | `false` | Require cryptographically verified `Ed25519+ML-DSA-65` `ExecutionGrant` + `ExecutionIntent` on every `ProcessOffer`. |
+| `--require-pqc-grants[=<BOOL>]` | `COBORDUM_REQUIRE_PQC_GRANTS` | `false` | Require cryptographically verified `Ed25519+ML-DSA-65` `ExecutionGrant` + `ExecutionIntent` on every `ProcessOffer`. |
+
+`install` and `start` take omitted settings from an existing `config.json`. To turn off an installed grant requirement, pass `--require-pqc-grants=false`.
 
 ### All 7 `cobordum-daemon` Subcommands
 
 | # | Subcommand | Flags / Args | Purpose |
 |---|---|---|---|
-| 1 | `install` | `[--release-manifest-url <URL>] [--no-start]` | Persists atomic `0o600` `config.json` in `--state-dir` and starts the daemon in the background (unless `--no-start`). |
-| 2 | `start` *(alias: `run`)* | `[--no-service]` | Runs the outbound HTTPS + WebSocket daemon loop, heartbeat monitor, bounded child-process supervisor, and Unix IPC listener (default subcommand when none is specified). |
-| 3 | `stop` | — | Stops the running daemon process using its PID file and cleans up the IPC socket. |
-| 4 | `restart` | — | Stops the running daemon and spawns a fresh background instance using persisted config (passing token via env, never argv). |
+| 1 | `install` | `[--release-manifest-url <URL>] [--no-start]` | Persists atomic `0o600` `config.json` in `--state-dir` and starts the daemon in the background (unless `--no-start`). A daemon already running in that directory is stopped first. Fails if the new daemon does not come up. |
+| 2 | `start` *(alias: `run`)* | `[--no-service]` | Runs the outbound HTTPS + WebSocket daemon loop, heartbeat monitor, bounded child-process supervisor, and Unix IPC listener (default subcommand when none is specified). Fails if a daemon already runs in the same `--state-dir`. |
+| 3 | `stop` | — | Stops the daemon that owns `--state-dir` and cleans up the PID file and IPC socket. A stale PID file is ignored. |
+| 4 | `restart` | — | Stops the running daemon and spawns a fresh background instance using persisted config. Connection flags given to `restart` apply to that instance only; `COBORDUM_*` variables do not (the token is passed via env, never argv). |
 | 5 | `status` | — | Prints JSON status (`status`, `pid`, `configured`, `api_url`, `ipc_socket`, `ipc_socket_exists`, `state_dir`). |
 | 6 | `uninstall` | `--yes` *(required)* | Stops the daemon and removes `config.json`, PID file, IPC socket, and local `skills/` cache. |
 | 7 | `call` | `<TOOL> [INPUT_JSON]` | Sends a programmatic `ToolCallOffer` over the running daemon's local Unix IPC socket (reads optional `COBORDUM_PROCESS_ID` env var; defaults `INPUT_JSON` to `{}`) and prints the resulting `ToolCallReport`. |
+
+One daemon runs per state directory. It holds a kernel lock on `daemon.lock` until it exits or crashes. Do not delete that file while a daemon runs. Subcommands print JSON on stdout. All logs go to stderr, also for a daemon in the foreground.
 
 ### Daemon HTTP protocol
 
@@ -163,13 +167,17 @@ Enforced on every authenticated API request:
 | **Read** (`GET`, `HEAD`, `OPTIONS`) | `100,000` requests | `3,600s` (1 hour) | `1,000` |
 | **Mutating** (`POST`, `PUT`, `PATCH`, `DELETE`) | `50,000` requests | `3,600s` (1 hour) | `1,000` |
 
-Auth endpoints apply tighter per-identity GCRA buckets (`auth_signup`: 5/min, `auth_login`: 10/min, `auth_password_reset_request`: 5/min, `auth_device_code`: 30/min).
+Auth endpoints apply tighter per-identity GCRA buckets (`auth_signup`: 5/min, `auth_login`: 10/min, `auth_password_reset_request`: 5/min, `auth_device_code`: 30/min). Email buckets use the normalized address, so case and Unicode variants of one account share a limit. Each API process also accepts at most 600 signups and 1,200 device codes per minute in total. A device code request rejects a `client_id` or `scope` longer than 2,048 bytes. An accepted password reset request returns 202 before the account is looked up. Check the API logs for `password reset request failed` if messages do not arrive. On-demand audit verification allows 6 requests per minute for each organization, and one API process runs one verification at a time.
 
 ### Retrying an agent input
 
 Send a single `Idempotency-Key` with `POST …/agents/{agentID}/inputs`. Use a nonblank key with at most 255 printable ASCII characters or tabs. The MCP `agents_input` tool accepts the same format as `idempotency_key`. A matching retry returns the saved input with HTTP 200. Conflicting content, attribution or delivery options return 409. A key belongs to one agent and input kind. A different agent can use the same key independently.
 
 After seven days, maintenance can remove a resolved or canceled input. It retains a scoped digest of the key and any consumed peer-message slot. A retry after cleanup receives 409 and cannot start another turn. This receipt omits the message body. The durable event history is separate. Keys already deleted by an older release cannot be recovered from cleanup.
+
+### Retention of execution and process receipts
+
+Maintenance removes a dual-sandbox grant and its receipt together, 14 days after the grant finished and only once its tool call is completed or gone. A grant left `running` has an unknown external outcome and is kept. Daemon report receipts are removed after 14 days once their process is final. A replayed report for such a process is still rejected.
 
 ### Request errors
 
@@ -199,9 +207,9 @@ All versioned endpoints live under `/api/v1`; public auth, OIDC, MCP, and inboun
 | **Tamper-Evident Audit Ledger** | `/api/v1/orgs/{orgID}/audit-logs`, `/audit-logs/verify` | List SHA3-256 hash-chained audit entries and run on-demand chain + PQC checkpoint verification (`OrgManage`). |
 | **Budgets & Usage** | `/api/v1/orgs/{orgID}/budgets`, `/usage`, `/usage/timeseries`, `/projects/{projectID}/usage` | Hierarchical spend limits (`org` > `project` > `profile` > `agent`) and token/USD usage aggregation & timeseries. |
 | **Secrets, Skills & Virtual Memory** | `/api/v1/orgs/{orgID}/secrets`, `/skills`, `/projects/{projectID}/memory-stores` | AES-256-GCM envelope secrets (5 kinds: `generic`, `oauth_token_set`, `slack_app_credentials`, `github_app_credentials`, `aws_credentials`), MCP OAuth flows, versioned skills, project grants, and `/memory` store file CRUD. |
-| **Model Providers & Grants** | `/api/v1/orgs/{orgID}/model-provider-configs`, `/models`, `/projects/{projectID}/model-grants` | Provider configs, live model catalog discovery, configured models with pricing, and per-project model grants with token caps. |
+| **Model Providers & Grants** | `/api/v1/orgs/{orgID}/model-provider-configs`, `/model-provider-configs/{modelProviderConfigID}/models`, `/projects/{projectID}/model-grants` | Provider configs, live model catalog discovery, configured models with pricing, and per-project model grants with token caps. |
 | **Agent Configs, Profiles & Runtime** | `/api/v1/orgs/{orgID}/projects/{projectID}/agent-configs`, `/agent-profiles`, `/agents`, `/tool-calls`, `/interactions` | Immutable compiled configs, batch config edit, MCP tool discovery, profiles, agent launch/archive/cancel/live-config update, input queue/steering/backlog, turns/traces, events, SSE streaming, tool call result submission, human interaction resolution, and artifact downloads. |
-| **Machines, Pools & Daemon Protocol** | `/api/v1/orgs/{orgID}/machines`, `/machine-pools`, `/projects/{projectID}/machine-grants`, `/machine-pool-grants`, `/api/v1/daemon/*` | BYO record creation (`/machines`), enrollment with a one-time token and optional project grants (`/machines/connect`), daemon token mint/revoke, [machine pools, quotas and provisioning](./multi-installation.md#managed-machine-pool-providers-14-real-http-rest-providers), [daemon sessions, failure reports, skill archives and artifact transfers](#daemon-http-protocol). |
+| **Machines, Pools & Daemon Protocol** | `/api/v1/orgs/{orgID}/machines`, `/machine-pools`, `/projects/{projectID}/machine-grants`, `/machine-pool-grants`, `/api/v1/daemon/*` | BYO record creation (`/machines`), enrollment with a one-time token and optional project grants (`/machines/connect`), daemon token mint/revoke, [machine pools, quotas and provisioning](./multi-installation.md#managed-machine-pool-providers), [daemon sessions, failure reports, skill archives and artifact transfers](#daemon-http-protocol). |
 | **Cron Triggers, Webhooks & OTel** | `/api/v1/orgs/{orgID}/projects/{projectID}/cron-triggers`, `/event-webhooks`, `/otel-exporters` | 5-field IANA cron schedules + manual `/run`, signed event webhooks (5 event types), OTel exporters (`otel`, `langfuse`, `braintrust`, `langsmith`). |
 | **Integrations & Inbound Webhooks** | `/api/v1/orgs/{orgID}/projects/{projectID}/integrations`, `/api/integrations/{slack,discord,github}/*` | `slack_thread`, `discord_thread`, `github_pr` setup/subscriptions/repo listing + cryptographically verified inbound webhooks. |
 | **Multi-Agent Swarms** | `/api/v1/orgs/{orgID}/projects/{projectID}/swarms/validate`, `/swarms/run` | Remote compilation/validation and execution of declarative multi-agent swarms (with optional `external_configs` map for `config_file:` modules). |
@@ -223,6 +231,7 @@ GET /api/v1/orgs/{orgID}/projects/{projectID}/agents/{agentID}/events/stream
   - `stream_deltas=true|false` — include token-by-token `model_output_delta` streaming events (default `false`).
 - Save the SSE `id` for each stream. A root stream assigns one increasing position across all descendants. A direct subagent stream uses the subagent's sequence. The JSON `sequence` always belongs to the event's owner.
 - When upgrading a mixed root and descendant stream from per-agent IDs, replay from zero once and deduplicate by the event's JSON `id`. Root-only and direct subagent streams retain their existing positions.
+- The server rechecks the credential, account and project role every 10 seconds. After a revocation, a stream can deliver events for up to about 10 seconds more before it closes. Reconnecting then returns 401 or 403. If the database cannot confirm access for 30 seconds, the stream sends an `error` event and closes. Reconnect from the last event ID.
 
 ```bash
 curl -N \
@@ -247,7 +256,7 @@ For version `2026-07-28`, include the [request metadata](https://modelcontextpro
 
 Version `2025-11-25` uses the [legacy handshake](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle). Send `initialize`, then `notifications/initialized` without an ID. The notification receives HTTP 202 and an empty body. Existing management scripts may omit the MCP headers if they also omit the modern routing metadata. A partial set of modern headers is rejected.
 
-The outbound client handles a single completed result. It cannot answer multi-round input requests or forward optional `x-mcp-header` tool parameters. Discovery can probe the legacy protocol. A tool call only switches protocols after a matching method or supported-version rejection. A timeout or bare HTTP error leaves the remote outcome unknown. Check the target service before retrying.
+The outbound client handles a single completed result. It cannot answer multi-round input requests or forward optional `x-mcp-header` tool parameters. Discovery can probe the legacy protocol. The client remembers the version of each endpoint. If it is unknown, a tool call starts with the same read-only probe. After that, a call only switches protocols after a matching method or supported-version rejection. A timeout or bare HTTP error leaves the remote outcome unknown. Check the target service before retrying.
 
 ### Management tools
 
@@ -290,8 +299,10 @@ Prometheus metrics are **never** exposed on the public `:8000` API router. Cobor
 
 | Route | Content-Type | Purpose |
 |---|---|---|
-| `GET /metrics` | `text/plain; version=0.0.4; charset=utf-8` | Prometheus scrape endpoint (HTTP request counters/histograms, active SSE stream gauge, execution metrics). Scraped by `deploy/k8s/base/servicemonitor.yaml`. |
+| `GET /metrics` | `text/plain; version=0.0.4; charset=utf-8` | Prometheus scrape endpoint (HTTP request counters/histograms, active SSE stream gauge, execution metrics). Requests without a matching route share `route="unmatched"`, and nonstandard methods share `method="OTHER"`. Scraped by `deploy/k8s/base/servicemonitor.yaml`. |
 | `GET /healthz` | `application/json` | Liveness probe (`{"status":"ok"}`, `Cache-Control: no-store`). |
 | `GET /readyz` | `application/json` | Readiness probe verifying database connectivity and reporting `sandbox_mode`, `pqc_signer`, and `pqc_kem`. |
+
+Each process reports only its own counters. Queued turns record model, tool, guardrail and contract metrics in the workers, so scrape every role and aggregate over the series. `worker`, `llm-worker`, `exec-worker` and `maintenance` serve the same routes when `--metrics-addr` is set. Give each role on a shared host its own address. If the port of such a role is taken, it logs an error and works without metrics. The Kubernetes manifests set the address for every role and add a `PodMonitor` for these roles. Network policies admit port 9090 only from the monitoring namespaces.
 
 In addition, every public HTTP request on `:8000` propagates W3C `traceparent` headers automatically.

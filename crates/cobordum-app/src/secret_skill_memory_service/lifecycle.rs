@@ -174,8 +174,11 @@ impl SecretSkillMemoryService {
         id: PublicId,
     ) -> DomainResult<()> {
         let (mut tx, row) = self.lock_owned(ctx, org, KIND_SECRET, id).await?;
+        let meta: SecretMetadata = decode(&row)?;
         remove_owned_resource(&mut *tx, &row).await?;
-        tx.commit().await
+        let details = serde_json::json!({"name": meta.name});
+        let entry = self.secret_entry(ctx, &meta, "secret.deleted", details);
+        self.audit.commit_with_audit(tx, vec![entry]).await
     }
 
     pub async fn delete_skill(

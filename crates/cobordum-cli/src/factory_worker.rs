@@ -19,7 +19,7 @@ enum Decision {
     Deny,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub(super) struct WorkerOptions {
     /// Saved factory run ID. With no action flags, show its pending controls.
     run_id: String,
@@ -63,13 +63,8 @@ struct ToolResult {
     content_blocks: Vec<ContentBlock>,
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(arg: &str, flag: &str) -> DomainResult<T> {
-    let result = if arg == "-" {
-        serde_json::from_reader(std::io::stdin().lock())
-    } else {
-        serde_json::from_str(arg)
-    };
-    result.map_err(|e| {
+fn parse_json<T: serde::de::DeserializeOwned>(arg: &str, flag: &str) -> DomainResult<T> {
+    serde_json::from_str(arg).map_err(|e| {
         DomainError::validation(format!(
             "invalid {flag} JSON at line {}, column {}",
             e.line(),
@@ -79,12 +74,31 @@ fn read_json<T: serde::de::DeserializeOwned>(arg: &str, flag: &str) -> DomainRes
 }
 
 impl WorkerOptions {
+    /// Replace `-` with the text on stdin. The runtime waits for its own
+    /// blocked threads, so Ctrl-C needs a separate one to end at once.
+    async fn read_stdin(&mut self) -> DomainResult<()> {
+        for arg in [&mut self.resolution, &mut self.result] {
+            if arg.as_deref() == Some("-") {
+                let (send, text) = tokio::sync::oneshot::channel();
+                std::thread::spawn(move || {
+                    let _ = send.send(std::io::read_to_string(std::io::stdin().lock()));
+                });
+                let text = text
+                    .await
+                    .map_err(|e| DomainError::internal(e.to_string()))?
+                    .map_err(|e| DomainError::validation(format!("cannot read stdin: {e}")))?;
+                *arg = Some(text);
+            }
+        }
+        Ok(())
+    }
+
     fn action(&self) -> DomainResult<Option<FactoryWorkerAction>> {
         let action = if let (Some(id), Some(raw)) = (&self.question, &self.resolution) {
             FactoryWorkerAction::Answer {
                 interaction_id: PublicId::parse(IdKind::AgentInteraction, id)?,
                 kind: AgentInteractionKind::Question,
-                resolution: read_json(raw, "--resolution")?,
+                resolution: parse_json(raw, "--resolution")?,
             }
         } else if let (Some(id), Some(decision)) = (&self.permission, self.decision) {
             FactoryWorkerAction::Answer {
@@ -98,7 +112,7 @@ impl WorkerOptions {
                 },
             }
         } else if let (Some(id), Some(raw)) = (&self.tool_call, &self.result) {
-            let result: ToolResult = read_json(raw, "--result")?;
+            let result: ToolResult = parse_json(raw, "--result")?;
             FactoryWorkerAction::Result {
                 tool_call_id: PublicId::parse(IdKind::ToolCall, id)?,
                 outcome: result.outcome,
@@ -125,7 +139,9 @@ impl WorkerOptions {
             ));
         }
         let run = PublicId::parse(IdKind::OpenFactoryRun, &self.run_id)?;
-        let action = self.action()?;
+        let mut options = self.clone();
+        options.read_stdin().await?;
+        let action = options.action()?;
         let (app, ctx, org, project) =
             open_local(cli, run, action.is_some(), self.allow_local_exec).await?;
         let view = match action {

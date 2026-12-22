@@ -167,14 +167,32 @@ impl ReqwestModelProvider {
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 error.code = ErrorCode::RateLimited;
             }
+            // 529 is Anthropic's overload response.
             // Never replay a malformed success, ordinary 4xx or partial stream.
-            error.transient = matches!(status.as_u16(), 408 | 429 | 500 | 502..=504);
+            error.transient = matches!(status.as_u16(), 408 | 429 | 500 | 502..=504 | 529);
             if error.transient {
                 error.retry_after_seconds = retry_after_seconds;
             }
             return Err(error);
         }
         Ok(resp)
+    }
+}
+
+/// OpenAI's reasoning models reject `max_tokens`. Many compatible servers
+/// know no other field, so only use the new one on OpenAI's own hosts.
+fn chat_output_limit_field(base_url: &str) -> &'static str {
+    let openai = url::Url::parse(base_url).is_ok_and(|url| {
+        url.host_str().is_some_and(|host| {
+            host == "api.openai.com"
+                || host.ends_with(".api.openai.com")
+                || host.ends_with(".openai.azure.com")
+        })
+    });
+    if openai {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
     }
 }
 
@@ -264,15 +282,20 @@ fn chat_body(req: &ModelInvokeRequest) -> serde_json::Value {
     }
     if native {
         body["think"] = serde_json::json!(req.reasoning_effort.is_some());
-        if let Some(max) = req.max_output_tokens {
-            body["options"] = serde_json::json!({"num_predict":max});
+        for (option, limit) in [
+            ("num_predict", req.max_output_tokens),
+            ("num_ctx", req.options.context_window_tokens),
+        ] {
+            if let Some(limit) = limit {
+                body["options"][option] = serde_json::json!(limit);
+            }
         }
     } else {
         if req.stream_deltas {
             body["stream_options"] = serde_json::json!({"include_usage": true});
         }
         if let Some(max) = req.max_output_tokens {
-            body["max_tokens"] = serde_json::json!(max);
+            body[chat_output_limit_field(&req.base_url)] = serde_json::json!(max);
         }
         if let Some(effort) = &req.reasoning_effort {
             body["reasoning_effort"] = serde_json::json!(effort);
@@ -294,7 +317,7 @@ fn messages_body(req: &ModelInvokeRequest) -> serde_json::Value {
                 tool_calls,
             } => {
                 let mut blocks = Vec::new();
-                if !content.is_empty() {
+                if !content.trim().is_empty() {
                     blocks.push(serde_json::json!({"type": "text", "text": content}));
                 }
                 for tc in tool_calls {
@@ -692,27 +715,39 @@ impl ModelProviderPort for ReqwestModelProvider {
             else {
                 continue;
             };
-            let supports = |flag: &str, options: &[&str]| {
-                entry[flag].as_bool().unwrap_or_else(|| {
-                    entry["supported_parameters"]
-                        .as_array()
-                        .is_none_or(|params| {
-                            params
-                                .iter()
-                                .any(|value| value.as_str().is_some_and(|s| options.contains(&s)))
-                        })
+            // Ollama lists its capabilities. Others list accepted parameters.
+            let listed = if api_format == ModelApiFormat::OllamaNative {
+                &entry["capabilities"]
+            } else {
+                &entry["supported_parameters"]
+            };
+            let supports = |flag: &serde_json::Value, names: &[&str]| {
+                flag.as_bool().unwrap_or_else(|| {
+                    listed.as_array().is_none_or(|listed| {
+                        listed
+                            .iter()
+                            .any(|value| value.as_str().is_some_and(|s| names.contains(&s)))
+                    })
                 })
+            };
+            let anthropic = api_format == ModelApiFormat::AnthropicMessages;
+            let reasoning = if anthropic && entry["supports_reasoning"].is_null() {
+                &entry["capabilities"]["effort"]["supported"]
+            } else {
+                &entry["supports_reasoning"]
             };
             out.push(DiscoveredModel {
                 id: id.to_owned(),
                 context_window_tokens: capacity(&entry["context_length"], 2)
-                    .or_else(|| capacity(&entry["context_window_tokens"], 2)),
+                    .or_else(|| capacity(&entry["context_window_tokens"], 2))
+                    .or_else(|| capacity(&entry["max_input_tokens"], 2).filter(|_| anthropic)),
                 max_output_tokens: capacity(&entry["max_output_tokens"], 1)
-                    .or_else(|| capacity(&entry["top_provider"]["max_completion_tokens"], 1)),
-                supports_tools: supports("supports_tools", &["tools"]),
+                    .or_else(|| capacity(&entry["top_provider"]["max_completion_tokens"], 1))
+                    .or_else(|| capacity(&entry["max_tokens"], 1).filter(|_| anthropic)),
+                supports_tools: supports(&entry["supports_tools"], &["tools"]),
                 supports_reasoning: supports(
-                    "supports_reasoning",
-                    &["reasoning", "reasoning_effort"],
+                    reasoning,
+                    &["reasoning", "reasoning_effort", "thinking"],
                 ),
             });
         }

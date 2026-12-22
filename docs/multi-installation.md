@@ -28,7 +28,7 @@ Every independent installation must isolate its storage, ports, public origin, a
 |---|---|---|---|
 | **Database** | `--database-url` | `COBORDUM_DATABASE_URL` | Distinct SQLite file (`sqlite://./dev.db?mode=rwc`) or dedicated PostgreSQL database/cluster. |
 | **Public API / SSE / WS / MCP Port** | `--listen-addr` | `COBORDUM_LISTEN_ADDR` | Distinct host:port per co-located installation (default `0.0.0.0:8000`). |
-| **Observability Port** | `--metrics-addr` | `COBORDUM_METRICS_ADDR` | Distinct internal port for `/metrics`, `/healthz`, `/readyz` (default `0.0.0.0:9090`). |
+| **Observability Port** | `--metrics-addr` | `COBORDUM_METRICS_ADDR` | Distinct internal port for `/metrics`, `/healthz`, `/readyz` (default `0.0.0.0:9090` for `serve` and `api`, off for the other roles). |
 | **Public Origin** | `--public-url` | `COBORDUM_PUBLIC_URL` | Distinct base URL used for CORS, OIDC discovery, OAuth redirect validation, and daemon installer scripts. |
 | **Hybrid PQC Signing Seed** | — | `COBORDUM_PQC_SIGNING_SEED_B64` (+ optional `COBORDUM_PQC_KEY_ID`) | **Unique 32-byte base64 seed per installation.** Signs audit checkpoints and Dual-Sandbox `ExecutionGrant`s (`Ed25519+ML-DSA-65`). Required whenever `COBORDUM_ALLOW_INSECURE_DEV_DEFAULTS=0`. |
 | **Secret Envelope KEKs** | — | `COBORDUM_SECRET_ENCRYPTION_KEYS` + `COBORDUM_SECRET_ENCRYPTION_ACTIVE_KEY_ID` | **Unique JSON map of 32-byte base64 AES-256-GCM key-encryption keys per installation** (e.g., `'{"k1":"<base64-32-bytes>"}'`). |
@@ -279,7 +279,7 @@ cobordum run examples/agent-multi-instance-triage.yaml \
 Cobordum supports two machine topologies at the organization level, shared selectively into projects via `machine-grants` and `machine-pool-grants`:
 
 1. **BYO (Bring-Your-Own) Machines** running the standalone outbound `cobordum-daemon` binary (zero inbound firewall ports or SSH keys required).
-2. **Managed Cloud/Container Sandbox Pools** across 14 real HTTP REST providers.
+2. **Managed Cloud/Container Sandbox Pools** through the REST APIs of the providers below.
 
 ### Connecting BYO Machines (`cobordum-daemon`)
 
@@ -364,38 +364,36 @@ cobordum-daemon --state-dir /var/lib/cobordum-daemon/staging status
 cobordum-daemon --state-dir /var/lib/cobordum-daemon/prod status
 ```
 
-Each instance maintains its own `0o700` state directory (`config.json` with `0o600`, PID file, `skills/` cache, and Unix domain IPC socket — defaulting to `<state-dir>/daemon.sock`).
+Each instance maintains its own `0o700` state directory (`config.json` with `0o600`, `daemon.lock`, PID file, `skills/` cache, and Unix domain IPC socket — defaulting to `<state-dir>/daemon.sock`).
 
 ### Important Implementation Boundary: What `cobordum-daemon` Executes Today vs. `run_command`
 
-An agent with `machine_sources` runs commands over the selected machine's outbound WebSocket. The agent needs an active project grant, an online machine and a live connection in the same API process as the dispatching worker. Use `machine_id` when multiple targets are online or when dual sandbox grants are enabled. Missing, disabled and disconnected targets fail the request. The local execution option applies only to commands without `machine_id` or machine sources.
+An agent with `machine_sources` runs commands over the selected machine's outbound WebSocket. The agent needs an active project grant, an online machine and a live connection to any API process of the installation. Workers reach that process through the shared database. Use `machine_id` when multiple targets are online or when dual sandbox grants are enabled. Missing, disabled and disconnected targets fail the request. The local execution option applies only to commands without `machine_id` or machine sources.
 
 1. The daemon bootstraps, registers a runtime and connects to `GET /api/v1/daemon/runtimes/{runtimeID}/socket`. A replacement registration invalidates earlier sessions.
-2. `run_command` sends a `ProcessOffer`. The daemon accepts after spawn and returns a final report with output and exit status. The command deadline is 30 seconds. Set `wait_ms` from 0 to 30,000 to choose how long the tool waits before returning the process ID and current state.
+2. `run_command` sends a `ProcessOffer`. The daemon accepts after spawn and returns a final report with output and exit status. The command deadline is 30 seconds. Set `wait_ms` from 0 to 30,000 to choose how long the tool waits before returning the process ID and current state. A command that leaves a background job behind is finished when the command itself exits. The report has the output up to 2 seconds later. The job keeps running.
 3. `write_process` sends UTF-8 bytes to stdin. Include a newline when the program reads lines. `stop_process` can interrupt a Unix process group or terminate a process. Use `read_process` or `watch_process` for the final outcome. A lost session can leave it `unknown`.
 
 The daemon also accepts skill offers. Its current process interface supports pipes only. Machine file-transfer tools and daemon-initiated programmatic execution return explicit errors. See [System Architecture](./design/architecture.md#command-execution-and-process-outcomes) for the transport and ownership checks.
 
-### Managed Machine Pool Providers (14 Real HTTP REST Providers)
+### Managed Machine Pool Providers
 
-Cobordum includes a unified SSRF-hardened REST adapter for **all 14** sandbox providers:
+Cobordum creates machines through the REST APIs of these sandbox providers. The end-to-end suite runs only Docker. The others follow the published API documentation and are tested against mock servers, never against a live account, so try a pool before you depend on it:
 
 | Provider (`provider`) | Default API Endpoint | Auth Scheme | Sleep / Wake Supported |
 |---|---|---|---|
-| `agent37` | `https://api.agent37.ai` | Bearer | No |
-| `arker` | `https://us-east.arker.ai/api` | Bearer | Yes |
+| `agent37` | `https://api.agent37.com` | Bearer | No |
 | `blaxel` | `https://api.blaxel.ai` | Dual Bearer headers (`Authorization: Bearer <token>` and `X-Blaxel-Authorization: Bearer <token>`) using the single primary token | Yes |
-| `boxd` | `https://api.boxd.dev` | Bearer | Yes |
-| `createos` | `https://api.sb.createos.sh` | Bearer | Yes |
 | `daytona` | `https://app.daytona.io/api` | Bearer | No |
 | `docker` | `https://127.0.0.1:2376` | Bearer (**requires `COBORDUM_DOCKER_POOLS_ENABLED=1`**) | No |
 | `e2b` | `https://api.e2b.app` | `X-API-Key` | No |
-| `freestyle` | `https://api.freestyle.sh/v5` | Bearer | Yes |
-| `modal` | `https://api.modal.com` | Modal Key + Secret | No |
-| `novita` | `https://us-phx-1.sandbox.novita.ai` | Bearer | No |
-| `superserve` | `https://api.superserve.dev` | Bearer | No |
-| `tenki` | `https://api.tenki.cloud` | Bearer | No |
-| `unikraft` | `https://api.fra0.unikraft.cloud` | Bearer | Yes |
+| `novita` | `https://api.us-phx-1.sandbox.novita.ai` | `X-API-Key` | No |
+| `superserve` | `https://api.superserve.ai` | `X-API-Key` | No |
+| `unikraft` | `https://api.fra.unikraft.cloud` | Bearer | Yes |
+
+`arker`, `boxd`, `createos`, `freestyle`, `modal` and `tenki` have no default endpoint. Their public APIs are gRPC only, or cannot give a new sandbox the variables of its daemon. Creating such a pool fails unless `api_base_url` in `provider_config` names your own gateway that accepts the adapter's requests.
+
+The image or template must start `cobordum-daemon` itself. The adapter passes `COBORDUM_API_URL` and `COBORDUM_MACHINE_TOKEN` as variables. Superserve documents that it sets them for commands and terminal sessions, so check there, and with E2B and Novita, that a process of the template can read them.
 
 **Creating, testing, and granting a machine pool:**
 
@@ -440,7 +438,7 @@ curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/projects/${COBORDU
   -d '{"machine_pool_id":"mpo_...","max_total_machines":10}'
 ```
 
-An HTTP 204 from `check-connection` confirms a successful provider health request. It does not create a sandbox. E2B and Novita accept `template_id`. Other adapters accept `image`. A project or agent can override these options. Only the pool can set the provider endpoint. Unsupported options, including startup scripts, fail validation.
+An HTTP 204 from `check-connection` confirms a successful provider health request. It does not create a sandbox. E2B and Novita accept `template_id`. Other adapters accept `image`. For Agent37 and Superserve it is the name of a template. A project or agent can override these options. Only the pool can set the provider endpoint. An E2B or Novita sandbox ends after one hour, whatever it is doing. Set `timeout_seconds` in the pool's `provider_config` to change this (60 to 86400; your plan sets the real maximum). Daytona builds the sandbox from `image`. Daytona rounds memory up to whole GB. Agent37 machines get the smallest of its sizes that fits: 2 CPUs with 4 GB, or 4 CPUs with 8, 16 or 32 GB. The template sets the size of a Superserve machine. Unsupported options, including startup scripts, fail validation.
 
 The control plane reserves the requested CPU, memory and machine count before it contacts the provider. A request must fit both the pool and its project grant. A zero total blocks new reservations for that resource. Usage includes provisioning and pending deletion until cleanup succeeds. Resizing defaults leaves earlier charges unchanged. For older machines with unknown sizes, bounded CPU or memory admission stays closed until those machines are removed. Check the provider's actual machine size separately. For example, the E2B adapter records CPU and memory in metadata. Blaxel rejects CPU settings.
 
@@ -462,7 +460,7 @@ machine_sources:
     description: On-demand E2B sandboxes
 ```
 
-**Launch and cleanup.** Each pool source requests one machine by default, unless `max_machines` is zero. Set `initial_num_machines: 0` for on-demand use. Launch records the requests with the agent and rejects impossible counts or a missing grant. Ordinary launches try up to eight allocations per source immediately. Maintenance processes the remainder, cron requests and requests waiting for capacity. Once fulfilled, a request stays complete even after a machine is deleted. A failed or interrupted provider attempt is never resubmitted automatically. Check the provider for an unreported resource if a worker fails during provisioning.
+**Launch and cleanup.** Each pool source requests one machine by default, unless `max_machines` is zero. Set `initial_num_machines: 0` for on-demand use. Launch records the requests with the agent and rejects impossible counts or a missing grant. Ordinary launches try up to eight allocations per source immediately. Maintenance processes the remainder, cron requests and requests waiting for capacity. Once fulfilled, a request stays complete even after a machine is deleted. A failed or interrupted provider attempt is never resubmitted automatically. For Docker, maintenance removes a container whose creation was interrupted or never confirmed. For other providers, check the provider for an unreported resource if a worker fails during provisioning. A reservation whose worker stopped keeps its quota, and maintenance logs a warning with the machine name.
 
 For new machines the idle timeout comes from the source, then the grant, then the pool. Use zero on a source or grant to disable the timer. A pool can leave it unset. An enabled timer requires at least five minutes. The timer measures time since provisioning or the latest process activity. Heartbeats alone do not keep machines busy. With `runtime_protection_enabled`, maintenance can also delete a previously connected machine after five minutes offline when the provider explicitly reports it running. Both paths skip queued, starting or running work.
 
@@ -495,7 +493,7 @@ All Kubernetes pods run the exact same `cobordum` binary with different subcomma
 
 > [!WARNING]
 > **Split-Process Completeness:** Running `cobordum api` alone will **not** execute asynchronous agent turns or fire cron triggers. In split-workload deployments, you **must** also run:
-> - `cobordum worker` (in `direct` mode), **or both** `cobordum llm-worker` **and** `cobordum exec-worker` together (in `dual` mode — running Zone A without Zone B causes Zone A to time out after 60 seconds waiting for Zone B execution receipts), **AND**
+> - `cobordum worker` (in `direct` mode), **or both** `cobordum llm-worker` **and** `cobordum exec-worker` together (in `dual` mode — running Zone A without Zone B causes Zone A to time out after 60 seconds waiting for Zone B to claim an execution grant), **AND**
 > - `cobordum maintenance` (for cron triggers, lock reaping, webhook/OTel delivery, and cleanup jobs).
 
 ### Queue handoff and shutdown
@@ -520,7 +518,7 @@ On SIGTERM or Ctrl-C, workers stop accepting new work and allow up to 25 seconds
 
 **Keep `local-kind` isolated.** Its database password, encryption keys and shared signing seed are public test fixtures. The seed lets local replicas agree on a single signer after restarts. Never reuse these values for real workloads. The local PostgreSQL volume is ephemeral.
 
-The local overlay omits `ServiceMonitor` and `PrometheusRule` so it can run on a stock kind cluster. Install the Prometheus Operator CRDs before applying the base, production or Gateway API manifests. In production, configure matching signing identities across replicas that must verify each other's grants, receipts or checkpoints. The sandbox network policies expect PostgreSQL pods in the same namespace labeled `cobordum.io/zone: control-plane`. Adapt the database egress rule for an external database.
+The local overlay omits `ServiceMonitor`, `PodMonitor` and `PrometheusRule` so it can run on a stock kind cluster. Install the Prometheus Operator CRDs before applying the base, production or Gateway API manifests. In production, configure matching signing identities across replicas that must verify each other's grants, receipts or checkpoints. The sandbox network policies expect PostgreSQL pods in the same namespace labeled `cobordum.io/zone: control-plane`. Adapt the database egress rule for an external database.
 
 ```bash
 # Deploy local kind cluster
@@ -532,7 +530,7 @@ kubectl kustomize deploy/k8s/overlays/production
 
 ### Multi-Namespace Overlay Pattern (Staging + Production in One Cluster)
 
-To deploy multiple isolated installations into separate namespaces in the same Kubernetes cluster, create environment overlays that set `namespace:` and override `COBORDUM_PUBLIC_URL` while sourcing distinct secrets via ExternalSecrets / SealedSecrets / Vault:
+To deploy multiple isolated installations into separate namespaces in the same Kubernetes cluster, create environment overlays that set `namespace:` and override the Ingress host and `COBORDUM_PUBLIC_URL`, which must match, while sourcing distinct secrets via ExternalSecrets / SealedSecrets / Vault:
 
 ```yaml
 # deploy/k8s/overlays/staging/kustomization.yaml (example pattern)
@@ -556,6 +554,16 @@ patches:
       - op: replace
         path: /data/COBORDUM_PUBLIC_URL
         value: "https://agents-staging.example.com"
+  - target:
+      kind: Ingress
+      name: cobordum
+    patch: |-
+      - op: replace
+        path: /spec/rules/0/host
+        value: agents-staging.example.com
+      - op: replace
+        path: /spec/tls/0/hosts/0
+        value: agents-staging.example.com
 ```
 
 Inject completely independent `cobordum-secrets`, `cobordum-llm-secrets`, and `cobordum-exec-secrets` into each namespace (see [`deploy/k8s/base/secret.example.yaml`](../deploy/k8s/base/secret.example.yaml) and [`deploy/k8s/dual-sandbox/secrets.example.yaml`](../deploy/k8s/dual-sandbox/secrets.example.yaml)). Note that [`deploy/k8s/dual-sandbox/secrets.example.yaml`](../deploy/k8s/dual-sandbox/secrets.example.yaml) configures `cobordum-llm-secrets` using `COBORDUM_LLM_SECRET_ENCRYPTION_KEYS` + `COBORDUM_LLM_SECRET_ENCRYPTION_ACTIVE_KEY_ID` (and optional `COBORDUM_LLM_PROVIDER_KEYS_JSON`), because Zone A (`cobordum-llm-worker`) ignores `COBORDUM_SECRET_ENCRYPTION_KEYS` and restricts decryption strictly to generic LLM provider secrets — ensuring Zone A never holds execution, skill, or OAuth key-encryption keys.

@@ -1,11 +1,46 @@
 //! Retain a pool machine's provider identity until deletion succeeds. A
 //! failed request or an interrupted cycle leaves a durable retry record.
 use super::*;
+use std::collections::{HashMap, HashSet};
 mod idle;
 use cobordum_ports::machine_provider::ProviderRuntimeState;
 
 use cobordum_domain::error::ErrorCode;
 use cobordum_ports::storage::{ResourceFilter, ResourceWritePort};
+
+/// Well above the time limits of create, start and rollback together.
+const INTERRUPTED_ALLOCATION_MINUTES: i64 = 15;
+/// A failed provider request that took longer counts as hanging.
+const SLOW_PROVIDER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// After one hanging request, the pool's other machines wait for the next
+/// maintenance cycle. They use the same endpoint.
+#[derive(Default)]
+pub(super) struct HangingPools(HashSet<PublicId>);
+
+impl HangingPools {
+    fn contains(&self, machine: &Machine) -> bool {
+        machine
+            .machine_pool_id
+            .is_some_and(|pool| self.0.contains(&pool))
+    }
+
+    /// Whether this request counts as hanging.
+    fn observe(&mut self, machine: &Machine, started: std::time::Instant, succeeded: bool) -> bool {
+        let hung = !succeeded && started.elapsed() > SLOW_PROVIDER;
+        if hung {
+            self.0.extend(machine.machine_pool_id);
+        }
+        hung
+    }
+}
+
+/// When a machine's status request last hung. Such machines are checked last,
+/// or one of them could keep the rest of its pool waiting in every cycle.
+pub(super) type HungStatusChecks = Arc<std::sync::Mutex<HashMap<PublicId, DateTime<Utc>>>>;
+
+/// A create request can still be running after its client gave up.
+const UNCONFIRMED_ALLOCATION_GRACE_MINUTES: i64 = 5;
 
 async fn maintenance_pool(
     deps: &AppDeps,
@@ -41,33 +76,33 @@ impl PlatformService {
     pub(super) async fn maint_confirm_provider_runtimes(
         &self,
         now: DateTime<Utc>,
+        hanging: &mut HangingPools,
     ) -> DomainResult<usize> {
         let mut rows = StateRows::new(self.deps.resources.as_ref(), KIND_MACHINE, "online");
-        let mut confirmed = 0usize;
+        let mut online = Vec::new();
         while let Some(row) = rows.next().await? {
-            let Some(machine) = scoped_machine(&row) else {
-                continue;
-            };
-            if machine.kind != MachineKind::Pool {
-                continue;
+            if let Some(machine) = scoped_machine(&row)
+                && machine.kind == MachineKind::Pool
+            {
+                online.push((row, machine));
             }
+        }
+        self.hung_status_checks_last(&mut online, now);
+        let mut confirmed = 0usize;
+        for (row, machine) in online {
             let Some(id) = machine.provider_resource_id.as_deref() else {
                 continue;
             };
+            if hanging.contains(&machine) {
+                continue;
+            }
             let Ok((pool, credentials)) =
                 maintenance_pool(&self.deps, &self.secret_skill_memory, &machine).await
             else {
                 continue;
             };
-            let Ok(state) = self
-                .deps
-                .machine_provider
-                .observe_runtime(
-                    pool.provider,
-                    &pool.provider_config,
-                    credentials.as_ref(),
-                    id,
-                )
+            let Some(state) = self
+                .observe_status(&machine, &pool, credentials.as_ref(), id, now, hanging)
                 .await
             else {
                 continue;
@@ -83,28 +118,157 @@ impl PlatformService {
         Ok(confirmed)
     }
 
+    fn hung_status_checks_last(
+        &self,
+        machines: &mut [(StoredResource, Machine)],
+        now: DateTime<Utc>,
+    ) {
+        let mut hung = self
+            .hung_status_checks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        hung.retain(|_, at| now.signed_duration_since(*at) < chrono::Duration::days(1));
+        machines.sort_by_key(|(_, machine)| hung.get(&machine.id).copied());
+    }
+
+    async fn observe_status(
+        &self,
+        machine: &Machine,
+        pool: &MachinePool,
+        credentials: Option<&serde_json::Value>,
+        id: &str,
+        now: DateTime<Utc>,
+        hanging: &mut HangingPools,
+    ) -> Option<ProviderRuntimeState> {
+        let started = std::time::Instant::now();
+        let observed = self
+            .deps
+            .machine_provider
+            .observe_runtime(pool.provider, &pool.provider_config, credentials, id)
+            .await;
+        let mut hung = self
+            .hung_status_checks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if hanging.observe(machine, started, observed.is_ok()) {
+            hung.insert(machine.id, now);
+        } else {
+            hung.remove(&machine.id);
+        }
+        observed.ok()
+    }
+
+    /// A worker that stops during a provider call leaves its reservation behind.
+    /// If the provider knows the resource by our name, queue its removal. The
+    /// exact snapshot check prevents a late response from publishing it. For
+    /// other providers the ID is unknown, so keep the quota for the operator.
+    pub(super) async fn maint_reclaim_interrupted_allocations(
+        &self,
+        now: DateTime<Utc>,
+    ) -> DomainResult<()> {
+        let mut rows = StateRows::new(self.deps.resources.as_ref(), KIND_MACHINE, "provisioning");
+        while let Some(row) = rows.next().await? {
+            let Some(mut machine) = scoped_machine(&row) else {
+                continue;
+            };
+            if machine.kind != MachineKind::Pool
+                || now.signed_duration_since(row.created_at)
+                    < chrono::Duration::minutes(INTERRUPTED_ALLOCATION_MINUTES)
+            {
+                continue;
+            }
+            let by_name = maintenance_pool(&self.deps, &self.secret_skill_memory, &machine)
+                .await
+                .is_ok_and(|(pool, _)| pool.provider.resource_id_is_allocation_name());
+            if !by_name {
+                tracing::warn!(machine_id = %machine.id, name = %machine.name,
+                    "interrupted allocation needs an operator: look for this machine at the provider");
+                continue;
+            }
+            self.runtime.abandon_initial_machine(&machine).await?;
+            machine.provider_resource_id = Some(machine.name.clone());
+            machine.lifecycle.reason = "provision_unconfirmed".into();
+            machine.status = MachineStatus::Deleting;
+            machine.updated_at = now;
+            let pending = StoredResource {
+                state: Some("deleting".into()),
+                payload: serde_json::json!(&machine),
+                updated_at: now,
+                ..row.clone()
+            };
+            self.deps
+                .resources
+                .compare_and_write(vec![(Some(row), pending)])
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn maint_remove_pool_machines(
+        &self,
+        state: &str,
+        now: DateTime<Utc>,
+        hanging: &mut HangingPools,
+    ) -> DomainResult<usize> {
+        let mut rows = StateRows::new(self.deps.resources.as_ref(), KIND_MACHINE, state);
+        let mut deleted = 0;
+        while let Some(row) = rows.next().await? {
+            let Some(machine) = scoped_machine(&row) else {
+                continue;
+            };
+            if machine.lifecycle.delete_failed || deletion_in_flight(&machine, now) {
+                continue;
+            }
+            deleted += self.remove_machine(&row, &machine, now, hanging).await?;
+        }
+        Ok(deleted)
+    }
+
+    /// Start with the oldest attempt. After a hanging one, the pool's next
+    /// cycle then starts with another machine.
+    pub(super) async fn maint_retry_failed_deletions(
         &self,
         state: &str,
         now: DateTime<Utc>,
     ) -> DomainResult<usize> {
         let mut rows = StateRows::new(self.deps.resources.as_ref(), KIND_MACHINE, state);
-        let mut deleted = 0;
+        let mut failed = Vec::new();
         while let Some(row) = rows.next().await? {
+            // An attempt of this cycle has the time `now`.
             if let Some(machine) = scoped_machine(&row)
-                && finish_machine_deletion(
-                    &self.deps,
-                    &self.secret_skill_memory,
-                    &row,
-                    &machine,
-                    now,
-                )
-                .await?
+                && machine.lifecycle.delete_failed
+                && machine.updated_at < now
             {
-                deleted += 1;
+                failed.push((row, machine));
             }
         }
+        failed.sort_by_key(|(_, machine)| machine.updated_at);
+        let mut hanging = HangingPools::default();
+        let mut deleted = 0;
+        for (row, machine) in failed {
+            deleted += self
+                .remove_machine(&row, &machine, now, &mut hanging)
+                .await?;
+        }
         Ok(deleted)
+    }
+
+    async fn remove_machine(
+        &self,
+        row: &StoredResource,
+        machine: &Machine,
+        now: DateTime<Utc>,
+        hanging: &mut HangingPools,
+    ) -> DomainResult<usize> {
+        if hanging.contains(machine) {
+            return Ok(0);
+        }
+        let started = std::time::Instant::now();
+        let done =
+            finish_machine_deletion(&self.deps, &self.secret_skill_memory, row, machine, now)
+                .await?;
+        hanging.observe(machine, started, done);
+        Ok(usize::from(done))
     }
 
     pub async fn delete_machine(
@@ -117,13 +281,23 @@ impl PlatformService {
             .auth_org
             .org_write(ctx, org, Action::MachineManage)
             .await?;
+        let entry = self.audit.succeeded(
+            Some(org),
+            None,
+            Some(ctx.principal_id),
+            AuditCategory::MachineDaemon,
+            "machine.deleted",
+            Some(machine.encode()),
+            serde_json::json!({}),
+        );
         request_machine_deletion(
-            &self.deps,
+            &self.audit,
             &self.secret_skill_memory,
             tx,
             org,
             None,
             machine,
+            entry,
         )
         .await
     }
@@ -159,24 +333,38 @@ impl PlatformService {
             ));
         }
         let now = self.deps.clock.now();
+        let mut entries = Vec::new();
         for grant in tx.list(KIND_POOL_GRANT, filter).await? {
             tx.remove(&grant, now).await?;
+            let project = grant.project_id.as_deref();
+            entries.push(self.audit.succeeded(
+                Some(org),
+                project.and_then(|id| PublicId::parse(IdKind::Project, id).ok()),
+                Some(ctx.principal_id),
+                AuditCategory::Rbac,
+                "grant.revoked",
+                Some(grant.id),
+                serde_json::json!({"grant_kind": KIND_POOL_GRANT, "resource_id": pool.id}),
+            ));
         }
         tx.remove(&pool, now).await?;
-        tx.commit().await
+        self.audit.commit_with_audit(tx, entries).await
     }
 }
 
 /// Fence sessions and revoke access before contacting a provider. All three
 /// entry points use the same retryable deletion state as maintenance.
+/// The audit entry commits with the revoked access and lists it.
 pub(crate) async fn request_machine_deletion(
-    deps: &AppDeps,
+    audit: &AuditService,
     secrets: &SecretSkillMemoryService,
     mut tx: Box<dyn ResourceWritePort>,
     org: PublicId,
     project: Option<PublicId>,
     id: PublicId,
+    mut entry: AuditRecordInput,
 ) -> DomainResult<()> {
+    let deps = &audit.deps;
     let mid = id.encode();
     tx.lock(KIND_DAEMON_RUNTIME, &mid).await?;
     let row = tx
@@ -219,10 +407,11 @@ pub(crate) async fn request_machine_deletion(
             "pool machine has no confirmed provider resource yet",
         ));
     }
-    withdraw_machine_access(&mut *tx, &machine, now).await?;
+    let revoked = withdraw_machine_access(&mut *tx, &machine, now).await?;
+    entry.details["revoked"] = serde_json::json!(revoked);
     if machine.kind == MachineKind::Byo {
         tx.remove(&row, now).await?;
-        return tx.commit().await;
+        return audit.commit_with_audit(tx, vec![entry]).await;
     }
     machine.lifecycle.reason = "requested".into();
     machine.status = MachineStatus::Deleting;
@@ -234,7 +423,7 @@ pub(crate) async fn request_machine_deletion(
         ..row.clone()
     };
     tx.replace(&row, &pending).await?;
-    tx.commit().await?;
+    audit.commit_with_audit(tx, vec![entry]).await?;
     if !finish_machine_deletion(deps, secrets, &pending, &machine, now).await? {
         return Err(DomainError::new(
             ErrorCode::UpstreamUnavailable,
@@ -305,19 +494,22 @@ pub(crate) async fn retire_agent_machines(
     Ok(())
 }
 
+/// Returns the IDs of the revoked daemon tokens and grants.
 async fn withdraw_machine_access(
     tx: &mut dyn ResourceWritePort,
     machine: &Machine,
     now: DateTime<Utc>,
-) -> DomainResult<()> {
+) -> DomainResult<Vec<String>> {
     let mid = machine.id.encode();
     let filter = ResourceFilter {
         parent_id: Some(&mid),
         ..Default::default()
     };
+    let mut revoked = Vec::new();
     for kind in [KIND_DAEMON_TOKEN, KIND_MACHINE_GRANT] {
         for row in tx.list(kind, filter).await? {
             tx.remove(&row, now).await?;
+            revoked.push(row.id);
         }
     }
     for row in tx.list(KIND_DAEMON_RUNTIME, filter).await? {
@@ -332,7 +524,20 @@ async fn withdraw_machine_access(
         }
     }
     daemon_runtime::live_processes(tx, machine, Some(now)).await?;
-    Ok(())
+    Ok(revoked)
+}
+
+/// Longer than a provider request may take.
+const DELETE_ATTEMPT_SECONDS: i64 = 60;
+
+/// A caller is still waiting for its own provider request. Competing with it
+/// would report a failed deletion to that caller although the resource is gone.
+fn deletion_in_flight(machine: &Machine, now: DateTime<Utc>) -> bool {
+    let lifecycle = &machine.lifecycle;
+    machine.status == MachineStatus::Deleting
+        && !lifecycle.delete_failed
+        && (lifecycle.delete_attempts > 0 || lifecycle.reason == "requested")
+        && now - machine.updated_at < chrono::Duration::seconds(DELETE_ATTEMPT_SECONDS)
 }
 
 async fn finish_machine_deletion(
@@ -343,6 +548,13 @@ async fn finish_machine_deletion(
     now: DateTime<Utc>,
 ) -> DomainResult<bool> {
     if machine.kind != MachineKind::Pool {
+        return Ok(false);
+    }
+    // Until then, a 404 does not prove that the resource will not appear.
+    if machine.allocation_unconfirmed()
+        && now.signed_duration_since(row.created_at)
+            < chrono::Duration::minutes(UNCONFIRMED_ALLOCATION_GRACE_MINUTES)
+    {
         return Ok(false);
     }
     let mut claimed = row.clone();

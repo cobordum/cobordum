@@ -48,6 +48,8 @@ EXPECTED_WORKSPACE_CRATES = [
     "cobordum-daemon",
 ]
 
+CONTAINER_PLATFORMS = ("linux/amd64", "linux/arm64")
+
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
@@ -115,8 +117,8 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def container_spdx_identity(path: Path, metrics: Dict[str, Any]) -> Tuple[str, str]:
-    """Return both the Syft file checksum and the exact OCI digest it describes."""
+def container_spdx_identity(path: Path, metrics: Dict[str, Any], platform_name: str) -> Dict[str, str]:
+    """Return the Syft file checksum and the OCI digest it describes, which must be this platform's manifest."""
     def has_text(value: Any) -> bool:
         return isinstance(value, str) and bool(value.strip())
 
@@ -126,7 +128,7 @@ def container_spdx_identity(path: Path, metrics: Dict[str, Any]) -> Tuple[str, s
     if (
         ghcr["pushed"] is not True or not has_text(image)
         or metrics["image"] != f"{image}@{digest}"
-        or not isinstance(children, dict) or set(children) != {"linux/amd64", "linux/arm64"}
+        or not isinstance(children, dict) or set(children) != set(CONTAINER_PLATFORMS)
         or sorted(children) != sorted(ghcr["verified_platforms"])
         or not all(has_text(x) and re.fullmatch(r"sha256:[0-9a-f]{64}", x) for x in [digest, *children.values()])
         or len({digest, *children.values()}) != 3
@@ -134,7 +136,7 @@ def container_spdx_identity(path: Path, metrics: Dict[str, Any]) -> Tuple[str, s
         raise ValueError("invalid published image or platform digests")
 
     # Syft v1.57.2 writes its selected image manifest checksum on the
-    # container package. The index itself can have a different digest.
+    # container package. The index has a different digest and covers no layers.
     raw = path.read_bytes()
     doc = json.loads(raw, object_pairs_hook=unique_keys)
     if (
@@ -154,18 +156,25 @@ def container_spdx_identity(path: Path, metrics: Dict[str, Any]) -> Tuple[str, s
     checksums = [c["checksumValue"] for c in roots[0].get("checksums", []) if c["algorithm"] == "SHA256"]
     if (
         len(checksums) != 1 or not isinstance(checksums[0], str)
-        or f"sha256:{checksums[0]}" not in {digest, *children.values()}
+        or f"sha256:{checksums[0]}" != children[platform_name]
     ):
-        raise ValueError("SPDX container checksum does not match the published image")
-    return sha256_bytes(raw), f"sha256:{checksums[0]}"
+        raise ValueError(f"SPDX container checksum does not match the published {platform_name} manifest")
+    return {"sha256": sha256_bytes(raw), "subject_digest": children[platform_name]}
 
 
-def container_spdx_sha256(path: Path, metrics: Dict[str, Any]) -> str:
+def container_spdx_sha256(path: Path, metrics: Dict[str, Any], platform_name: str) -> str:
     """Verify the attestation target before accepting or packaging an existing measurement."""
-    checksum, subject = container_spdx_identity(path, metrics)
-    if metrics.get("spdx_subject_digest") != subject:
+    observed = container_spdx_identity(path, metrics, platform_name)
+    recorded = metrics["spdx"]
+    if set(recorded) != set(CONTAINER_PLATFORMS):
+        raise ValueError("expected one recorded SPDX inventory for each platform")
+    if recorded[platform_name]["subject_digest"] != observed["subject_digest"]:
         raise ValueError("SPDX subject differs from its recorded attestation target")
-    return checksum
+    return observed["sha256"]
+
+
+def container_spdx_name(platform_name: str) -> str:
+    return f"container-spdx-{platform_name.split('/')[1]}.json"
 
 
 def canonical_json_bytes(obj: Any) -> bytes:

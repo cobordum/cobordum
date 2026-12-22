@@ -264,6 +264,36 @@ impl AgentRuntimeService {
         published
     }
 
+    /// Stop the request whose allocation was interrupted. A worker that still
+    /// holds the reservation then fails its publication check.
+    pub(crate) async fn abandon_initial_machine(&self, machine: &Machine) -> DomainResult<()> {
+        let Some(owner) = machine.owner_agent_id else {
+            return Ok(());
+        };
+        let jobs = self
+            .deps
+            .resources
+            .list(
+                KIND_INITIAL_MACHINES,
+                Some(&machine.org_id.encode()),
+                None,
+                Some(&owner.encode()),
+                false,
+            )
+            .await?;
+        let error = DomainError::new(
+            ErrorCode::UpstreamUnavailable,
+            "machine allocation was interrupted",
+        );
+        for job in jobs.iter().filter(|job| {
+            job.state.as_deref() == Some("reserved")
+                && job.payload["machine_id"] == machine.id.encode()
+        }) {
+            self.record_initial_failure(job, &error).await;
+        }
+        Ok(())
+    }
+
     pub(super) async fn record_initial_failure(&self, prior: &StoredResource, error: &DomainError) {
         let mut failed = prior.clone();
         failed.state = Some("failed".into());

@@ -304,7 +304,6 @@ impl AgentRuntimeService {
             updated_at: now,
         };
         if let Some(machine) = target {
-            let dispatch = self.get_daemon_dispatch().await.ok_or_else(unavailable)?;
             let pool_name = if let Some(id) = machine.machine_pool_id {
                 self.deps
                     .resources
@@ -376,22 +375,46 @@ impl AgentRuntimeService {
             row.payload["source_turn_sequence"] = json!(agent.turn_counter);
             tx.insert(&row).await?;
             tx.commit().await?;
-            if let Err(err) = dispatch.dispatch_message(machine.id, runtime, offer).await {
+            if let Err(err) = self.send_to_daemon(machine.id, runtime, offer).await {
                 self.deps
                     .resources
                     .soft_delete_if_unchanged(&row, self.deps.clock.now())
                     .await?;
                 return Err(err);
             }
-            let deadline = Instant::now() + Duration::from_millis(wait_ms.unwrap_or(1_000));
-            while process.state.is_live() && Instant::now() < deadline {
-                tokio::time::sleep(
-                    Duration::from_millis(25)
-                        .min(deadline.saturating_duration_since(Instant::now())),
-                )
+            // A cancellation after the commit can send its stop before the
+            // offer. The daemon ignored that one, so send another.
+            let running = self
+                .deps
+                .resources
+                .get(KIND_TOOL_CALL, &tc.id.encode())
+                .await?
+                .is_some_and(|row| row.state.as_deref() == Some("running"));
+            if !running {
+                self.stop_processes(vec![super::lifecycle::Termination {
+                    machine: machine.id,
+                    runtime,
+                    process: process_id,
+                }])
                 .await;
-                process = scoped_process(&self.process_row(process_id).await?, agent)?;
+                return Err(DomainError::conflict("tool call canceled"));
             }
+            let deadline = Instant::now() + Duration::from_millis(wait_ms.unwrap_or(1_000));
+            // Only this wait stops on cancellation. The daemon owns the
+            // process, and the cancel request terminates it separately.
+            process = self
+                .external_call(agent.id, tc.id, async {
+                    while process.state.is_live() && Instant::now() < deadline {
+                        tokio::time::sleep(
+                            Duration::from_millis(25)
+                                .min(deadline.saturating_duration_since(Instant::now())),
+                        )
+                        .await;
+                        process = scoped_process(&self.process_row(process_id).await?, agent)?;
+                    }
+                    Ok(process)
+                })
+                .await?;
             if matches!(process.state, ProcessState::Failed | ProcessState::Unknown) {
                 return Err(DomainError::new(
                     ErrorCode::UpstreamUnavailable,
@@ -402,15 +425,18 @@ impl AgentRuntimeService {
                 ));
             }
         } else {
+            // Dropping a local command kills its process group.
             let (code, output) = self
-                .deps
-                .local_exec
-                .run_command_with_cwd(
+                .external_call(
                     agent.id,
-                    if shell == "default" { "sh" } else { shell },
-                    command,
-                    cwd.as_deref(),
-                    30,
+                    tc.id,
+                    self.deps.local_exec.run_command_with_cwd(
+                        agent.id,
+                        if shell == "default" { "sh" } else { shell },
+                        command,
+                        cwd.as_deref(),
+                        30,
+                    ),
                 )
                 .await?;
             process.exit_code = Some(code);
@@ -516,7 +542,6 @@ impl AgentRuntimeService {
         let target = self
             .process_target(agent, compiled, Some(process.machine_id))
             .await?;
-        let dispatch = self.get_daemon_dispatch().await.ok_or_else(unavailable)?;
         let mut tx = self.deps.resources.begin_resource_write().await?;
         let runtime = session_for(&mut *tx, agent, &target, compiled).await?;
         if row.payload["runtime_id"] != runtime.encode() {
@@ -581,7 +606,7 @@ impl AgentRuntimeService {
         };
         tx.insert(&pending).await?;
         tx.commit().await?;
-        if let Err(err) = dispatch.dispatch_message(target.id, runtime, offer).await {
+        if let Err(err) = self.send_to_daemon(target.id, runtime, offer).await {
             self.deps
                 .resources
                 .soft_delete_if_unchanged(&pending, self.deps.clock.now())

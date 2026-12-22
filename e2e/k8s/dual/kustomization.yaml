@@ -1,0 +1,21 @@
+# Dual-sandbox mode: separate reasoning and execution workers with split secrets.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../direct
+  - ../../../deploy/k8s/dual-sandbox
+  - secrets.yaml
+images:
+  - {name: ghcr.io/cobordum/cobordum, newName: cobordum, newTag: e2e}
+replicas:
+  - {name: cobordum-worker, count: 0}
+patches:
+  - target: {kind: ConfigMap, name: cobordum-config}
+    patch: |-
+      - {op: replace, path: /data/COBORDUM_SANDBOX_MODE, value: dual}
+  # The autoscaler would start the unified worker again.
+  - patch: |-
+      $patch: delete
+      apiVersion: autoscaling/v2
+      kind: HorizontalPodAutoscaler
+      metadata: {name: cobordum-worker, namespace: cobordum}

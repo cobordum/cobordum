@@ -180,20 +180,6 @@ pub(super) async fn list_model_grants(
             false,
         )
         .await?;
-    let sort = page.sort.as_deref().unwrap_or("-created_at");
-    if !matches!(
-        sort,
-        "name" | "-name" | "created_at" | "-created_at" | "updated_at" | "-updated_at"
-    ) {
-        return Err(DomainError::validation("unknown grant sort order").into());
-    }
-    if page
-        .name
-        .as_ref()
-        .is_some_and(|s| !(1..=200).contains(&s.chars().count()))
-    {
-        return Err(DomainError::validation("invalid model name filter").into());
-    }
     let models: BTreeMap<_, _> = app
         .deps
         .resources
@@ -219,31 +205,12 @@ pub(super) async fn list_model_grants(
         let Some(provider) = providers.get(&model.model_provider_config_id.encode()) else {
             continue;
         };
-        if page
-            .name
-            .as_deref()
-            .is_none_or(|filter| super::page::name_matches(filter, &model.name))
-        {
-            grants.push((row, model, provider));
-        }
+        grants.push((row, model, provider));
     }
-    let (grants, next_cursor) = page.take(
-        &format!("grants/{project_id}"),
-        grants,
-        |(r, m, _)| {
-            let order = match sort.trim_start_matches('-') {
-                "name" => m.name.to_lowercase(),
-                "updated_at" => r
-                    .updated_at
-                    .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
-                _ => r
-                    .created_at
-                    .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
-            };
-            (order, r.id.clone())
-        },
-        sort.starts_with('-'),
-    )?;
+    let (grants, next_cursor) =
+        page.take_resources(&format!("grants/{project_id}"), grants, |(r, m, _)| {
+            (m.name.as_str(), r)
+        })?;
     let mut data = Vec::new();
     let mut legacy = Vec::new();
     for (row, model, provider) in grants {
@@ -370,12 +337,9 @@ pub(super) async fn list_model_providers(
         .resources
         .list(KIND_MODEL_PROVIDER, Some(&oid.encode()), None, None, false)
         .await?;
-    let (rows, next_cursor) = page.take(
-        &format!("providers/{oid}"),
-        rows,
-        |r| (r.created_at, r.id.clone()),
-        true,
-    )?;
+    let (rows, next_cursor) = page.take_resources(&format!("providers/{oid}"), rows, |r| {
+        (r.name.as_deref().unwrap_or_default(), r)
+    })?;
     let data: Vec<_> = rows
         .into_iter()
         .map(|r| ModelProviderConfig::from_row(oid, r).map(|p| provider_view(&p)))

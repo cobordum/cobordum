@@ -18,6 +18,7 @@ use cobordum_adapters::rate_limit::InMemoryGcraRateLimiter;
 use cobordum_adapters::storage_sql::UnifiedSqlStore;
 use cobordum_adapters::web_access::HttpWebAccessAdapter;
 use cobordum_app::Application;
+use cobordum_app::agent_runtime_service::daemon_relay::KIND_DAEMON_DISPATCH;
 use cobordum_app::agent_runtime_service::{
     AgentRecord, KIND_PROCESS, KIND_PROCESS_ACTION, KIND_TOOL_CALL, ToolCallRecord,
 };
@@ -36,8 +37,19 @@ use cobordum_ports::machine_provider::LocalExecPort;
 use cobordum_ports::model_provider::*;
 use serde_json::{Value, json};
 
+/// The second field moves the application's clock forward, in minutes.
 #[derive(Default)]
-struct Script(Mutex<Option<ModelToolCallRequest>>);
+struct Script(
+    Mutex<Option<ModelToolCallRequest>>,
+    std::sync::atomic::AtomicI64,
+);
+
+impl cobordum_ports::clock::ClockPort for Script {
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        let minutes = self.1.load(std::sync::atomic::Ordering::SeqCst);
+        SystemClock.now() + chrono::Duration::minutes(minutes)
+    }
+}
 
 #[async_trait]
 impl ModelProviderPort for Script {
@@ -217,7 +229,7 @@ async fn scripted_app(mode: SandboxIsolationMode, url: &str) -> (Application, Ar
             sandbox_mode: mode,
             ..Default::default()
         },
-        clock: Arc::new(SystemClock),
+        clock: script.clone(),
         ids: Arc::new(SystemIdGenerator),
         resources: store.clone(),
         events: store.clone(),
@@ -311,6 +323,7 @@ async fn fixture_with_database(
         ipc_socket: dir.join("fixture.sock"),
         require_pqc_grants: mode == SandboxIsolationMode::DualSandbox,
         broker_pubkey_json: None,
+        ws_connect_timeout: WS_CONNECT_TIMEOUT,
     };
     (
         Fixture {
@@ -431,6 +444,235 @@ async fn agent_stdin_and_stop_round_trip_through_real_daemon() {
 #[tokio::test]
 async fn dual_sandbox_forwards_existing_grant_to_strict_daemon() {
     exercise(SandboxIsolationMode::DualSandbox).await;
+}
+
+/// A worker without a socket of its own. It shares only the database with
+/// the API process, so it also proves that a lost wakeup is recovered.
+async fn worker_beside_api(dir: &Path) -> (Fixture, Fixture, DaemonSessionConfig) {
+    let url = format!("sqlite://{}?mode=rwc", dir.join("shared.db").display());
+    let (api, cfg) = fixture_with_database(SandboxIsolationMode::Direct, dir, &url).await;
+    let (app, script) = scripted_app(SandboxIsolationMode::Direct, &url).await;
+    let worker = Fixture {
+        app,
+        script,
+        ctx: api.ctx.clone(),
+        agent: api.agent.clone(),
+        machine: api.machine,
+    };
+    (api, worker, cfg)
+}
+
+#[tokio::test]
+async fn worker_process_reaches_a_daemon_connected_to_another_process() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_api, worker, cfg) = worker_beside_api(tmp.path()).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let supervisor = ProcessSupervisor::new();
+    let verifier = Arc::new(Mutex::new(BrokerPqcVerifier::empty()));
+    let slot = Arc::new(Mutex::new(None));
+    let calls = Arc::new(Mutex::new(HashMap::new()));
+    let (shutdown, mut shutdown_rx) = watch::channel(false);
+    let daemon = run_single_ws_session(
+        &cfg,
+        &client,
+        &verifier,
+        &supervisor,
+        &slot,
+        &calls,
+        &mut shutdown_rx,
+    );
+    let controller = async {
+        while !global_daemon_ws_hub().is_machine_connected(worker.machine) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let run = json!({"command": "read -r word && printf '%s' \"$word\"", "cwd": tmp.path(), "wait_ms": 100});
+        let started = worker.call("run_command", run.clone()).await;
+        assert_eq!(
+            started.outcome,
+            Some(ToolCallOutcome::Succeeded),
+            "{started:?}"
+        );
+        let id = worker.process("running").await["id"].clone();
+        // Larger than a sealed token may be, like every signed grant.
+        let word = "relayed".repeat(2_000);
+        let write = worker
+            .call(
+                "write_process",
+                json!({"process_id": id, "data": format!("{word}\n")}),
+            )
+            .await;
+        assert_eq!(write.outcome, Some(ToolCallOutcome::Succeeded), "{write:?}");
+        assert_eq!(worker.process("exited").await["output_buffer"], json!(word));
+        worker.call("run_command", run).await;
+        let id = worker.process("running").await["id"].clone();
+        let stop = worker
+            .call(
+                "stop_process",
+                json!({"process_id": id, "mode": "terminate"}),
+            )
+            .await;
+        assert_eq!(stop.outcome, Some(ToolCallOutcome::Succeeded), "{stop:?}");
+        assert_eq!(worker.process("killed").await["id"], id);
+        shutdown.send(true).unwrap();
+    };
+    let (result, _) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(daemon, controller)
+    })
+    .await
+    .unwrap();
+    assert!(result.unwrap());
+    let left = worker
+        .app
+        .deps
+        .resources
+        .list(KIND_DAEMON_DISPATCH, None, None, None, true)
+        .await
+        .unwrap();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[tokio::test]
+async fn unclaimed_relay_is_withdrawn_sealed_and_never_reaches_a_replacement() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (api, worker, cfg) = worker_beside_api(tmp.path()).await;
+    let runtime = register(&cfg).await;
+    let resources = &api.app.deps.resources;
+    // Connected according to the database, but its socket owner is stuck.
+    connect(&api, runtime).await;
+    let observe = async {
+        loop {
+            let rows = resources
+                .list(KIND_DAEMON_DISPATCH, None, None, None, false)
+                .await
+                .unwrap();
+            if let Some(row) = rows.into_iter().next() {
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let request = json!({"command": "printf private-marker", "cwd": tmp.path(), "wait_ms": 0});
+    let (attempt, stored) = tokio::join!(worker.call("run_command", request), observe);
+    assert_eq!(attempt.outcome, Some(ToolCallOutcome::Failed));
+    assert_eq!(stored.parent_id, Some(runtime.encode()));
+    assert!(!stored.payload.to_string().contains("private-marker"));
+    let claim = |id| api.app.agent_runtime.claim_daemon_message(api.machine, id);
+    assert!(claim(runtime).await.unwrap().is_none());
+
+    // Late delivery and delivery to another session are both refused.
+    resources.upsert(stored.clone()).await.unwrap();
+    assert!(
+        claim(PublicId::new(IdKind::DaemonRuntime))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    resources
+        .hard_delete(KIND_DAEMON_DISPATCH, &stored.id)
+        .await
+        .unwrap();
+    let mut late = stored.clone();
+    late.created_at -= chrono::Duration::minutes(1);
+    resources.upsert(late).await.unwrap();
+    assert!(claim(runtime).await.unwrap().is_none());
+    api.app.platform.run_maintenance_cycle().await.unwrap();
+    assert!(
+        resources
+            .list(KIND_DAEMON_DISPATCH, None, None, None, true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// The stop of a cancellation can reach the daemon before the command it stops.
+#[tokio::test]
+async fn a_command_offered_after_its_cancellation_is_stopped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (api, worker, cfg) = worker_beside_api(tmp.path()).await;
+    let runtime = register(&cfg).await;
+    let resources = &api.app.deps.resources;
+    connect(&api, runtime).await;
+    *worker.script.0.lock().await = Some(ModelToolCallRequest {
+        provider_call_id: "late".into(),
+        name: "run_command".into(),
+        arguments: json!({"command": "true", "cwd": tmp.path(), "wait_ms": 0}),
+    });
+    let text = "run".to_owned();
+    let turn = worker.app.agent_runtime.send_input(
+        &worker.ctx,
+        worker.agent.org_id,
+        worker.agent.project_id,
+        worker.agent.id,
+        vec![ContentBlock::Text {
+            text,
+            metadata: None,
+        }],
+        AgentInputDeliveryMode::Queued,
+        None,
+        true,
+    );
+    let claim = async || {
+        loop {
+            let message = api
+                .app
+                .agent_runtime
+                .claim_daemon_message(api.machine, runtime)
+                .await
+                .unwrap();
+            if let Some(message) = message {
+                return message;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let daemon = async {
+        let calls = async || {
+            resources
+                .list(KIND_TOOL_CALL, None, None, None, false)
+                .await
+                .unwrap()
+        };
+        while resources
+            .list(KIND_DAEMON_DISPATCH, None, None, None, false)
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut call = calls().await.remove(0);
+        call.state = Some("canceled".into());
+        resources.upsert(call).await.unwrap();
+        let DaemonWsMessage::ProcessOffer { process_id, .. } = claim().await else {
+            panic!("expected the offer");
+        };
+        let stop = claim().await;
+        assert!(
+            matches!(stop, DaemonWsMessage::ProcessTerminate { process_id: id } if id == process_id)
+        );
+    };
+    let both = async { tokio::join!(turn, daemon) };
+    let _ = tokio::time::timeout(Duration::from_secs(30), both)
+        .await
+        .unwrap();
+}
+
+async fn connect(f: &Fixture, runtime: PublicId) {
+    let resources = &f.app.deps.resources;
+    let row = resources
+        .get("daemon_runtime", &runtime.encode())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut connected = row.clone();
+    connected.payload["socket_connected"] = json!(true);
+    assert!(
+        resources
+            .compare_and_write(vec![(Some(row), connected)])
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -589,6 +831,21 @@ async fn single_socket_claim_deduplicates_output_and_rejects_late_reports() {
     };
     let (mut socket, _) = tokio_tungstenite::connect_async(request()).await.unwrap();
     let report = Uuid::now_v7();
+    // Age every receipt beyond its retention and return how many remain.
+    let expire_receipts = async || {
+        let store = &f.app.deps.resources;
+        let kind = "daemon_process_report";
+        for mut row in store.list(kind, None, None, None, false).await.unwrap() {
+            row.created_at -= chrono::Duration::days(15);
+            row.updated_at = row.created_at;
+            // An update keeps the stored creation time.
+            store.hard_delete(kind, &row.id).await.unwrap();
+            store.upsert(row).await.unwrap();
+        }
+        f.app.platform.run_maintenance_cycle().await.unwrap();
+        let rows = store.list(kind, None, None, None, false).await.unwrap();
+        rows.len()
+    };
     for (report_id, event, expected) in [
         (
             report,
@@ -615,6 +872,11 @@ async fn single_socket_claim_deduplicates_output_and_rejects_late_reports() {
             json!({"process_id":id,"state":"running","output":"late"}),
             "rejected",
         ),
+        (
+            report,
+            json!({"process_id":id,"state":"running","output":"é"}),
+            "rejected",
+        ),
     ] {
         let sent = DaemonWsMessage::Report { report_id, event };
         socket
@@ -630,6 +892,12 @@ async fn single_socket_claim_deduplicates_output_and_rejects_late_reports() {
         assert!(
             matches!(ack,DaemonWsMessage::ReportAck {ack_status,report_id:k,..} if k==report_id && ack_status==expected)
         );
+        // The receipt of a live process still protects its output. Once the
+        // process is final, the last rows replay without any receipt.
+        if expected == "committed" {
+            let live = report_id == report;
+            assert_eq!(expire_receipts().await, usize::from(live));
+        }
     }
     let record = f.process("exited").await;
     assert_eq!(record["output_buffer"], "é");
@@ -861,6 +1129,46 @@ async fn pool_quota_and_cleanup_apply_to_confirmed_resources_only() {
 }
 
 #[tokio::test]
+async fn maintenance_leaves_a_deletion_in_progress_to_its_caller() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (f, _) = fixture(SandboxIsolationMode::Direct, tmp.path()).await;
+    let provider = MockServer::start().await;
+    let (pool, _) = pool_fixture(&f, &provider, SandboxProviderKind::E2b).await;
+    Mock::given(method("POST"))
+        .and(path("/sandboxes"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"sandboxID":"slow-1"})))
+        .mount(&provider)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(204).set_delay(Duration::from_millis(500)))
+        .expect(1)
+        .mount(&provider)
+        .await;
+    f.call("create_machine", json!({"machine_pool_id":pool}))
+        .await;
+    let rows = f
+        .app
+        .deps
+        .resources
+        .list(KIND_MACHINE, None, None, Some(&pool.encode()), false)
+        .await
+        .unwrap();
+    let machine = PublicId::parse(IdKind::Machine, &rows[0].id).unwrap();
+    let maintain = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        f.app.platform.run_maintenance_cycle().await.unwrap();
+    };
+    let (deleted, ()) = tokio::join!(
+        f.app
+            .platform
+            .delete_machine(&f.ctx, f.agent.org_id, machine),
+        maintain
+    );
+    deleted.unwrap();
+    provider.verify().await;
+}
+
+#[tokio::test]
 async fn failed_provider_rollback_preserves_id_without_issuing_credentials() {
     let tmp = tempfile::tempdir().unwrap();
     let (f, _) = fixture(SandboxIsolationMode::Direct, tmp.path()).await;
@@ -929,6 +1237,55 @@ async fn failed_provider_rollback_preserves_id_without_issuing_credentials() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn unconfirmed_docker_create_keeps_its_quota_until_it_is_removed_by_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (f, _) = fixture(SandboxIsolationMode::Direct, tmp.path()).await;
+    let provider = MockServer::start().await;
+    let (pool, _) = pool_fixture(&f, &provider, SandboxProviderKind::Docker).await;
+    Mock::given(method("POST"))
+        .and(path("/containers/create"))
+        .respond_with(ResponseTemplate::new(201).set_body_string("cut off"))
+        .expect(1)
+        .mount(&provider)
+        .await;
+    let create = f.call("create_machine", json!({})).await;
+    assert_eq!(create.outcome, Some(ToolCallOutcome::Failed));
+    let machines = || async {
+        f.app
+            .deps
+            .resources
+            .list(KIND_MACHINE, None, None, Some(&pool.encode()), false)
+            .await
+            .unwrap()
+    };
+    let rows = machines().await;
+    assert_eq!(rows.len(), 1);
+    let name = rows[0].name.clone().unwrap();
+    assert_eq!(rows[0].state.as_deref(), Some("deleting"));
+    assert_eq!(rows[0].payload["provider_resource_id"], name);
+    assert_eq!(
+        rows[0].payload["lifecycle"]["reason"],
+        "provision_unconfirmed"
+    );
+    // The reservation still counts, and an early 404 would prove nothing.
+    let create = f.call("create_machine", json!({})).await;
+    assert_eq!(create.outcome, Some(ToolCallOutcome::Failed));
+    f.app.platform.run_maintenance_cycle().await.unwrap();
+    assert_eq!(machines().await.len(), 1);
+    provider.verify().await;
+    provider.reset().await;
+    Mock::given(method("DELETE"))
+        .and(path(format!("/containers/{name}")))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&provider)
+        .await;
+    f.script.1.store(6, std::sync::atomic::Ordering::SeqCst);
+    f.app.platform.run_maintenance_cycle().await.unwrap();
+    assert!(machines().await.is_empty());
 }
 
 #[tokio::test]

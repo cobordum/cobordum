@@ -12,9 +12,38 @@ pub enum IpClass {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AllowlistEntry {
-    pub network: IpNet,
-    pub port: u16, // 0 means any port
+pub enum AllowlistEntry {
+    /// Private addresses that may be dialed. Port 0 means any port.
+    Network { network: IpNet, port: u16 },
+    /// A hostname that may be used with plain HTTP on this port only. It
+    /// grants no address: each one it resolves to must match a `Network`.
+    PlainHttpHost { host: String, port: u16 },
+}
+
+impl AllowlistEntry {
+    fn parse_plain_http_host(item: &str) -> DomainResult<Self> {
+        let invalid = || {
+            DomainError::validation(format!(
+                "invalid plain HTTP host '{item}': expected http://hostname:port"
+            ))
+        };
+        let url = Url::parse(item).map_err(|_| invalid())?;
+        match (url.host(), url.port_or_known_default()) {
+            (Some(url::Host::Domain(host)), Some(port))
+                if url.path() == "/"
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+                    && url.username().is_empty()
+                    && url.password().is_none() =>
+            {
+                Ok(Self::PlainHttpHost {
+                    host: host.to_owned(),
+                    port,
+                })
+            }
+            _ => Err(invalid()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -89,6 +118,10 @@ fn classify_v4(ip: Ipv4Addr) -> IpClass {
 }
 
 fn classify_v6(ip: Ipv6Addr) -> IpClass {
+    // Like 127.0.0.1. `localhost` usually resolves to both.
+    if ip == Ipv6Addr::LOCALHOST {
+        return IpClass::Private;
+    }
     let seg = ip.segments();
     // Never-allow IPv6 ranges (link-local fe80::/10, AWS/GCP/Oracle IMDS v6, Teredo, 6to4, NAT64 local)
     if (seg[0] & 0xffc0) == 0xfe80
@@ -124,6 +157,10 @@ impl SsrfPolicy {
                     "SSRF allowlist entries must not contain IPv6 zone IDs",
                 ));
             }
+            if item.starts_with("http://") {
+                entries.push(AllowlistEntry::parse_plain_http_host(item)?);
+                continue;
+            }
             let (addr_part, port) = split_optional_port(item)?;
             let network: IpNet = if addr_part.contains('/') {
                 addr_part
@@ -148,7 +185,7 @@ impl SsrfPolicy {
                     "SSRF allowlist cannot include never-allowed range '{item}'"
                 )));
             }
-            entries.push(AllowlistEntry { network, port });
+            entries.push(AllowlistEntry::Network { network, port });
         }
         Ok(Self {
             allowlist: entries,
@@ -165,11 +202,26 @@ impl SsrfPolicy {
                 if self.allow_loopback && ip.is_loopback() {
                     return true;
                 }
-                self.allowlist
-                    .iter()
-                    .any(|e| e.network.contains(&ip) && (e.port == 0 || e.port == port))
+                self.allowlist.iter().any(|e| {
+                    matches!(e, AllowlistEntry::Network { network, port: allowed }
+                        if network.contains(&ip) && (*allowed == 0 || *allowed == port))
+                })
             }
         }
+    }
+
+    fn allows_plain_http(&self, host: &str, port: u16) -> bool {
+        self.allowlist.iter().any(|e| {
+            matches!(e, AllowlistEntry::PlainHttpHost { host: allowed, port: allowed_port }
+                if allowed.eq_ignore_ascii_case(host) && *allowed_port == port)
+        })
+    }
+
+    /// Dial-time check of an address that `host` resolved to. A host that may
+    /// use plain HTTP must stay inside the private network.
+    pub fn is_resolved_ip_allowed(&self, host: &str, raw_ip: IpAddr, port: u16) -> bool {
+        self.is_ip_allowed(raw_ip, port)
+            && !(self.allows_plain_http(host, port) && classify_ip(raw_ip) == IpClass::Public)
     }
 
     /// Checks whether `raw_ip` is permitted by this SSRF policy for any port (matching only
@@ -184,16 +236,18 @@ impl SsrfPolicy {
                 if self.allow_loopback && ip.is_loopback() {
                     return true;
                 }
-                self.allowlist
-                    .iter()
-                    .any(|e| e.port == 0 && e.network.contains(&ip))
+                self.allowlist.iter().any(|e| {
+                    matches!(e, AllowlistEntry::Network { network, port: 0 } if network.contains(&ip))
+                })
             }
         }
     }
 
-    /// Returns true if any allowlist entry restricts access to a specific port (`e.port != 0`).
+    /// Returns true if any allowlist entry applies to a specific port only.
     pub fn has_port_scoped_allowlist_entries(&self) -> bool {
-        self.allowlist.iter().any(|e| e.port != 0)
+        self.allowlist
+            .iter()
+            .any(|e| !matches!(e, AllowlistEntry::Network { port: 0, .. }))
     }
 
     /// Validate customer-provided outbound endpoint URLs (webhooks, OTel exporters, MCP, models).
@@ -230,7 +284,8 @@ impl SsrfPolicy {
         match parsed.scheme() {
             "https" => {}
             "http" => {
-                let is_local = host.eq_ignore_ascii_case("localhost")
+                let is_local = self.allows_plain_http(host, port)
+                    || host.eq_ignore_ascii_case("localhost")
                     || host
                         .trim_matches(|c| c == '[' || c == ']')
                         .parse::<IpAddr>()
@@ -318,6 +373,12 @@ mod tests {
         assert!(policy.is_ip_allowed_any_port(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
         // Loopback allowed when allow_loopback=true
         assert!(policy.is_ip_allowed(IpAddr::V4(Ipv4Addr::LOCALHOST), 11434));
+        for (ip, allowed) in [("::1", true), ("::", false), ("::2", false)] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert_eq!(policy.is_ip_allowed(ip, 11434), allowed, "{ip}");
+            let strict = SsrfPolicy::parse_allowlist("", false).unwrap();
+            assert!(!strict.is_ip_allowed(ip, 11434), "{ip}");
+        }
         assert!(policy.is_ip_allowed_any_port(IpAddr::V4(Ipv4Addr::LOCALHOST)));
     }
 
@@ -347,5 +408,60 @@ mod tests {
         let unscoped = SsrfPolicy::parse_allowlist("10.0.1.5", false).unwrap();
         assert!(!unscoped.has_port_scoped_allowlist_entries());
         assert!(unscoped.is_ip_allowed_any_port(ip));
+    }
+
+    #[test]
+    fn plain_http_needs_the_exact_listed_host_and_port() {
+        let policy =
+            SsrfPolicy::parse_allowlist("http://Model.Internal:11434, 10.0.1.0/24:11434", false)
+                .unwrap();
+        assert!(policy.has_port_scoped_allowlist_entries());
+        let validate = |url: &str| policy.validate_endpoint_url(url, "model_provider");
+        assert!(validate("http://model.internal:11434/api/chat").is_ok());
+        assert!(validate("http://MODEL.internal:11434").is_ok());
+        for other in [
+            "http://model.internal/",
+            "http://model.internal:8080/",
+            "http://other.internal:11434/",
+            "http://model.internal.example.com:11434/",
+        ] {
+            assert!(validate(other).is_err(), "{other}");
+        }
+        // Listing CIDRs alone never enabled plain HTTP by name.
+        let cidr = SsrfPolicy::parse_allowlist("10.0.1.0/24", false).unwrap();
+        assert!(
+            cidr.validate_endpoint_url("http://model.internal:11434", "model_provider")
+                .is_err()
+        );
+
+        // The name grants no address, and must not lead to the internet.
+        let resolved = |host: &str, ip: &str, port| {
+            policy.is_resolved_ip_allowed(host, ip.parse().unwrap(), port)
+        };
+        assert!(resolved("model.internal", "10.0.1.5", 11434));
+        assert!(!resolved("model.internal", "10.0.2.5", 11434));
+        assert!(!resolved("model.internal", "1.1.1.1", 11434));
+        assert!(!resolved("model.internal", "169.254.169.254", 11434));
+        assert!(resolved("model.internal", "1.1.1.1", 443));
+        assert!(resolved("other.example", "1.1.1.1", 11434));
+
+        let default_port = SsrfPolicy::parse_allowlist("http://model.internal", false).unwrap();
+        assert!(
+            default_port
+                .validate_endpoint_url("http://model.internal:80/v1", "model_provider")
+                .is_ok()
+        );
+        for bad in [
+            "http://10.0.1.5:11434",
+            "http://[fd12::1]:11434",
+            "http://user@model.internal",
+            "http://model.internal/path",
+            "http://model.internal?x=1",
+            "http://",
+            "https://model.internal",
+            "model.internal:11434",
+        ] {
+            assert!(SsrfPolicy::parse_allowlist(bad, false).is_err(), "{bad}");
+        }
     }
 }

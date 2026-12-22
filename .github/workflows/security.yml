@@ -89,6 +89,8 @@ jobs:
         with:
           scan-type: "config"
           scan-ref: "."
+          # Disposable test fixtures. Their nested engine must be privileged.
+          skip-dirs: "e2e"
           severity: "CRITICAL,HIGH"
           format: "json"
           output: "target/evidence/trivy-config.json"

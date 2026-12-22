@@ -99,6 +99,10 @@ pub struct LearningGenerationRecord {
     pub candidate_score_pct: u8,
     pub delta_pct: i16,
     pub lessons_distilled: Vec<DistilledLesson>,
+    /// The lessons or their base config derive from untrusted content. They
+    /// are not saved to shared memory, whose files count as trusted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untrusted_lessons: bool,
     pub outcome: GenerationOutcome,
     pub completed_at: DateTime<Utc>,
 }

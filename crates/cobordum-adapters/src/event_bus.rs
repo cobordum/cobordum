@@ -200,6 +200,46 @@ impl PostgresNotifyEventBus {
     }
 }
 
+/// Choose what remote instances receive. NOTIFY limits a payload to 8000
+/// bytes. `None` means no useful notification fits.
+fn wire_payload(
+    origin: Uuid,
+    stream_agent_id: PublicId,
+    event: SseStreamEvent,
+) -> DomainResult<Option<String>> {
+    fn encode(payload: &impl Serialize) -> DomainResult<String> {
+        serde_json::to_string(payload).map_err(|e| DomainError::internal(e.to_string()))
+    }
+    let mut envelope = PgStreamEnvelope {
+        origin_instance_id: Some(origin),
+        agent_id: stream_agent_id,
+        event,
+    };
+    let full = encode(&envelope)?;
+    if full.len() < PG_NOTIFY_SAFE_MAX_BYTES {
+        return Ok(Some(full));
+    }
+    match &mut envelope.event {
+        // The listener reads the stored row. Carry both the routing channel
+        // and the row's owner.
+        SseStreamEvent::AgentEvent(event) => encode(&PgReplayWakeupEnvelope {
+            origin_instance_id: Some(origin),
+            stream_agent_id,
+            event_agent_id: event.agent_id,
+            sequence: Some(event.sequence),
+        })
+        .map(Some),
+        // Nothing can replay a tool update. Consumers already fetch the call
+        // when its input is missing, so report the state without it.
+        SseStreamEvent::ToolCallUpdate(update) => {
+            update.input = None;
+            encode(&envelope).map(|slim| Some(slim).filter(|s| s.len() < PG_NOTIFY_SAFE_MAX_BYTES))
+        }
+        // Model previews are superseded by the durable output event.
+        SseStreamEvent::ModelOutputDelta(_) | SseStreamEvent::Error { .. } => Ok(None),
+    }
+}
+
 async fn listen(pool: &PgPool, local: &InMemoryEventBus, origin: Uuid) -> Result<(), sqlx::Error> {
     let mut listener = PgListener::connect_with(pool).await?;
     listener
@@ -266,29 +306,9 @@ impl EventBusPort for PostgresNotifyEventBus {
             .publish_agent_stream(root_or_agent_id, event.clone())
             .await?;
 
-        let (event_agent_id, sequence) = match &event {
-            SseStreamEvent::AgentEvent(ev) => (ev.agent_id, Some(ev.sequence)),
-            _ => (root_or_agent_id, None),
-        };
-        let full_payload = serde_json::to_string(&PgStreamEnvelope {
-            origin_instance_id: Some(self.origin_instance_id),
-            agent_id: root_or_agent_id,
-            event,
-        })
-        .map_err(|e| DomainError::internal(e.to_string()))?;
-
-        let wire_payload = if full_payload.len() < PG_NOTIFY_SAFE_MAX_BYTES {
-            full_payload
-        } else {
-            // Oversized payloads (>= 7500 bytes) emit a compact wakeup pointer carrying both
-            // routing channel (`stream_agent_id`) and DB row owner (`event_agent_id`).
-            serde_json::to_string(&PgReplayWakeupEnvelope {
-                origin_instance_id: Some(self.origin_instance_id),
-                stream_agent_id: root_or_agent_id,
-                event_agent_id,
-                sequence,
-            })
-            .map_err(|e| DomainError::internal(e.to_string()))?
+        let Some(wire_payload) = wire_payload(self.origin_instance_id, root_or_agent_id, event)?
+        else {
+            return Ok(());
         };
 
         sqlx::query("SELECT pg_notify('cobordum_agent_events', $1)")
@@ -332,7 +352,103 @@ impl EventBusPort for PostgresNotifyEventBus {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use cobordum_domain::events::{
+        ModelDeltaKind, ModelOutputDeltaEvent, StreamDeltaError, ToolCallUpdateEvent,
+    };
+    use cobordum_domain::execution::ToolCallState;
     use cobordum_domain::public_id::IdKind;
+
+    fn ready_update(input: String) -> ToolCallUpdateEvent {
+        let agent = PublicId::new(IdKind::Agent);
+        ToolCallUpdateEvent {
+            org_id: PublicId::new(IdKind::Organization),
+            project_id: PublicId::new(IdKind::Project),
+            agent_id: agent,
+            agent_profile_id: None,
+            parent_agent_id: None,
+            root_agent_id: agent,
+            tool_call_id: PublicId::new(IdKind::ToolCall),
+            parent_tool_call_id: None,
+            state: ToolCallState::Ready,
+            name: Some("lookup_ticket".to_owned()),
+            input: Some(serde_json::json!({"body": input})),
+            interaction_update: None,
+        }
+    }
+
+    #[test]
+    fn oversized_tool_updates_drop_only_their_input() {
+        let origin = Uuid::new_v4();
+        for (size, kept) in [(100, true), (20 * 1024, false)] {
+            let mut update = ready_update("x".repeat(size));
+            let agent = update.agent_id;
+            let raw = wire_payload(
+                origin,
+                agent,
+                SseStreamEvent::ToolCallUpdate(update.clone()),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(raw.len() < PG_NOTIFY_SAFE_MAX_BYTES);
+            let sent: PgStreamEnvelope = serde_json::from_str(&raw).unwrap();
+            if !kept {
+                update.input = None;
+            }
+            assert_eq!(sent.agent_id, agent);
+            assert_eq!(sent.origin_instance_id, Some(origin));
+            assert_eq!(sent.event, SseStreamEvent::ToolCallUpdate(update));
+        }
+    }
+
+    #[test]
+    fn oversized_model_previews_send_no_useless_notification() {
+        let event = SseStreamEvent::ModelOutputDelta(ModelOutputDeltaEvent {
+            agent_id: None,
+            turn_id: PublicId::new(IdKind::AgentTurn),
+            model_call_context_id: PublicId::new(IdKind::ModelCallContext),
+            seq: 1,
+            source_seq_start: 1,
+            source_seq_end: 1,
+            coalesced_count: 1,
+            event: ModelDeltaKind::Error {
+                error: StreamDeltaError {
+                    message: "x".repeat(PG_NOTIFY_SAFE_MAX_BYTES),
+                },
+            },
+        });
+        let agent = PublicId::new(IdKind::Agent);
+        assert_eq!(wire_payload(Uuid::nil(), agent, event).unwrap(), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated disposable COBORDUM_TEST_POSTGRES_URL"]
+    async fn oversized_tool_update_crosses_independent_pools() {
+        let url = std::env::var("COBORDUM_TEST_POSTGRES_URL").unwrap();
+        let remote = PostgresNotifyEventBus::new(PgPool::connect(&url).await.unwrap());
+        let sender = PostgresNotifyEventBus::new(PgPool::connect(&url).await.unwrap());
+        remote.spawn_listener();
+        let mut expected = ready_update("x".repeat(20 * 1024));
+        let agent = expected.agent_id;
+        let mut stream = remote.subscribe_agent_stream(agent).await.unwrap();
+        let event = SseStreamEvent::ToolCallUpdate(expected.clone());
+        expected.input = None;
+        // LISTEN starts asynchronously, so repeat until the first arrival.
+        let received = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                sender
+                    .publish_agent_stream(agent, event.clone())
+                    .await
+                    .unwrap();
+                let wait = std::time::Duration::from_millis(200);
+                if let Ok(received) = tokio::time::timeout(wait, stream.next()).await {
+                    return received.unwrap();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(received, SseStreamEvent::ToolCallUpdate(expected));
+    }
 
     #[tokio::test]
     async fn in_memory_bus_prunes_idle_channels_and_delivers_active_events() {

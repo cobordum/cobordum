@@ -132,3 +132,64 @@ fn help_shows_environment_variable_names_without_bearer_or_database_credentials(
     assert!(!help.contains("dummy-"));
     assert!(help.contains("proj_"));
 }
+
+#[test]
+fn validate_accepts_json_that_escapes_characters_as_surrogate_pairs() {
+    let temp = tempfile::tempdir().unwrap();
+    let manifest = temp.path().join("agent.json");
+    let text = r#"{"version":"v1","instruction":"Smile \ud83d\ude00","model":{"provider_config":"local","name":"demo"}}"#;
+    std::fs::write(&manifest, text).unwrap();
+    let out = cli().arg("validate").arg(&manifest).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+/// Which side sees the signal first is random, so try with several.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_works_while_a_worker_answer_is_read_from_stdin() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let run = PublicId::new(IdKind::OpenFactoryRun).encode();
+    let question = PublicId::new(IdKind::AgentInteraction).encode();
+    let mut children: Vec<_> = (0..8)
+        .map(|_| {
+            cli()
+                .args(["factory", "worker", &run, "--question", &question])
+                .args(["--resolution", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for child in &mut children {
+        // A busy computer can take many seconds to start the program. This is
+        // more than a pipe holds, so it returns once the program reads.
+        let text = vec![b' '; 1024 * 1024];
+        child.stdin.as_mut().unwrap().write_all(&text).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    for child in &mut children {
+        assert!(child.try_wait().unwrap().is_none(), "it must wait");
+        Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap();
+        // The runtime waits 5 seconds for its own blocked threads.
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.and_then(|status| status.code()), Some(130));
+    }
+}

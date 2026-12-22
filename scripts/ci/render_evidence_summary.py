@@ -150,7 +150,7 @@ def render_markdown(manifest_path: Path, max_bytes: int = 60000) -> str:
                         f"- **Image**: `{ghcr.get('image')}`",
                         f"- **Multi-Arch Digest**: `{ghcr.get('digest')}`",
                         f"- **Platforms**: `{', '.join(ghcr.get('verified_platforms', []))}`",
-                        f"- **Tags**: {', '.join(f'`{t}`' for t in ghcr.get('tags', []))}",
+                        f"- **Release Tags** (applied after the CD evidence gate): {', '.join(f'`{t}`' for t in ghcr.get('tags', []))}",
                     ]
                 )
 

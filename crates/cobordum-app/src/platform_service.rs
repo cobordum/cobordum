@@ -51,11 +51,13 @@ use crate::auth_org_service::{
 };
 use crate::context::AppDeps;
 use crate::secret_skill_memory_service::{
-    KIND_MEMORY_STORE, KIND_SECRET, KIND_SECRET_GRANT, KIND_SKILL_GRANT, SecretSkillMemoryService,
+    KIND_SECRET, KIND_SECRET_GRANT, KIND_SKILL_GRANT, SecretSkillMemoryService,
 };
 use chrono::{DateTime, Utc};
 use cobordum_domain::agent_config::ConfigSourceFormat;
-use cobordum_domain::audit::{AuditCategory, AuditOutcome};
+use cobordum_domain::audit::{
+    AuditCategory, AuditChainVerification, AuditOutcome, AuditRecordInput,
+};
 use cobordum_domain::bearer_token::{
     BearerTokenKind, encode_unbiased_secret_from_entropy, format_bearer_token, hash_token_sha256,
 };
@@ -110,6 +112,50 @@ pub const KIND_INTEGRATION_SUB: &str = "integration_subscription";
 
 mod mcp;
 pub use mcp::{COBORDUM_MCP_SERVER_TOOLS, McpRequest};
+
+/// How often due work repeats while machine providers are being contacted.
+const DUE_WORK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Default)]
+struct DueWork {
+    reaped_locks: usize,
+    expired_daemons: usize,
+    expired_processes: usize,
+    reaped_program_calls: usize,
+    closed_abandoned_turns: usize,
+    expired_custom_tools: usize,
+    deleted_webhook_deliveries: usize,
+    deleted_otel_deliveries: usize,
+    fired_crons: usize,
+    fired_scheduled_inputs: usize,
+    /// Reported at the end of the cycle.
+    trigger_error: Option<DomainError>,
+}
+
+impl DueWork {
+    fn add(&mut self, more: Self) {
+        self.reaped_locks += more.reaped_locks;
+        self.expired_daemons += more.expired_daemons;
+        self.expired_processes += more.expired_processes;
+        self.reaped_program_calls += more.reaped_program_calls;
+        self.closed_abandoned_turns += more.closed_abandoned_turns;
+        self.expired_custom_tools += more.expired_custom_tools;
+        self.deleted_webhook_deliveries += more.deleted_webhook_deliveries;
+        self.deleted_otel_deliveries += more.deleted_otel_deliveries;
+        self.fired_crons += more.fired_crons;
+        self.fired_scheduled_inputs += more.fired_scheduled_inputs;
+        self.trigger_error = more.trigger_error.or(self.trigger_error.take());
+    }
+}
+
+struct MachineWork {
+    provisioned: usize,
+    cleaned: usize,
+    deleted_idle: usize,
+    protected: usize,
+    deleted_denied: usize,
+    confirmed: usize,
+}
 
 /// These registered jobs currently collect candidate counts. Keep their
 /// observations visible without reporting that the named work ran.
@@ -243,7 +289,9 @@ pub struct PlatformService {
     runtime: AgentRuntimeService,
     secret_skill_memory: SecretSkillMemoryService,
     auth_org: AuthOrgService,
-    maintenance_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Also holds the time of the last successful full audit verification.
+    maintenance_lock: Arc<tokio::sync::Mutex<Option<DateTime<Utc>>>>,
+    hung_status_checks: machine_maintenance::HungStatusChecks,
 }
 
 impl std::fmt::Debug for PlatformService {
@@ -292,31 +340,27 @@ impl PlatformService {
             runtime,
             secret_skill_memory,
             auth_org,
-            maintenance_lock: Arc::new(tokio::sync::Mutex::new(())),
+            maintenance_lock: Arc::new(tokio::sync::Mutex::new(None)),
+            hung_status_checks: Default::default(),
         }
     }
 
-    async fn record_token_minted(
+    fn token_minted(
         &self,
         ctx: &AuthContext,
         org_id: PublicId,
         machine_id: PublicId,
         token_id: PublicId,
-    ) {
-        let _ = self
-            .audit
-            .record(
-                Some(org_id),
-                None,
-                Some(ctx.principal_id),
-                AuditCategory::MachineDaemon,
-                "daemon.token_minted",
-                Some(machine_id.encode()),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({"token_id": token_id.encode()}),
-            )
-            .await;
+    ) -> AuditRecordInput {
+        self.audit.succeeded(
+            Some(org_id),
+            None,
+            Some(ctx.principal_id),
+            AuditCategory::MachineDaemon,
+            "daemon.token_minted",
+            Some(machine_id.encode()),
+            serde_json::json!({"token_id": token_id.encode()}),
+        )
     }
 
     pub async fn create_grant(
@@ -438,21 +482,16 @@ impl PlatformService {
             deleted_at: None,
         };
         tx.insert(&rec).await?;
-        tx.commit().await?;
-        let _ = self
-            .audit
-            .record(
-                Some(org_id),
-                Some(project_id),
-                Some(ctx.principal_id),
-                AuditCategory::Rbac,
-                "grant.created",
-                Some(grant_id),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({"grant_kind": grant_kind, "resource_id": rid_s}),
-            )
-            .await;
+        let entry = self.audit.succeeded(
+            Some(org_id),
+            Some(project_id),
+            Some(ctx.principal_id),
+            AuditCategory::Rbac,
+            "grant.created",
+            Some(grant_id),
+            serde_json::json!({"grant_kind": grant_kind, "resource_id": rid_s}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(rec)
     }
 
@@ -597,55 +636,38 @@ impl PlatformService {
         const LEADER: &str = "cobordum_maintenance_leader";
         // The database lease belongs to this instance. Avoid re-entering it
         // locally, and renew during long scans without a detached renewer.
-        let Ok(_guard) = self.maintenance_lock.try_lock() else {
+        let Ok(mut fully_verified) = self.maintenance_lock.try_lock() else {
             return Ok(serde_json::json!({"leader": false}));
         };
         if !self.deps.health.try_advisory_leader_lock(LEADER).await? {
             return Ok(serde_json::json!({"leader": false}));
         }
-        let work = self.run_maintenance_as_leader();
-        tokio::pin!(work);
-        loop {
-            tokio::select! {
-                biased;
-                _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {
-                    if !self.deps.health.try_advisory_leader_lock(LEADER).await? {
-                        return Ok(serde_json::json!({"leader": false}));
-                    }
-                }
-                result = &mut work => return result,
-            }
-        }
+        while_leading(
+            std::time::Duration::from_secs(10),
+            || self.deps.health.try_advisory_leader_lock(LEADER),
+            self.run_maintenance_as_leader(&mut fully_verified),
+        )
+        .await
     }
 
-    async fn run_maintenance_as_leader(&self) -> DomainResult<serde_json::Value> {
+    async fn run_maintenance_as_leader(
+        &self,
+        fully_verified: &mut Option<DateTime<Utc>>,
+    ) -> DomainResult<serde_json::Value> {
+        let mut due = self.maint_due_work().await?;
         let now = self.deps.clock.now();
-        let reaped_locks = self.deps.events.reap_expired_runtime_locks().await?;
-        let expired_daemons = self.maint_expire_daemon_runtimes(now).await?;
-        let expired_processes = self.maint_expire_process_tools(now).await?;
-        let reaped_program_calls = self.maint_reap_program_tool_calls(now).await?;
-        let expired_custom_tools = self.maint_expire_custom_tools(now).await?;
         let resources = &*self.deps.resources;
         let observed_profiles = resources.count_live(KIND_AGENT_PROFILE, None).await?;
-        let deleted_webhook_deliveries = self
-            .maint_service_deliveries("webhook_delivery", now)
-            .await?;
-        let deleted_otel_deliveries = self
-            .maint_service_deliveries("otel_export_delivery", now)
-            .await?;
         let cleaned_auth_records = self.maint_cleanup_auth_state(now).await?;
         let cleaned_integration_states = self.maint_cleanup_integration_states(now).await?;
         let (cleaned_completed_inbox, cleaned_deleted_inbox) =
             self.maint_cleanup_inbox(now).await?;
-        let purged_memory_files = self.maint_cleanup_memory_files().await?;
-        let provisioned_machines = self.maint_provision_pool_machines().await?;
-        let cleaned_pool_machines = self.maint_remove_pool_machines("deleting", now).await?;
-        let (deleted_idle_machines, protected_machines) =
-            self.maint_delete_idle_pool_machines(now).await?;
-        let deleted_denied_machines = self.maint_remove_pool_machines("denied", now).await?;
+        let purged_memory_files = self.deps.memory_files.purge_deleted_stores().await?;
+        let machines = self
+            .maint_machines_while_due_work_runs(now, &mut due)
+            .await?;
         let archived_idle_agents = self.maint_archive_idle_agents(now).await?;
         let observed_pools = resources.count_live(KIND_MACHINE_POOL, None).await?;
-        let confirmed_runtimes = self.maint_confirm_provider_runtimes(now).await?;
         // A queue page is a work limit, never a bound on the reported backlog.
         let sampled_heads = resources.count_live(KIND_AGENT, Some("active")).await?;
         let (sampled_discord_demand, observed_github_integrations) =
@@ -663,33 +685,35 @@ impl PlatformService {
         let recovered_model_usage = self.maint_recover_model_usage().await?;
         let observed_models = resources.count_live(KIND_CONFIGURED_MODEL, None).await?;
 
-        // Additional scheduled/cron/audit duties
-        let (verification, _) = self.audit.verify_and_checkpoint(true).await?;
-        self.maint_service_deliveries(CRON_DELIVERY, now).await?;
-        let fired_crons = self.maint_fire_due_cron_triggers(now).await?;
-        let fired_scheduled_inputs = self.maint_fire_due_scheduled_inputs(now).await?;
+        // A failing trigger must not prevent the audit.
+        let purged_receipts = self.maint_purge_receipts(now).await;
+        let (verification, audit_scope) = self.maint_verify_audit(now, fully_verified).await?;
+        if let Some(error) = due.trigger_error {
+            return Err(error);
+        }
+        let purged_receipts = purged_receipts?;
 
         let jobs = serde_json::json!({
-            "reap_runtime_locks": reaped_locks,
-            "expire_daemon_runtimes": expired_daemons,
-            "expire_process_tools": expired_processes,
-            "reap_program_tool_calls": reaped_program_calls,
-            "expire_custom_tools": expired_custom_tools,
+            "reap_runtime_locks": due.reaped_locks,
+            "expire_daemon_runtimes": due.expired_daemons,
+            "expire_process_tools": due.expired_processes,
+            "reap_program_tool_calls": due.reaped_program_calls,
+            "expire_custom_tools": due.expired_custom_tools,
             "update_assistants": observed_profiles,
-            "delete_expired_webhook_deliveries": deleted_webhook_deliveries,
-            "delete_expired_otel_export_deliveries": deleted_otel_deliveries,
+            "delete_expired_webhook_deliveries": due.deleted_webhook_deliveries,
+            "delete_expired_otel_export_deliveries": due.deleted_otel_deliveries,
             "cleanup_auth_state": cleaned_auth_records,
             "cleanup_integration_states": cleaned_integration_states,
             "cleanup_completed_inbox": cleaned_completed_inbox,
             "cleanup_deleted_inbox": cleaned_deleted_inbox,
             "cleanup_memory_files": purged_memory_files,
-            "provision_pool_machines": provisioned_machines,
-            "cleanup_pool_machines": cleaned_pool_machines,
-            "delete_idle_pool_machines": deleted_idle_machines,
-            "delete_denied_pool_machines": deleted_denied_machines,
+            "provision_pool_machines": machines.provisioned,
+            "cleanup_pool_machines": machines.cleaned,
+            "delete_idle_pool_machines": machines.deleted_idle,
+            "delete_denied_pool_machines": machines.deleted_denied,
             "archive_idle_agents": archived_idle_agents,
             "discover_provider_runtimes": observed_pools,
-            "confirm_provider_runtimes": confirmed_runtimes,
+            "confirm_provider_runtimes": machines.confirmed,
             "sample_execution_heads": sampled_heads,
             "sample_discord_demand": sampled_discord_demand,
             "sample_event_webhook_backlog": sampled_webhook_backlog,
@@ -708,23 +732,116 @@ impl PlatformService {
             "jobs_executed": MAINTENANCE_JOB_NAMES.len() - OBSERVED_ONLY_MAINTENANCE_JOBS.len(),
             "jobs_observed_only": OBSERVED_ONLY_MAINTENANCE_JOBS,
             "jobs": jobs,
-            "runtime_protection_deletions": protected_machines,
-            "reaped_runtime_locks": reaped_locks,
+            "runtime_protection_deletions": machines.protected,
+            "reaped_runtime_locks": due.reaped_locks,
+            "closed_abandoned_turns": due.closed_abandoned_turns,
             "audit_chain_valid": verification.valid,
             "audit_tip_sequence": verification.tip_sequence,
-            "fired_cron_triggers": fired_crons,
-            "fired_scheduled_inputs": fired_scheduled_inputs,
+            "audit_verification_scope": audit_scope,
+            "audit_entries_checked": verification.entries_checked,
+            "audit_fully_verified_at": *fully_verified,
+            "purged_receipts": purged_receipts,
+            "fired_cron_triggers": due.fired_crons,
+            "fired_scheduled_inputs": due.fired_scheduled_inputs,
             "cleaned_auth_records": cleaned_auth_records,
-            "expired_daemon_runtimes": expired_daemons,
-            "expired_custom_tools": expired_custom_tools,
-            "expired_process_tools": expired_processes,
+            "expired_daemon_runtimes": due.expired_daemons,
+            "expired_custom_tools": due.expired_custom_tools,
+            "expired_process_tools": due.expired_processes,
             "archived_idle_agents": archived_idle_agents,
-            "confirmed_provider_runtimes": confirmed_runtimes,
-            "deleted_idle_pool_machines": deleted_idle_machines,
+            "confirmed_provider_runtimes": machines.confirmed,
+            "deleted_idle_pool_machines": machines.deleted_idle,
             "purged_memory_files": purged_memory_files,
             "cleaned_inbox_records": cleaned_completed_inbox + cleaned_deleted_inbox,
             "pending_agent_backlog": pending_agent_backlog,
         }))
+    }
+
+    /// Work with a deadline. It never waits for another service.
+    async fn maint_due_work(&self) -> DomainResult<DueWork> {
+        let now = self.deps.clock.now();
+        let mut due = DueWork {
+            reaped_locks: self.deps.events.reap_expired_runtime_locks().await?,
+            expired_daemons: self.maint_expire_daemon_runtimes(now).await?,
+            expired_processes: self.maint_expire_process_tools(now).await?,
+            reaped_program_calls: self.maint_reap_program_tool_calls(now).await?,
+            closed_abandoned_turns: self.maint_close_abandoned_turns().await?,
+            expired_custom_tools: self.maint_expire_custom_tools(now).await?,
+            deleted_webhook_deliveries: self
+                .maint_service_deliveries("webhook_delivery", now)
+                .await?,
+            deleted_otel_deliveries: self
+                .maint_service_deliveries("otel_export_delivery", now)
+                .await?,
+            ..DueWork::default()
+        };
+        let fired = async {
+            self.maint_service_deliveries(CRON_DELIVERY, now).await?;
+            due.fired_crons = self.maint_fire_due_cron_triggers(now).await?;
+            due.fired_scheduled_inputs = self.maint_fire_due_scheduled_inputs(now).await?;
+            Ok::<_, DomainError>(())
+        }
+        .await;
+        due.trigger_error = fired.err();
+        Ok(due)
+    }
+
+    /// One organization's machine provider can hang for minutes. Meanwhile,
+    /// keep serving the due work of all organizations. Both run in this task,
+    /// so losing the leader lease stops them together.
+    async fn maint_machines_while_due_work_runs(
+        &self,
+        now: DateTime<Utc>,
+        due: &mut DueWork,
+    ) -> DomainResult<MachineWork> {
+        let (finished, mut machines_done) = tokio::sync::oneshot::channel::<()>();
+        let machines = async {
+            let result = self.maint_machines(now).await;
+            drop(finished);
+            result
+        };
+        let due_work = async {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut machines_done => return,
+                    () = tokio::time::sleep(DUE_WORK_INTERVAL) => {}
+                }
+                match self.maint_due_work().await {
+                    Ok(more) => due.add(more),
+                    Err(error) => tracing::error!(%error, "due work failed; retrying"),
+                }
+            }
+        };
+        tokio::join!(machines, due_work).0
+    }
+
+    async fn maint_machines(&self, now: DateTime<Utc>) -> DomainResult<MachineWork> {
+        let provisioned = self.maint_provision_pool_machines().await?;
+        self.maint_reclaim_interrupted_allocations(now).await?;
+        let mut hanging = machine_maintenance::HangingPools::default();
+        let cleaned = self
+            .maint_remove_pool_machines("deleting", now, &mut hanging)
+            .await?;
+        let (deleted_idle, protected) = self
+            .maint_delete_idle_pool_machines(now, &mut hanging)
+            .await?;
+        let deleted_denied = self
+            .maint_remove_pool_machines("denied", now, &mut hanging)
+            .await?;
+        let confirmed = self
+            .maint_confirm_provider_runtimes(now, &mut hanging)
+            .await?;
+        // Last, so that a machine whose deletion always hangs cannot keep
+        // the rest of its pool waiting in every cycle.
+        Ok(MachineWork {
+            provisioned,
+            cleaned: cleaned + self.maint_retry_failed_deletions("deleting", now).await?,
+            deleted_idle,
+            protected,
+            deleted_denied: deleted_denied
+                + self.maint_retry_failed_deletions("denied", now).await?,
+            confirmed,
+        })
     }
 
     async fn maint_fire_due_scheduled_inputs(&self, now: DateTime<Utc>) -> DomainResult<usize> {
@@ -798,6 +915,7 @@ impl PlatformService {
     }
 
     async fn maint_expire_daemon_runtimes(&self, now: DateTime<Utc>) -> DomainResult<usize> {
+        self.runtime.purge_daemon_messages(now).await?;
         let stale_before =
             now - chrono::Duration::seconds(cobordum_domain::machine::DAEMON_LEASE_SECONDS);
         let mut rows = StateRows::new(self.deps.resources.as_ref(), KIND_DAEMON_RUNTIME, "online");
@@ -978,6 +1096,30 @@ impl PlatformService {
         Ok(reaped)
     }
 
+    async fn maint_close_abandoned_turns(&self) -> DomainResult<usize> {
+        let mut rows = StateRows::new(self.deps.resources.as_ref(), KIND_AGENT, "active");
+        let mut closed = 0usize;
+        while let Some(row) = rows.next().await? {
+            let Ok(id) = PublicId::parse(IdKind::Agent, &row.id) else {
+                continue;
+            };
+            if row.payload["activity_state"] != "running"
+                || self.deps.events.has_runtime_lock(id).await?
+            {
+                continue;
+            }
+            // Another worker can win the lease, and one bad row must not
+            // block the jobs after this one.
+            match self.runtime.close_abandoned_turn(id).await {
+                Ok(done) => closed += usize::from(done),
+                Err(error) => {
+                    tracing::warn!(agent_id = %id, %error, "could not close abandoned turn");
+                }
+            }
+        }
+        Ok(closed)
+    }
+
     async fn maint_service_deliveries(
         &self,
         kind: &str,
@@ -1086,20 +1228,90 @@ impl PlatformService {
         Ok(recovered)
     }
 
-    async fn maint_cleanup_memory_files(&self) -> DomainResult<usize> {
-        let rows = self
-            .deps
-            .resources
-            .list(KIND_MEMORY_STORE, None, None, None, true)
+    /// Rows of finished work that no replay can use anymore. The limit keeps
+    /// the first run after an upgrade from deleting a large backlog at once.
+    async fn maint_purge_receipts(&self, now: DateTime<Utc>) -> DomainResult<u64> {
+        const ROWS_PER_CYCLE: u32 = 1000;
+        let cutoff = now - chrono::Duration::days(14);
+        let store = &self.deps.resources;
+        let handoffs = store
+            .purge_execution_handoffs(cutoff, ROWS_PER_CYCLE)
             .await?;
-        let mut purged_total = 0usize;
-        for rec in rows {
-            if rec.deleted_at.is_some()
-                && let Ok(store_id) = PublicId::parse(IdKind::MemoryStore, &rec.id)
-            {
-                purged_total += self.deps.memory_files.purge_store(store_id).await?;
+        let reports = store.purge_process_reports(cutoff, ROWS_PER_CYCLE).await?;
+        Ok(handoffs + reports)
+    }
+
+    /// Read the whole log at process start and once per hour, and only the
+    /// entries after the signed checkpoint in between. A failure of either
+    /// kind forces full verification until the chain is valid again.
+    async fn maint_verify_audit(
+        &self,
+        now: DateTime<Utc>,
+        fully_verified: &mut Option<DateTime<Utc>>,
+    ) -> DomainResult<(AuditChainVerification, &'static str)> {
+        let recent = fully_verified.is_some_and(|at| (now - at).abs() < chrono::Duration::hours(1));
+        let (verification, scope) = if recent {
+            (
+                self.audit.verify_since_checkpoint().await?.0,
+                "since_checkpoint",
+            )
+        } else {
+            (self.audit.verify_and_checkpoint(true).await?.0, "full")
+        };
+        if !verification.valid {
+            *fully_verified = None;
+        } else if !recent {
+            *fully_verified = Some(now);
+        }
+        Ok((verification, scope))
+    }
+}
+
+/// Run the work until the lease is lost. The work goes on during a renewal: it
+/// can hold the SQLite writer lock that the renewal waits for.
+async fn while_leading<R: Future<Output = DomainResult<bool>>>(
+    renew_every: std::time::Duration,
+    renew: impl Fn() -> R,
+    work: impl Future<Output = DomainResult<serde_json::Value>>,
+) -> DomainResult<serde_json::Value> {
+    let lease_lost = async {
+        loop {
+            tokio::time::sleep(renew_every).await;
+            if !renew().await? {
+                return Ok(serde_json::json!({"leader": false}));
             }
         }
-        Ok(purged_total)
+    };
+    tokio::select! {
+        biased;
+        result = lease_lost => result,
+        result = work => result,
+    }
+}
+
+#[cfg(test)]
+mod lease_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_renewal_can_wait_for_a_lock_that_the_work_holds() {
+        let every = Duration::from_millis(20);
+        let writer = tokio::sync::Mutex::new(());
+        let renew = || async {
+            let lock = tokio::time::timeout(Duration::from_secs(2), writer.lock()).await;
+            lock.map(|_| true)
+                .map_err(|_| DomainError::internal("database is locked"))
+        };
+        let work = async {
+            let _transaction = writer.lock().await;
+            tokio::time::sleep(every * 5).await;
+            Ok(serde_json::json!({"leader": true}))
+        };
+        let report = while_leading(every, renew, work).await.unwrap();
+        assert_eq!(report["leader"], true);
+        let stopped = while_leading(every, || async { Ok(false) }, std::future::pending()).await;
+        assert_eq!(stopped.unwrap()["leader"], false);
     }
 }

@@ -61,6 +61,12 @@ impl SandboxProviderKind {
                 | Self::Unikraft
         )
     }
+
+    /// The provider accepts the name we chose in place of the ID it assigns,
+    /// so an allocation can be removed even if its response was lost.
+    pub const fn resource_id_is_allocation_name(self) -> bool {
+        matches!(self, Self::Docker)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +143,16 @@ pub struct Machine {
     pub observed_platform: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl Machine {
+    /// Cleanup knows only the name we asked for, because no provider response
+    /// confirmed the allocation. The provider can still be creating it.
+    pub fn allocation_unconfirmed(&self) -> bool {
+        self.kind == MachineKind::Pool
+            && self.lifecycle.ready_at.is_none()
+            && self.provider_resource_id.as_ref() == Some(&self.name)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

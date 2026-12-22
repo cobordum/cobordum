@@ -12,11 +12,12 @@ use cobordum_domain::webhook::{
     OtelAuthKind, OtelExporter, OtelExporterEncoding, validate_header_value,
 };
 use cobordum_ports::observability::{
-    EmailPort, MetricsPort, OtelDeliveryPort, WebhookDeliveryPort,
+    EmailPort, GitHubRepositoryPage, MetricsPort, OtelDeliveryPort, WebhookDeliveryPort,
 };
 use hmac::{Hmac, KeyInit as _, Mac};
 use prometheus::{
-    Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, Opts, Registry, TextEncoder,
+    Encoder, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, Opts, Registry,
+    TextEncoder,
 };
 use regex::Regex;
 use sha2::Sha256;
@@ -38,6 +39,7 @@ pub struct PrometheusMetrics {
     contract_broker_verdicts_total: IntCounterVec,
     guardrail_triggers_total: IntCounterVec,
     audit_entries_total: IntCounterVec,
+    audit_verification_failures_total: IntCounter,
     active_sse_streams: IntGauge,
     active_daemon_sockets: IntGauge,
 }
@@ -47,6 +49,11 @@ impl std::fmt::Debug for PrometheusMetrics {
         f.debug_struct("PrometheusMetrics").finish()
     }
 }
+
+/// Models and tools often take longer than the default limit of 10 seconds.
+const LONG_BUCKETS: [f64; 12] = [
+    0.05, 0.25, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 3600.0,
+];
 
 impl PrometheusMetrics {
     pub fn new() -> DomainResult<Self> {
@@ -83,7 +90,8 @@ impl PrometheusMetrics {
             HistogramOpts::new(
                 "cobordum_model_call_duration_seconds",
                 "LLM call latency histogram",
-            ),
+            )
+            .buckets(LONG_BUCKETS.to_vec()),
             &["provider", "model"],
         )
         .map_err(|e| DomainError::internal(e.to_string()))?;
@@ -98,7 +106,8 @@ impl PrometheusMetrics {
             HistogramOpts::new(
                 "cobordum_tool_call_duration_seconds",
                 "Tool execution latency histogram",
-            ),
+            )
+            .buckets(LONG_BUCKETS.to_vec()),
             &["tool"],
         )
         .map_err(|e| DomainError::internal(e.to_string()))?;
@@ -130,6 +139,12 @@ impl PrometheusMetrics {
         )
         .map_err(|e| DomainError::internal(e.to_string()))?;
 
+        let audit_verification_failures_total = IntCounter::new(
+            "cobordum_audit_verification_failures_total",
+            "Audit chain verifications that found an invalid chain or checkpoint",
+        )
+        .map_err(|e| DomainError::internal(e.to_string()))?;
+
         let active_sse_streams = IntGauge::new(
             "cobordum_active_sse_streams",
             "Current active SSE event streams",
@@ -153,6 +168,7 @@ impl PrometheusMetrics {
             Box::new(contract_broker_verdicts_total.clone()),
             Box::new(guardrail_triggers_total.clone()),
             Box::new(audit_entries_total.clone()),
+            Box::new(audit_verification_failures_total.clone()),
             Box::new(active_sse_streams.clone()),
             Box::new(active_daemon_sockets.clone()),
         ] {
@@ -173,6 +189,7 @@ impl PrometheusMetrics {
             contract_broker_verdicts_total,
             guardrail_triggers_total,
             audit_entries_total,
+            audit_verification_failures_total,
             active_sse_streams,
             active_daemon_sockets,
         })
@@ -241,6 +258,10 @@ impl MetricsPort for PrometheusMetrics {
             .inc();
     }
 
+    fn record_audit_verification_failure(&self) {
+        self.audit_verification_failures_total.inc();
+    }
+
     fn inc_active_sse_streams(&self) {
         self.active_sse_streams.inc();
     }
@@ -273,6 +294,7 @@ struct LogSecretRegexes {
     bearer: Regex,
     cobordum_tokens: Regex,
     provider_keys: Regex,
+    /// `key=value`, and JSON members even inside an escaped JSON string.
     kv_secrets: Regex,
 }
 
@@ -281,13 +303,17 @@ fn log_secret_regexes() -> Option<&'static LogSecretRegexes> {
     CELL.get_or_init(|| {
         Some(LogSecretRegexes {
             bearer: Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._\-~+/=]{8,}").ok()?,
-            cobordum_tokens: Regex::new(r"\bcbd[a-z]?_[A-Za-z0-9_\-]{6,}").ok()?,
+            // Lenient on length: diagnostics can hold a truncated token.
+            cobordum_tokens: Regex::new(
+                r"cobordum_(?:pat|org|daemon|oauth)_v[0-9]+_[A-Za-z0-9_]{6,}|\bcbd[a-z]?_[A-Za-z0-9_\-]{6,}",
+            )
+            .ok()?,
             provider_keys: Regex::new(
                 r"\b(sk-ant-[A-Za-z0-9_\-]{12,}|sk-[A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9\-]{10,}|AKIA[0-9A-Z]{16})",
             )
             .ok()?,
             kv_secrets: Regex::new(
-                r#"(?i)\b(token|reset_token|verification_token|verify_token|secret|password|api_key|apikey|access_token|refresh_token)\s*([=:])\s*([^\s&"',;]+)"#,
+                r#"(?i)\b(token|reset_token|verification_token|verify_token|secret|password|api_key|apikey|access_token|refresh_token)(\\?["']?\s*[=:]\s*)("(?:[^"\\]|\\.)*"?|\\"[^"\\]*|'[^']*'?|[^\s&"',;]+)"#,
             )
             .ok()?,
         })
@@ -429,20 +455,21 @@ impl EmailPort for HttpEmailAdapter {
         if let Some(tok) = &self.api_token {
             req = req.header("Authorization", format!("Bearer {tok}"));
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| DomainError::new(ErrorCode::UpstreamUnavailable, e.to_string()))?;
+        // Anonymous callers of signup see this error. The endpoint and the
+        // provider's answer are only for the operator.
+        let failed = || DomainError::new(ErrorCode::UpstreamUnavailable, "email delivery failed");
+        let resp = req.send().await.map_err(|error| {
+            tracing::warn!(error = %error.without_url(), "email provider request failed");
+            failed()
+        })?;
         let status = resp.status();
         let bytes = crate::ssrf_http::read_bounded_response(resp, 64 * 1024)
             .await
             .unwrap_or_default();
         if !status.is_success() {
             let snippet = redact_secrets_for_log(&String::from_utf8_lossy(&bytes));
-            return Err(DomainError::new(
-                ErrorCode::UpstreamUnavailable,
-                format!("email provider HTTP {status}: {snippet}"),
-            ));
+            tracing::warn!(%status, %snippet, "email provider rejected a message");
+            return Err(failed());
         }
         Ok(())
     }
@@ -524,7 +551,7 @@ impl WebhookDeliveryPort for HttpOutboundDeliveryAdapter {
         &self,
         url: &str,
         token: &str,
-    ) -> DomainResult<(Vec<serde_json::Value>, Option<u64>)> {
+    ) -> DomainResult<GitHubRepositoryPage> {
         let parsed = self.ssrf.validate_endpoint_url(url, "github_api")?;
         let client = self.client_for_url(&parsed, Duration::from_secs(15))?;
         let response = client
@@ -543,6 +570,12 @@ impl WebhookDeliveryPort for HttpOutboundDeliveryAdapter {
                 format!("GitHub API returned HTTP {}", response.status()),
             ));
         }
+        let has_next = response
+            .headers()
+            .get_all("link")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .any(|value| value.contains("rel=\"next\""));
         let body = crate::ssrf_http::read_bounded_response(response, 2 * 1024 * 1024)
             .await
             .map_err(|_| {
@@ -552,12 +585,30 @@ impl WebhookDeliveryPort for HttpOutboundDeliveryAdapter {
                 )
             })?;
         #[derive(serde::Deserialize)]
-        struct Page {
-            repositories: Vec<serde_json::Value>,
-            total_count: Option<u64>,
+        #[serde(untagged)]
+        enum Page {
+            Installation {
+                repositories: Vec<serde_json::Value>,
+                total_count: Option<u64>,
+            },
+            User(Vec<serde_json::Value>),
         }
         serde_json::from_slice::<Page>(&body)
-            .map(|p| (p.repositories, p.total_count))
+            .map(|page| match page {
+                Page::Installation {
+                    repositories,
+                    total_count,
+                } => GitHubRepositoryPage {
+                    repositories,
+                    total_count,
+                    has_next,
+                },
+                Page::User(repositories) => GitHubRepositoryPage {
+                    repositories,
+                    total_count: None,
+                    has_next,
+                },
+            })
             .map_err(|_| {
                 DomainError::new(
                     ErrorCode::UpstreamUnavailable,
@@ -669,6 +720,48 @@ mod tests {
         assert!(redacted.contains("[REDACTED]"));
     }
 
+    #[test]
+    fn redacts_every_issued_token_kind_bare_quoted_and_truncated() {
+        use cobordum_domain::bearer_token::{BearerTokenKind, format_bearer_token};
+        let secret = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v";
+        for kind in [
+            BearerTokenKind::Pat,
+            BearerTokenKind::Org,
+            BearerTokenKind::Daemon,
+            BearerTokenKind::Oauth,
+        ] {
+            let token = format_bearer_token(kind, secret).unwrap();
+            for raw in [
+                format!("rejected {token}."),
+                serde_json::json!({"message": token}).to_string(),
+                format!("next=%22{token}%22"),
+                format!("rejected {}", &token[..token.len() - 35]),
+            ] {
+                let redacted = redact_secrets_for_log(&raw);
+                assert!(!redacted.contains("A1b2C3"), "{redacted}");
+            }
+        }
+    }
+
+    #[test]
+    fn redacts_secret_json_members_and_keeps_their_neighbours() {
+        let body = serde_json::json!({
+            "error": "denied", "password": "two \"quoted\" words", "token": "opaque-value", "code": 7
+        })
+        .to_string();
+        for raw in [body.clone(), serde_json::json!({"body": body}).to_string()] {
+            let redacted = redact_secrets_for_log(&raw);
+            for secret in ["two", "opaque-value"] {
+                assert!(!redacted.contains(secret), "{redacted}");
+            }
+            assert!(redacted.contains("denied") && redacted.contains("code"));
+        }
+        assert_eq!(
+            redact_secrets_for_log("token = 'a b' next, secret: x"),
+            "token = [REDACTED] next, secret: [REDACTED]"
+        );
+    }
+
     #[tokio::test]
     async fn http_email_adapter_and_otlp_hop_by_hop_header_blocking() {
         let server = MockServer::start().await;
@@ -694,6 +787,16 @@ mod tests {
             .send_email("user@example.com", "Verify", "Click link")
             .await
             .unwrap();
+        Mock::given(path("/hooks"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("relay-detail"))
+            .mount(&server)
+            .await;
+        for base in [server.uri(), "http://127.0.0.1:9".to_owned()] {
+            let url = format!("{base}/hooks?key=relay-key");
+            let mailer = HttpEmailAdapter::new(ssrf.clone(), url, "a@b.dev".to_owned(), None);
+            let sent = mailer.unwrap().send_email("user@example.com", "", "").await;
+            assert_eq!(sent.unwrap_err().message, "email delivery failed");
+        }
 
         let outbound = HttpOutboundDeliveryAdapter::new(ssrf).unwrap();
         let mut bad_headers = BTreeMap::new();

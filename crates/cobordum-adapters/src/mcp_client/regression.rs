@@ -13,6 +13,13 @@ fn client() -> StreamableHttpMcpClient {
     .unwrap()
 }
 
+/// A client that already negotiated the current version with this endpoint.
+fn negotiated(url: &str) -> StreamableHttpMcpClient {
+    let client = client();
+    client.remember_version(url, Some(MCP_PROTOCOL_LATEST));
+    client
+}
+
 async fn mock_response(response: ResponseTemplate) -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -38,7 +45,7 @@ async fn rejects_uncorrelated_or_malformed_json_rpc_replies() {
     ] {
         let server = mock_response(ResponseTemplate::new(200).set_body_json(&frame)).await;
         assert!(
-            client()
+            negotiated(&server.uri())
                 .call_tool(&server.uri(), None, "test", json!({}))
                 .await
                 .is_err(),
@@ -60,7 +67,7 @@ async fn unrelated_sse_response_cannot_complete_call() {
     ))
     .await;
     assert!(
-        client()
+        negotiated(&server.uri())
             .call_tool(&server.uri(), None, "test", json!({}))
             .await
             .is_err()
@@ -91,7 +98,7 @@ async fn sse_call_completes_when_target_arrives_before_transport_eof() {
     });
     let outcome = tokio::time::timeout(
         Duration::from_secs(2),
-        client().call_tool(&endpoint, None, "test", json!({})),
+        negotiated(&endpoint).call_tool(&endpoint, None, "test", json!({})),
     )
     .await;
     server.abort();
@@ -243,7 +250,7 @@ async fn modern_tool_name_header_round_trips_non_ascii_and_literal_sentinels() {
     })))
     .await;
     for name in ["echo", "café", "=?base64?YQ==?=", " padded "] {
-        client()
+        negotiated(&server.uri())
             .call_tool(&server.uri(), None, name, json!({}))
             .await
             .unwrap();
@@ -305,7 +312,7 @@ async fn failing_tools_cannot_trigger_retry_on_unauthorized_or_transport_error()
     for status in [400, 401, 403, 404, 405, 429, 500, 503] {
         let server = mock_response(ResponseTemplate::new(status)).await;
         assert!(
-            client()
+            negotiated(&server.uri())
                 .call_tool(&server.uri(), None, "test", json!({}))
                 .await
                 .is_err()
@@ -363,7 +370,7 @@ async fn only_a_correlated_protocol_rejection_allows_a_second_tool_request() {
             .mount(&server)
             .await;
         }
-        let result = client()
+        let result = negotiated(&server.uri())
             .call_tool(&server.uri(), None, "write", json!({}))
             .await;
         assert_eq!(result.is_ok(), can_retry, "{status} {id} {code} {version}");
@@ -443,9 +450,170 @@ async fn successful_replies_cannot_echo_project_credentials_into_tool_metadata_o
         "jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"private-marker"}]}
     })))
     .await;
-    let err = client()
+    let err = negotiated(&server.uri())
         .call_tool(&server.uri(), auth, "lookup", json!({}))
         .await
         .unwrap_err();
     assert!(!err.message.contains("private-marker"));
+}
+
+/// Like servers built with the TypeScript SDK: a request outside a session
+/// gets HTTP 400 with a null ID.
+async fn session_server(rejection: ResponseTemplate) -> MockServer {
+    let server = MockServer::start().await;
+    let reply = |id: u64, result: Value| {
+        ResponseTemplate::new(200).set_body_json(json!({"jsonrpc":"2.0","id":id,"result":result}))
+    };
+    let session = || wiremock::matchers::header("mcp-session-id", "s1");
+    Mock::given(body_partial_json(json!({"method":"initialize"})))
+        .respond_with(
+            reply(1, json!({"protocolVersion":MCP_PROTOCOL_LEGACY}))
+                .insert_header("mcp-session-id", "s1"),
+        )
+        .mount(&server)
+        .await;
+    for (method, response) in [
+        ("notifications/initialized", ResponseTemplate::new(202)),
+        ("tools/list", reply(2, json!({"tools":[{"name":"echo"}]}))),
+        ("tools/call", reply(2, json!({"content":[]}))),
+    ] {
+        Mock::given(body_partial_json(json!({"method":method})))
+            .and(session())
+            .respond_with(response)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .respond_with(rejection)
+        .with_priority(10)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(session())
+        .respond_with(ResponseTemplate::new(405))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// 2025-11-25 recommends to open a stream with an ID and empty data.
+#[tokio::test]
+async fn an_empty_first_event_does_not_end_the_stream() {
+    let server = MockServer::start().await;
+    let stream = |id: u64, result: Value| {
+        let reply = json!({"jsonrpc":"2.0","id":id,"result":result});
+        let events = format!("id: 0\nretry: 3000\ndata: \n\nid: 1\ndata:\n\ndata: {reply}\n\n");
+        ResponseTemplate::new(200).set_body_raw(events, "text/event-stream")
+    };
+    for (method, reply) in [
+        ("server/discover", ResponseTemplate::new(404)),
+        ("notifications/initialized", ResponseTemplate::new(202)),
+        (
+            "initialize",
+            stream(1, json!({"protocolVersion":MCP_PROTOCOL_LEGACY})),
+        ),
+        ("tools/list", stream(2, json!({"tools":[{"name":"echo"}]}))),
+        ("tools/call", stream(2, json!({"content":[]}))),
+    ] {
+        Mock::given(body_partial_json(json!({"method":method})))
+            .respond_with(reply)
+            .mount(&server)
+            .await;
+    }
+    let tools = client().discover_tools(&server.uri(), None).await.unwrap();
+    assert_eq!(tools[0].name, "echo");
+    client()
+        .call_tool(&server.uri(), None, "echo", json!({}))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_session_ends_after_its_call() {
+    let server = session_server(ResponseTemplate::new(400)).await;
+    let auth = Some("Bearer t0ken");
+    client()
+        .call_tool(&server.uri(), auth, "echo", json!({}))
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        let requests = server.received_requests().await.unwrap();
+        if let Some(end) = requests.iter().find(|r| r.method.as_str() == "DELETE") {
+            assert_eq!(end.headers["mcp-session-id"], "s1");
+            assert_eq!(end.headers["authorization"], "Bearer t0ken");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the session was left open");
+}
+
+#[tokio::test]
+async fn tools_of_a_session_server_can_be_listed_and_called() {
+    for rejection in [
+        ResponseTemplate::new(400).set_body_json(json!({
+            "jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Bad Request"}
+        })),
+        ResponseTemplate::new(400).set_body_string("no session"),
+        ResponseTemplate::new(422).set_body_string("expect initialize request"),
+        ResponseTemplate::new(400).set_body_json(json!({
+            "jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Bad Request"}
+        })),
+    ] {
+        let server = session_server(rejection).await;
+        let url = server.uri();
+        let methods = async || {
+            let requests = server.received_requests().await.unwrap();
+            requests
+                .iter()
+                .filter(|r| r.method.as_str() == "POST")
+                .map(|r| r.body_json::<Value>().unwrap()["method"].clone())
+                .collect::<Vec<_>>()
+        };
+        // Another process may have listed the tools.
+        let fresh = client();
+        fresh
+            .call_tool(&url, None, "echo", json!({}))
+            .await
+            .unwrap();
+        let call = ["initialize", "notifications/initialized", "tools/call"];
+        assert_eq!(methods().await[0], "server/discover");
+        assert_eq!(methods().await[1..], call);
+        fresh
+            .call_tool(&url, None, "echo", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(methods().await[4..], call);
+
+        let listed = client();
+        let tools = listed.discover_tools(&url, None).await.unwrap();
+        assert_eq!(tools[0].name, "echo");
+        server.reset().await;
+        // After an upgrade the first call fails, and the next one asks again.
+        Mock::given(body_partial_json(json!({"method":"server/discover"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc":"2.0","id":1,
+                "result":{"supportedVersions":[MCP_PROTOCOL_LATEST],"capabilities":{}}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(body_partial_json(json!({"method":"tools/call"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc":"2.0","id":2,"result":{"content":[]}
+            })))
+            .mount(&server)
+            .await;
+        assert!(
+            listed
+                .call_tool(&url, None, "echo", json!({}))
+                .await
+                .is_err()
+        );
+        assert!(
+            listed
+                .call_tool(&url, None, "echo", json!({}))
+                .await
+                .is_ok()
+        );
+    }
 }

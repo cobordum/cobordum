@@ -95,16 +95,16 @@
     "CD01_presence_only_allows_an_unrelated_document": "sat",
     "CD02_verification_requires_complete_matching_companions": "unsat",
     "CD03_release_matches_inspection_bundle_and_revision": "unsat",
-    "CD04_a_platform_inventory_can_match_its_parent_index": "sat",
-    "CD05_an_index_inventory_can_also_match": "sat",
-    "CD06_collector_rejects_an_unrelated_or_invalid_inventory": "unsat",
+    "CD04_accepting_any_related_subject_can_omit_a_platform": "sat",
+    "CD05_a_release_with_both_platform_inventories_is_reachable": "sat",
+    "CD06_collector_rejects_shared_swapped_index_or_invalid_inventories": "unsat",
     "CD07_two_passing_local_receipts_can_still_be_swapped": "sat",
     "CD08_both_native_receipts_required_without_swaps_or_parent_substitution": "unsat",
     "CD09_each_merged_runtime_matches_its_native_test": "unsat",
     "CD10_always_attesting_the_index_can_misstate_the_document_subject": "sat",
     "CD11_sbom_and_provenance_match_their_respective_release_subjects": "unsat",
-    "CD12_a_child_sbom_identifies_its_native_tested_runtime": "unsat",
-    "CD13_separate_arm_inventory_and_parent_provenance_are_reachable": "sat"
+    "CD12_each_child_sbom_identifies_its_native_tested_runtime": "unsat",
+    "CD13_separate_platform_inventories_and_parent_provenance_are_reachable": "sat"
   },
   "contracts.smt2": {
     "CP01_forbid_revision_reuse_terminal_advance_and_unpaired_gates": "unsat",

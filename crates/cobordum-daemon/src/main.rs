@@ -13,7 +13,7 @@
 //! - Real bounded local Unix domain socket IPC bridge for `cobordum-daemon call <tool> [input]`
 
 use chrono::{DateTime, Utc};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use cobordum_adapters::crypto_pqc::HybridPqcSigner;
 use cobordum_domain::machine::{
     DAEMON_MAX_FILE_DOWNLOAD_BYTES, DAEMON_MAX_MESSAGE_BYTES, DaemonWsMessage, ProcessAction,
@@ -49,6 +49,10 @@ const MIN_RECONNECT_BACKOFF_SECS: u64 = 1;
 const MAX_RECONNECT_BACKOFF_SECS: u64 = 30;
 const WS_OUTBOX_CAPACITY: usize = 256;
 const WS_SEND_TIMEOUT_SECS: u64 = 15;
+/// Same bound as the bootstrap HTTP client.
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// `stop` escalates to SIGKILL after 3s, so farewell requests must be shorter.
+const END_RUNTIME_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const IPC_CALL_TIMEOUT_SECS: u64 = 120;
 #[cfg(unix)]
@@ -59,6 +63,8 @@ const MAX_CONCURRENT_IPC_CONNS: usize = 32;
 /// Strict allowlist of shell tool names permitted for daemon `ProcessOffer` execution grants.
 const ALLOWED_SHELL_TOOLS: &[&str] = &["run_command", "start_process"];
 
+const DEFAULT_API_URL: &str = "http://localhost:8000/api/v1";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "cobordum-daemon",
@@ -66,14 +72,11 @@ const ALLOWED_SHELL_TOOLS: &[&str] = &["run_command", "start_process"];
     about = "Cobordum outbound machine daemon with PQC grant verification"
 )]
 struct DaemonCli {
-    #[arg(
-        long,
-        env = "COBORDUM_API_URL",
-        default_value = "http://localhost:8000/api/v1"
-    )]
-    api_url: String,
+    /// Control-plane base URL. If this is omitted, the installed one applies, or else http://localhost:8000/api/v1.
+    #[arg(long, env = "COBORDUM_API_URL")]
+    api_url: Option<String>,
 
-    #[arg(long, env = "COBORDUM_MACHINE_TOKEN")]
+    #[arg(long, env = "COBORDUM_MACHINE_TOKEN", hide_env_values = true)]
     machine_token: Option<String>,
 
     /// Directory storing daemon config, PID file, IPC socket, and installed skills.
@@ -89,8 +92,16 @@ struct DaemonCli {
     broker_pubkey_json: Option<String>,
 
     /// Require a cryptographically verified PQC ExecutionGrant + ExecutionIntent on every ProcessOffer.
-    #[arg(long, env = "COBORDUM_REQUIRE_PQC_GRANTS", default_value_t = false)]
-    require_pqc_grants: bool,
+    /// The installed setting applies if this is omitted. Turn it off with `--require-pqc-grants=false`.
+    #[arg(
+        long,
+        env = "COBORDUM_REQUIRE_PQC_GRANTS",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    require_pqc_grants: Option<bool>,
 
     #[command(subcommand)]
     command: Option<DaemonCommand>,
@@ -521,6 +532,7 @@ fn verify_command_matches_intent(
     Ok(())
 }
 
+mod instance;
 mod supervisor;
 use supervisor::{ProcessSupervisor, finished_report};
 
@@ -1102,108 +1114,30 @@ fn save_config_file(
     write_res
 }
 
-fn read_pid_file(state_dir: &Path) -> Option<u32> {
-    std::fs::read_to_string(pid_path(state_dir))
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .filter(|&pid| pid > 1 && pid != std::process::id())
-}
-
-#[cfg(unix)]
-fn is_pid_running(pid: u32) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-#[cfg(windows)]
-fn is_pid_running(pid: u32) -> bool {
-    let sys_root = std::env::var("SYSTEMROOT").unwrap_or_else(|_| r"C:\Windows".to_owned());
-    let filter = format!("PID eq {pid}");
-    std::process::Command::new(format!(r"{sys_root}\System32\tasklist.exe"))
-        .args(["/FI", &filter, "/NH", "/FO", "CSV"])
-        .stderr(Stdio::null())
-        .output()
-        .is_ok_and(|out| {
-            out.status.success()
-                && String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
-        })
-}
-
-#[cfg(unix)]
-fn send_signal(pid: u32, sig: &str) -> bool {
-    std::process::Command::new("kill")
-        .args([sig, &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-#[cfg(windows)]
-fn send_signal(pid: u32, sig: &str) -> bool {
-    let sys_root = std::env::var("SYSTEMROOT").unwrap_or_else(|_| r"C:\Windows".to_owned());
-    let mut args = vec!["/PID".to_owned(), pid.to_string(), "/T".to_owned()];
-    if sig == "-KILL" {
-        args.push("/F".to_owned());
+/// Keep `@path` valid for a daemon that starts in another directory.
+fn absolute_key_file(raw: String) -> std::io::Result<String> {
+    match raw.strip_prefix('@') {
+        Some(path) => Ok(format!("@{}", std::path::absolute(path)?.display())),
+        None => Ok(raw),
     }
-    std::process::Command::new(format!(r"{sys_root}\System32\taskkill.exe"))
-        .args(&args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-fn stop_running_daemon(
-    state_dir: &Path,
-    ipc_socket: &Path,
-) -> Result<bool, Box<dyn std::error::Error>> {
-    let Some(pid) = read_pid_file(state_dir) else {
-        return Ok(false);
-    };
-    if !is_pid_running(pid) {
-        let _ = std::fs::remove_file(pid_path(state_dir));
-        let _ = std::fs::remove_file(ipc_socket);
-        return Ok(false);
-    }
-    let _ = send_signal(pid, "-TERM");
-    for _ in 0..30 {
-        if !is_pid_running(pid) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    if is_pid_running(pid) {
-        tracing::warn!(pid, "daemon did not exit on SIGTERM; escalating to SIGKILL");
-        let _ = send_signal(pid, "-KILL");
-        for _ in 0..20 {
-            if !is_pid_running(pid) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-    if is_pid_running(pid) {
-        return Err(
-            format!("failed to stop daemon process pid {pid}; leaving daemon.pid intact").into(),
-        );
-    }
-    let _ = std::fs::remove_file(pid_path(state_dir));
-    let _ = std::fs::remove_file(ipc_socket);
-    Ok(true)
 }
 
 fn load_inline_or_file_json(raw: &str) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let content = if let Some(path) = raw.strip_prefix('@') {
-        std::fs::read_to_string(path)?
+        std::fs::read_to_string(path).map_err(|e| format!("cannot read '{path}': {e}"))?
     } else {
         raw.to_owned()
     };
     Ok(serde_json::from_str(&content)?)
+}
+
+fn broker_verifier(key: Option<&str>) -> Result<BrokerPqcVerifier, Box<dyn std::error::Error>> {
+    match key {
+        Some(raw) => Ok(BrokerPqcVerifier::from_json_value(
+            &load_inline_or_file_json(raw)?,
+        )?),
+        None => Ok(BrokerPqcVerifier::empty()),
+    }
 }
 
 async fn read_bounded_json(
@@ -1250,21 +1184,33 @@ struct DaemonSessionConfig {
     ipc_socket: PathBuf,
     require_pqc_grants: bool,
     broker_pubkey_json: Option<String>,
+    ws_connect_timeout: Duration,
 }
 
-/// Runs a single connected daemon session (bootstrap -> register -> WS loop).
-/// Returns `Ok(true)` if graceful shutdown (`SIGINT`/`SIGTERM`) was requested, `Ok(false)` to reconnect.
-async fn run_single_ws_session(
+/// Completes at once when shutdown was requested before this call.
+async fn shutdown_requested(shutdown_rx: &mut watch::Receiver<bool>) {
+    let _ = shutdown_rx.wait_for(|stop| *stop).await;
+}
+
+/// Best effort. The control plane also expires a runtime without heartbeats.
+async fn end_runtime(client: &reqwest::Client, base: &str, token: &str, runtime_id: &str) {
+    let _ = client
+        .post(format!("{base}/daemon/runtimes/{runtime_id}/end"))
+        .bearer_auth(token)
+        .timeout(END_RUNTIME_TIMEOUT)
+        .send()
+        .await;
+}
+
+/// Bootstraps, refreshes the broker keys and registers `instance_id`.
+/// Returns the runtime ID and its heartbeat interval.
+async fn register_runtime(
     cfg: &DaemonSessionConfig,
     client: &reqwest::Client,
     verifier: &Arc<Mutex<BrokerPqcVerifier>>,
-    supervisor: &ProcessSupervisor,
-    ws_out_tx_slot: &Arc<Mutex<Option<mpsc::Sender<WsOutbound>>>>,
-    pending_tool_calls: &PendingToolCalls,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> Result<bool, Box<dyn std::error::Error>> {
-    let base = cfg.api_url.trim_end_matches('/');
-
+    base: &str,
+    instance_id: Uuid,
+) -> Result<(String, u64), Box<dyn std::error::Error>> {
     // 1. Bootstrap (bounded 1 MiB JSON read)
     let boot_http = client
         .post(format!("{base}/daemon/bootstrap"))
@@ -1297,7 +1243,6 @@ async fn run_single_ws_session(
     }
 
     // 3. Register Runtime (bounded 1 MiB JSON read)
-    let instance_id = Uuid::now_v7();
     let reg_http = client
         .post(format!("{base}/daemon/runtimes"))
         .bearer_auth(&cfg.token)
@@ -1326,6 +1271,29 @@ async fn run_single_ws_session(
         .unwrap_or(DEFAULT_HEARTBEAT_MS)
         .clamp(2_000, 120_000);
     tracing::info!(runtime_id = %runtime_id, "daemon runtime registered");
+    Ok((runtime_id, initial_hb_ms))
+}
+
+/// Runs a single connected daemon session (bootstrap -> register -> WS loop).
+/// Returns `Ok(true)` if graceful shutdown (`SIGINT`/`SIGTERM`) was requested, `Ok(false)` to reconnect.
+async fn run_single_ws_session(
+    cfg: &DaemonSessionConfig,
+    client: &reqwest::Client,
+    verifier: &Arc<Mutex<BrokerPqcVerifier>>,
+    supervisor: &ProcessSupervisor,
+    ws_out_tx_slot: &Arc<Mutex<Option<mpsc::Sender<WsOutbound>>>>,
+    pending_tool_calls: &PendingToolCalls,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let base = cfg.api_url.trim_end_matches('/');
+
+    // Setup waits on the network. A shutdown must interrupt every step of it.
+    let instance_id = Uuid::now_v7();
+    let (runtime_id, initial_hb_ms) = tokio::select! {
+        biased;
+        () = shutdown_requested(shutdown_rx) => return Ok(true),
+        registered = register_runtime(cfg, client, verifier, base, instance_id) => registered?,
+    };
 
     // 4. Connect Outbound WebSocket + spawn dedicated writer task (eliminates select! self-deadlock)
     let ws_url = format!(
@@ -1341,8 +1309,18 @@ async fn run_single_ws_session(
     let limits = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(DAEMON_MAX_MESSAGE_BYTES))
         .max_frame_size(Some(DAEMON_MAX_MESSAGE_BYTES));
-    let (ws_stream, _) =
-        tokio_tungstenite::connect_async_with_config(req, Some(limits), false).await?;
+    let connect = tokio::time::timeout(
+        cfg.ws_connect_timeout,
+        tokio_tungstenite::connect_async_with_config(req, Some(limits), false),
+    );
+    let (ws_stream, _) = tokio::select! {
+        biased;
+        () = shutdown_requested(shutdown_rx) => {
+            end_runtime(client, base, &cfg.token, &runtime_id).await;
+            return Ok(true);
+        }
+        connected = connect => connected.map_err(|_| "daemon WebSocket handshake timed out")??,
+    };
     let (mut ws_write, mut ws_read) = ws_stream.split();
     tracing::info!(ws_url = %ws_url, "daemon outbound WebSocket connected");
 
@@ -1406,21 +1384,11 @@ async fn run_single_ws_session(
 
     loop {
         tokio::select! {
-            _ = async {
-                while shutdown_rx.changed().await.is_ok() {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
-            } => {
+            () = shutdown_requested(shutdown_rx) => {
                 tracing::info!("daemon shutting down gracefully");
                 graceful_shutdown = true;
                 supervisor.terminate_all().await;
-                let _ = client
-                    .post(format!("{base}/daemon/runtimes/{runtime_id}/end"))
-                    .bearer_auth(&cfg.token)
-                    .send()
-                    .await;
+                end_runtime(client, base, &cfg.token, &runtime_id).await;
                 let _ = ws_out_tx.try_send(WsOutbound::Close);
                 break;
             }
@@ -1671,28 +1639,32 @@ async fn wait_for_shutdown_signal() {
 }
 
 async fn run_daemon_loop(cfg: DaemonSessionConfig) -> Result<(), Box<dyn std::error::Error>> {
-    ensure_private_dir(&cfg.state_dir)?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()?;
-
-    let verifier = Arc::new(Mutex::new(match &cfg.broker_pubkey_json {
-        Some(raw) => {
-            let val = load_inline_or_file_json(raw)?;
-            BrokerPqcVerifier::from_json_value(&val)?
-        }
-        None => BrokerPqcVerifier::empty(),
-    }));
-
-    let supervisor = ProcessSupervisor::new();
-    let ws_out_tx_slot: Arc<Mutex<Option<mpsc::Sender<WsOutbound>>>> = Arc::new(Mutex::new(None));
-    let pending_tool_calls: PendingToolCalls = Arc::new(Mutex::new(HashMap::new()));
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {
         wait_for_shutdown_signal().await;
         let _ = shutdown_tx.send(true);
     });
+    run_daemon_until(cfg, shutdown_rx).await
+}
+
+async fn run_daemon_until(
+    cfg: DaemonSessionConfig,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    ensure_private_dir(&cfg.state_dir)?;
+    // Held until this function returns, and released by the kernel after a
+    // crash. Nothing below may touch the PID file or socket without it.
+    let instance = instance::claim(&cfg.state_dir, &cfg.ipc_socket).await?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()?;
+
+    let verifier = broker_verifier(cfg.broker_pubkey_json.as_deref())?;
+    let verifier = Arc::new(Mutex::new(verifier));
+
+    let supervisor = ProcessSupervisor::new();
+    let ws_out_tx_slot: Arc<Mutex<Option<mpsc::Sender<WsOutbound>>>> = Arc::new(Mutex::new(None));
+    let pending_tool_calls: PendingToolCalls = Arc::new(Mutex::new(HashMap::new()));
 
     #[cfg(unix)]
     spawn_ipc_server(
@@ -1703,11 +1675,7 @@ async fn run_daemon_loop(cfg: DaemonSessionConfig) -> Result<(), Box<dyn std::er
         shutdown_rx.clone(),
     )
     .await?;
-
-    std::fs::write(
-        pid_path(&cfg.state_dir),
-        format!("{}\n", std::process::id()),
-    )?;
+    instance.publish_pid()?;
 
     let mut backoff_secs = MIN_RECONNECT_BACKOFF_SECS;
     loop {
@@ -1741,21 +1709,12 @@ async fn run_daemon_loop(cfg: DaemonSessionConfig) -> Result<(), Box<dyn std::er
         tokio::pin!(sleep);
         tokio::select! {
             _ = &mut sleep => {}
-            _ = async {
-                while shutdown_rx.changed().await.is_ok() {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
-            } => {
-                break;
-            }
+            () = shutdown_requested(&mut shutdown_rx) => break,
         }
         backoff_secs = (backoff_secs.saturating_mul(2)).min(MAX_RECONNECT_BACKOFF_SECS);
     }
 
     supervisor.terminate_all().await;
-    let _ = std::fs::remove_file(pid_path(&cfg.state_dir));
     let _ = std::fs::remove_file(&cfg.ipc_socket);
     Ok(())
 }
@@ -1814,19 +1773,83 @@ async fn invoke_ipc_tool_call(
     Err("local Unix domain socket IPC is only supported on Unix platforms".into())
 }
 
+async fn call_tool(
+    ipc_socket: &Path,
+    tool: &str,
+    input: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let response = invoke_ipc_tool_call(ipc_socket, tool, input).await?;
+    println!("{response}");
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&response)
+        && val
+            .pointer("/payload/state")
+            .or_else(|| val.get("state"))
+            .and_then(serde_json::Value::as_str)
+            == Some("failed")
+    {
+        return Err(format!("tool call '{tool}' failed: {response}").into());
+    }
+    Ok(())
+}
+
+/// The API URL, grant requirement and broker key. What the caller omits comes
+/// from the installed configuration, so an upgrade cannot drop it silently.
+fn connection_settings(
+    cli: &DaemonCli,
+    saved: Option<&DaemonConfigFile>,
+) -> (String, bool, Option<String>) {
+    (
+        cli.api_url
+            .clone()
+            .or_else(|| saved.map(|saved| saved.api_url.clone()))
+            .unwrap_or_else(|| DEFAULT_API_URL.to_owned()),
+        cli.require_pqc_grants
+            .unwrap_or_else(|| saved.is_some_and(|saved| saved.require_pqc_grants)),
+        cli.broker_pubkey_json
+            .clone()
+            .or_else(|| saved.and_then(|saved| saved.broker_pubkey_json.clone())),
+    )
+}
+
+/// Where the running daemon listens: on the saved socket, whatever this
+/// command line says, or on the given one if it was never installed.
+async fn running_socket(
+    state_dir: &Path,
+    saved: Option<&DaemonConfigFile>,
+    given: &Path,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let saved = saved
+        .and_then(|saved| saved.ipc_socket.as_ref())
+        .map_or_else(|| state_dir.join("daemon.sock"), PathBuf::from);
+    let elsewhere = instance::find(state_dir, &saved).await?.is_none()
+        && instance::find(state_dir, given).await?.is_some();
+    Ok(if elsewhere { given.to_owned() } else { saved })
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _ = tracing_subscriber::fmt().try_init();
-    let cli = DaemonCli::parse();
-    let state_dir = resolve_state_dir(&cli)?;
-    let saved_cfg = load_config_file(&state_dir);
-    let ipc_socket = resolve_ipc_socket(&cli, &state_dir, saved_cfg.as_ref());
-
-    match cli
+    // Subcommands print JSON on stdout.
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .try_init();
+    let args = DaemonCli::command().get_matches();
+    let cli = DaemonCli::from_arg_matches(&args)?;
+    let command = cli
         .command
         .clone()
-        .unwrap_or(DaemonCommand::Start { no_service: true })
+        .unwrap_or(DaemonCommand::Start { no_service: true });
+    // Supervised commands get the socket path but no HOME.
+    if let DaemonCommand::Call { tool, input } = &command
+        && let Some(socket) = &cli.ipc_socket
     {
+        return call_tool(socket, tool, input).await;
+    }
+    let state_dir = resolve_state_dir(&cli)?;
+    let saved_cfg = load_config_file(&state_dir);
+    // `install` saves this path, which must work from any directory.
+    let ipc_socket = std::path::absolute(resolve_ipc_socket(&cli, &state_dir, saved_cfg.as_ref()))?;
+
+    match command {
         DaemonCommand::Start { .. } => {
             let token = cli
                 .machine_token
@@ -1836,21 +1859,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or(
                     "COBORDUM_MACHINE_TOKEN (or installed config.json) is required to start daemon",
                 )?;
-            let api_url = if cli.api_url == "http://localhost:8000/api/v1" {
-                saved_cfg
-                    .as_ref()
-                    .map(|c| c.api_url.clone())
-                    .unwrap_or_else(|| cli.api_url.clone())
-            } else {
-                cli.api_url.clone()
-            };
-            let require_pqc_grants =
-                cli.require_pqc_grants || saved_cfg.as_ref().is_some_and(|c| c.require_pqc_grants);
-            let broker_pubkey_json = cli.broker_pubkey_json.clone().or_else(|| {
-                saved_cfg
-                    .as_ref()
-                    .and_then(|c| c.broker_pubkey_json.clone())
-            });
+            let (api_url, require_pqc_grants, broker_pubkey_json) =
+                connection_settings(&cli, saved_cfg.as_ref());
 
             run_daemon_loop(DaemonSessionConfig {
                 api_url,
@@ -1859,6 +1869,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ipc_socket,
                 require_pqc_grants,
                 broker_pubkey_json,
+                ws_connect_timeout: WS_CONNECT_TIMEOUT,
             })
             .await?;
         }
@@ -1872,11 +1883,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .or_else(|| saved_cfg.as_ref().map(|c| c.machine_token.clone()))
                 .filter(|t| !t.trim().is_empty())
                 .ok_or("COBORDUM_MACHINE_TOKEN is required for install")?;
+            let (api_url, require_pqc_grants, broker_pubkey_json) =
+                connection_settings(&cli, saved_cfg.as_ref());
+            let broker_pubkey_json = match broker_pubkey_json {
+                Some(raw) => Some(absolute_key_file(raw)?),
+                None => None,
+            };
+            broker_verifier(broker_pubkey_json.as_deref())?;
             let cfg = DaemonConfigFile {
-                api_url: cli.api_url.clone(),
+                api_url,
                 machine_token: token,
-                require_pqc_grants: cli.require_pqc_grants,
-                broker_pubkey_json: cli.broker_pubkey_json.clone(),
+                require_pqc_grants,
+                broker_pubkey_json,
                 ipc_socket: Some(ipc_socket.display().to_string()),
                 release_manifest_url,
             };
@@ -1889,30 +1907,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "config_file": config_path(&state_dir).display().to_string(),
                     "ipc_socket": ipc_socket.display().to_string(),
                     "api_url": cfg.api_url,
+                    "require_pqc_grants": cfg.require_pqc_grants,
                 })
             );
             if !no_start {
-                let exe = std::env::current_exe()?;
-                let child = std::process::Command::new(exe)
-                    .arg("--state-dir")
-                    .arg(&state_dir)
-                    .arg("start")
-                    .arg("--no-service")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()?;
+                let running = running_socket(&state_dir, saved_cfg.as_ref(), &ipc_socket).await?;
+                instance::stop(&state_dir, &running).await?;
+                let pid = instance::spawn_installed(&state_dir, Vec::new()).await?;
                 println!(
                     "{}",
                     serde_json::json!({
                         "status": "started",
-                        "pid": child.id(),
+                        "pid": pid,
                     })
                 );
             }
         }
         DaemonCommand::Stop => {
-            let stopped = stop_running_daemon(&state_dir, &ipc_socket)?;
+            let stopped = instance::stop(&state_dir, &ipc_socket).await?;
             println!(
                 "{}",
                 serde_json::json!({
@@ -1922,46 +1934,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         DaemonCommand::Restart => {
-            let _ = stop_running_daemon(&state_dir, &ipc_socket)?;
-            if load_config_file(&state_dir).is_none() && cli.machine_token.is_none() {
+            // Check this first: a failed restart must not stop the daemon.
+            let installed = saved_cfg.is_some();
+            if !installed && cli.machine_token.is_none() {
                 return Err(format!(
                     "no daemon config found at '{}'; run `cobordum-daemon install` first",
                     config_path(&state_dir).display()
                 )
                 .into());
             }
-            let exe = std::env::current_exe()?;
-            let mut cmd = std::process::Command::new(exe);
-            cmd.arg("--state-dir").arg(&state_dir);
-            // Pass token via environment variable rather than CLI argv so it is never visible in `ps`.
-            if let Some(ref tok) = cli.machine_token {
-                cmd.env("COBORDUM_MACHINE_TOKEN", tok);
-            }
-            cmd.arg("start")
-                .arg("--no-service")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            let child = cmd.spawn()?;
+            // An installed daemon ignores the variable, but not the flag.
+            let flagged = args.value_source("broker_pubkey_json")
+                == Some(clap::parser::ValueSource::CommandLine);
+            let key = cli.broker_pubkey_json.as_deref();
+            let key = key.filter(|_| flagged || !installed).or_else(|| {
+                let saved = saved_cfg.as_ref()?;
+                saved.broker_pubkey_json.as_deref()
+            });
+            broker_verifier(key)?;
+            let running = running_socket(&state_dir, saved_cfg.as_ref(), &ipc_socket).await?;
+            instance::stop(&state_dir, &running).await?;
+            let flags = instance::given_flags(&args);
+            let pid = if installed {
+                instance::spawn_installed(&state_dir, flags).await?
+            } else {
+                instance::spawn_detached(&state_dir, flags).await?
+            };
             println!(
                 "{}",
                 serde_json::json!({
                     "status": "restarted",
-                    "pid": child.id(),
+                    "pid": pid,
                     "state_dir": state_dir.display().to_string(),
                 })
             );
         }
         DaemonCommand::Status => {
-            let pid = read_pid_file(&state_dir);
-            let running = pid.is_some_and(is_pid_running);
+            let pid = instance::find(&state_dir, &ipc_socket)
+                .await?
+                .map(|daemon| daemon.pid);
             println!(
                 "{}",
                 serde_json::json!({
-                    "status": if running { "running" } else { "stopped" },
+                    "status": if pid.is_some() { "running" } else { "stopped" },
                     "pid": pid,
                     "configured": saved_cfg.is_some(),
-                    "api_url": saved_cfg.as_ref().map(|c| c.api_url.as_str()).unwrap_or(cli.api_url.as_str()),
+                    "api_url": connection_settings(&cli, saved_cfg.as_ref()).0,
                     "ipc_socket": ipc_socket.display().to_string(),
                     "ipc_socket_exists": ipc_socket.exists(),
                     "state_dir": state_dir.display().to_string(),
@@ -1972,7 +1990,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !yes {
                 return Err("pass --yes to confirm daemon uninstall".into());
             }
-            let _ = stop_running_daemon(&state_dir, &ipc_socket)?;
+            let _ = instance::stop(&state_dir, &ipc_socket).await?;
             let _ = std::fs::remove_file(config_path(&state_dir));
             let _ = std::fs::remove_file(pid_path(&state_dir));
             let _ = std::fs::remove_file(&ipc_socket);
@@ -1989,17 +2007,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         DaemonCommand::Call { tool, input } => {
-            let response = invoke_ipc_tool_call(&ipc_socket, &tool, &input).await?;
-            println!("{response}");
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&response)
-                && val
-                    .pointer("/payload/state")
-                    .or_else(|| val.get("state"))
-                    .and_then(serde_json::Value::as_str)
-                    == Some("failed")
-            {
-                return Err(format!("tool call '{tool}' failed: {response}").into());
-            }
+            call_tool(&ipc_socket, &tool, &input).await?;
         }
     }
     Ok(())
@@ -2349,6 +2357,37 @@ mod tests {
     }
 
     #[test]
+    fn omitted_connection_settings_come_from_the_installed_config() {
+        let saved = DaemonConfigFile {
+            api_url: "https://cp.example/api/v1".to_owned(),
+            machine_token: "cbdm_tok".to_owned(),
+            require_pqc_grants: true,
+            broker_pubkey_json: Some("{}".to_owned()),
+            ipc_socket: None,
+            release_manifest_url: None,
+        };
+        let settings = |args: &[&str], saved| {
+            let cli = DaemonCli::try_parse_from(
+                [&["cobordum-daemon"], args, &["install", "--no-start"]].concat(),
+            )
+            .unwrap();
+            connection_settings(&cli, saved)
+        };
+        let installed = (saved.api_url.clone(), true, Some("{}".to_owned()));
+        assert_eq!(settings(&[], Some(&saved)), installed);
+        assert!(settings(&["--require-pqc-grants"], None).1);
+        assert_eq!(
+            settings(&[], None),
+            (DEFAULT_API_URL.to_owned(), false, None)
+        );
+        let local = format!("--api-url={DEFAULT_API_URL}");
+        assert_eq!(settings(&[&local], Some(&saved)).0, DEFAULT_API_URL);
+        let changed = ["--api-url=https://new/api/v1", "--require-pqc-grants=false"];
+        let (api_url, required, _) = settings(&changed, Some(&saved));
+        assert_eq!((api_url.as_str(), required), ("https://new/api/v1", false));
+    }
+
+    #[test]
     fn skill_digest_and_atomic_private_config_persistence() {
         let content = b"---\nname: test\n---\n# Skill";
         let mut h2 = Sha256::new();
@@ -2489,6 +2528,116 @@ mod tests {
         assert_eq!(dup_val["error_code"], "duplicate_key");
 
         let _ = shutdown_tx.send(true);
+    }
+
+    /// A control plane that accepts requests to `stalled` and never answers.
+    async fn stalling_control_plane(stalled: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let router = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let log = Arc::clone(&log);
+            async move {
+                log.lock().await.push(uri.path().to_owned());
+                if uri.path().ends_with(stalled) {
+                    std::future::pending::<()>().await;
+                }
+                axum::Json(serde_json::json!({"runtime": {"id": "r1"}}))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (url, seen)
+    }
+
+    async fn wait_for_requests(seen: &Mutex<Vec<String>>, suffix: &str, count: usize) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while seen
+                .lock()
+                .await
+                .iter()
+                .filter(|p| p.ends_with(suffix))
+                .count()
+                < count
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn session_config(
+        api_url: String,
+        dir: &Path,
+        ws_connect_timeout: Duration,
+    ) -> DaemonSessionConfig {
+        DaemonSessionConfig {
+            api_url,
+            token: "cbdm_tok".to_owned(),
+            state_dir: dir.to_owned(),
+            ipc_socket: dir.join("daemon.sock"),
+            require_pqc_grants: false,
+            broker_pubkey_json: None,
+            ws_connect_timeout,
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_websocket_handshake_times_out_and_is_retried() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (url, seen) = stalling_control_plane("/socket").await;
+        let (_stop, stop_rx) = watch::channel(false);
+        let cfg = session_config(url, tmp.path(), Duration::from_millis(100));
+        tokio::select! {
+            result = run_daemon_until(cfg, stop_rx) => panic!("daemon stopped: {result:?}"),
+            () = wait_for_requests(&seen, "/socket", 2) => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_a_stalled_session_setup() {
+        for stalled in ["/daemon/bootstrap", "/daemon/runtimes", "/socket"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (url, seen) = stalling_control_plane(stalled).await;
+            let (stop, stop_rx) = watch::channel(false);
+            let cfg = session_config(url, tmp.path(), WS_CONNECT_TIMEOUT);
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::join!(run_daemon_until(cfg, stop_rx), async {
+                    wait_for_requests(&seen, stalled, 1).await;
+                    stop.send(true).unwrap();
+                })
+            })
+            .await
+            .unwrap_or_else(|_| panic!("shutdown ignored while {stalled} stalls"));
+            result.unwrap();
+            let ended = seen.lock().await.iter().any(|p| p.ends_with("/end"));
+            assert_eq!(ended, stalled == "/socket");
+        }
+    }
+
+    #[tokio::test]
+    async fn second_daemon_on_one_state_dir_is_refused_and_leaves_the_first_intact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (url, seen) = stalling_control_plane("/socket").await;
+        let (stop, stop_rx) = watch::channel(false);
+        let cfg = || session_config(url.clone(), tmp.path(), WS_CONNECT_TIMEOUT);
+        let first = run_daemon_until(cfg(), stop_rx.clone());
+        let second = async {
+            wait_for_requests(&seen, "/socket", 1).await;
+            let pid = std::fs::read_to_string(pid_path(tmp.path())).unwrap();
+            let error = run_daemon_until(cfg(), stop_rx).await.unwrap_err();
+            assert!(error.to_string().contains("already running"), "{error}");
+            assert_eq!(std::fs::read_to_string(pid_path(tmp.path())).unwrap(), pid);
+            #[cfg(unix)]
+            tokio::net::UnixStream::connect(tmp.path().join("daemon.sock"))
+                .await
+                .unwrap();
+            stop.send(true).unwrap();
+        };
+        let (result, ()) = tokio::join!(first, second);
+        result.unwrap();
+        assert!(!pid_path(tmp.path()).exists());
     }
 
     #[tokio::test]

@@ -1,6 +1,30 @@
 use super::*;
+use tokio::sync::Semaphore;
+
+/// Each check fills 19 MiB of memory and a CPU core, so bound them per process.
+/// Only existing accounts get here, and each has its own attempt limit.
+static PASSWORD_CHECKS: Semaphore = Semaphore::const_new(4);
+const PASSWORD_CHECK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Every rejected sign-in takes at least this long. It must exceed a password
+/// check, or the response time reveals which addresses are registered.
+const REJECTED_LOGIN_TIME: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl AuthOrgService {
+    async fn check_password(&self, password: &str, hash: String) -> DomainResult<bool> {
+        let permit = tokio::time::timeout(PASSWORD_CHECK_WAIT, PASSWORD_CHECKS.acquire())
+            .await
+            .map_err(|_| DomainError::rate_limited("sign-in is busy; try again later", 5))?
+            .map_err(|e| DomainError::internal(e.to_string()))?;
+        let hasher = Arc::clone(&self.deps.password_hasher);
+        let password = password.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            hasher.verify_password(&password, &hash)
+        })
+        .await
+        .map_err(|e| DomainError::internal(e.to_string()))?
+    }
+
     pub async fn signup_request(&self, raw_email: &str) -> DomainResult<String> {
         if !self.deps.config.signup_enabled {
             return Err(DomainError::forbidden("signup is disabled"));
@@ -28,26 +52,21 @@ impl AuthOrgService {
             deleted_at: None,
         })
         .await?;
-        tx.commit().await?;
+        let entry = self.audit.succeeded(
+            None,
+            None,
+            None,
+            AuditCategory::Auth,
+            "auth.signup_requested",
+            None,
+            serde_json::json!({"email": email}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         let link = format!("{}/verify-email#token={token}", self.deps.config.public_url);
         self.deps
             .email
             .send_email(&email, "Verify your Cobordum account", &link)
             .await?;
-        let _ = self
-            .audit
-            .record(
-                None,
-                None,
-                None,
-                AuditCategory::Auth,
-                "auth.signup_requested",
-                None,
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({"email": email}),
-            )
-            .await;
         Ok(token)
     }
 
@@ -81,6 +100,8 @@ impl AuthOrgService {
             .ok_or_else(|| DomainError::unauthorized("invalid or expired verification token"))
     }
 
+    /// The result and duration depend on whether the account exists. Never
+    /// expose either to an anonymous caller.
     pub async fn request_password_reset(&self, raw_email: &str) -> DomainResult<Option<String>> {
         if !self.deps.config.password_reset_enabled {
             return Err(DomainError::forbidden("password reset is disabled"));
@@ -125,7 +146,16 @@ impl AuthOrgService {
             deleted_at: None,
         })
         .await?;
-        tx.commit().await?;
+        let entry = self.audit.succeeded(
+            None,
+            None,
+            PublicId::parse_any(&user_rec.id).ok(),
+            AuditCategory::Auth,
+            "auth.password_reset_requested",
+            Some(user_rec.id),
+            serde_json::json!({"email": email}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         let link = format!(
             "{}/reset-password#token={token}",
             self.deps.config.public_url
@@ -134,20 +164,6 @@ impl AuthOrgService {
             .email
             .send_email(&email, "Reset your Cobordum password", &link)
             .await?;
-        let _ = self
-            .audit
-            .record(
-                None,
-                None,
-                PublicId::parse_any(&user_rec.id).ok(),
-                AuditCategory::Auth,
-                "auth.password_reset_requested",
-                Some(user_rec.id),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({"email": email}),
-            )
-            .await;
         Ok(Some(token))
     }
 
@@ -201,21 +217,16 @@ impl AuthOrgService {
         ] {
             remove_rows(&mut *tx, kind, filter, now).await?;
         }
-        tx.commit().await?;
-        let _ = self
-            .audit
-            .record(
-                None,
-                None,
-                PublicId::parse_any(&user_id_s).ok(),
-                AuditCategory::Auth,
-                "auth.password_reset_completed",
-                Some(user_id_s),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({}),
-            )
-            .await;
+        let entry = self.audit.succeeded(
+            None,
+            None,
+            PublicId::parse_any(&user_id_s).ok(),
+            AuditCategory::Auth,
+            "auth.password_reset_completed",
+            Some(user_id_s),
+            serde_json::json!({}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(())
     }
 
@@ -248,7 +259,7 @@ impl AuthOrgService {
             display_name: if display_name.trim().is_empty() {
                 email.clone()
             } else {
-                display_name.trim().to_owned()
+                cobordum_domain::identity::normalize_display_name(display_name)?
             },
             created_at: now,
             updated_at: now,
@@ -289,33 +300,40 @@ impl AuthOrgService {
         .await?;
 
         let tokens = self.issue_browser_session(&mut *tx, user).await?;
-        tx.commit().await?;
-        let _ = self
-            .audit
-            .record(
-                None,
-                None,
-                Some(user_id),
-                AuditCategory::Auth,
-                "auth.user_created",
-                Some(user_id.encode()),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({}),
-            )
-            .await;
+        let entry = self.audit.succeeded(
+            None,
+            None,
+            Some(user_id),
+            AuditCategory::Auth,
+            "auth.user_created",
+            Some(user_id.encode()),
+            serde_json::json!({}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(tokens)
     }
 
+    /// An unknown address costs one lookup and no password check. Otherwise
+    /// made-up addresses could keep every account from signing in.
     pub async fn login(&self, raw_email: &str, password: &str) -> DomainResult<AuthSessionTokens> {
+        let answer_at = tokio::time::Instant::now() + REJECTED_LOGIN_TIME;
+        let result = self.try_login(raw_email, password).await;
+        if matches!(&result, Err(error) if error.code == ErrorCode::Unauthorized) {
+            tokio::time::sleep_until(answer_at).await;
+        }
+        result
+    }
+
+    async fn try_login(&self, raw_email: &str, password: &str) -> DomainResult<AuthSessionTokens> {
+        let invalid = || DomainError::unauthorized("invalid email or password");
         let email = normalize_email(raw_email)?;
-        let Some(user_rec) = self
+        let user = self
             .deps
             .resources
             .find_by_name(KIND_USER, None, None, &email)
-            .await?
-        else {
-            return Err(DomainError::unauthorized("invalid email or password"));
+            .await?;
+        let Some(user_rec) = user else {
+            return Err(invalid());
         };
         let Some(cred_rec) = self
             .deps
@@ -323,14 +341,14 @@ impl AuthOrgService {
             .get(KIND_CREDENTIAL, &user_rec.id)
             .await?
         else {
-            return Err(DomainError::unauthorized("invalid email or password"));
+            return Err(invalid());
         };
-        let hash = cred_rec
-            .payload
-            .get("password_hash")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        if !self.deps.password_hasher.verify_password(password, hash)? {
+        let hash = cred_rec.payload["password_hash"].as_str();
+        let Some(hash) = hash.filter(|hash| !hash.is_empty()) else {
+            return Err(invalid());
+        };
+        let verified = self.check_password(password, hash.to_owned()).await?;
+        if !verified {
             let _ = self
                 .audit
                 .record(
@@ -345,7 +363,7 @@ impl AuthOrgService {
                     serde_json::json!({}),
                 )
                 .await;
-            return Err(DomainError::unauthorized("invalid email or password"));
+            return Err(invalid());
         }
         let uid = PublicId::parse(IdKind::User, &user_rec.id)?;
         let mut tx = self.deps.resources.begin_resource_write().await?;
@@ -354,25 +372,20 @@ impl AuthOrgService {
             || cred_rec.state.as_deref() != Some("active")
             || tx.lock(KIND_CREDENTIAL, &account.id).await?.as_ref() != Some(&cred_rec)
         {
-            return Err(DomainError::unauthorized("invalid email or password"));
+            return Err(invalid());
         }
         let user: User = deserialize(&account)?;
         let tokens = self.issue_browser_session(&mut *tx, user.clone()).await?;
-        tx.commit().await?;
-        let _ = self
-            .audit
-            .record(
-                None,
-                None,
-                Some(user.id),
-                AuditCategory::Auth,
-                "auth.login",
-                Some(user.id.encode()),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({}),
-            )
-            .await;
+        let entry = self.audit.succeeded(
+            None,
+            None,
+            Some(user.id),
+            AuditCategory::Auth,
+            "auth.login",
+            Some(user.id.encode()),
+            serde_json::json!({}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(tokens)
     }
 
@@ -448,21 +461,16 @@ impl AuthOrgService {
             deleted_at: None,
         })
         .await?;
-        tx.commit().await?;
-        let _ = self
-            .audit
-            .record(
-                None,
-                None,
-                Some(ctx.principal_id),
-                AuditCategory::Auth,
-                "auth.pat_created",
-                Some(pat_id.encode()),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({"name": pat.name}),
-            )
-            .await;
+        let entry = self.audit.succeeded(
+            None,
+            None,
+            Some(ctx.principal_id),
+            AuditCategory::Auth,
+            "auth.pat_created",
+            Some(pat_id.encode()),
+            serde_json::json!({"name": pat.name}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok((pat, raw_token))
     }
 
@@ -506,21 +514,16 @@ impl AuthOrgService {
         let now = self.deps.clock.now();
         pat.revoked_at = Some(now);
         tx.remove(&rec, now).await?;
-        tx.commit().await?;
-        let _ = self
-            .audit
-            .record(
-                None,
-                None,
-                Some(ctx.principal_id),
-                AuditCategory::Auth,
-                "auth.pat_revoked",
-                Some(pat_id.encode()),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({}),
-            )
-            .await;
+        let entry = self.audit.succeeded(
+            None,
+            None,
+            Some(ctx.principal_id),
+            AuditCategory::Auth,
+            "auth.pat_revoked",
+            Some(pat_id.encode()),
+            serde_json::json!({}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(pat)
     }
 
@@ -531,6 +534,7 @@ impl AuthOrgService {
     }
 
     /// M4: Mints an AEAD-sealed stateless CSRF token bound to a principal/session ID & expiry.
+    #[deprecated(note = "sessions carry their own CSRF token")]
     pub fn issue_stateless_csrf_token(
         &self,
         principal_id: PublicId,
@@ -550,6 +554,7 @@ impl AuthOrgService {
     }
 
     /// M4: Unseals and verifies a stateless CSRF token bound to `expected_principal_id`.
+    #[deprecated(note = "use authenticate_session")]
     pub fn verify_stateless_csrf_token(
         &self,
         expected_principal_id: PublicId,

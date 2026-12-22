@@ -73,13 +73,14 @@ impl FromRequestParts<Application> for AuthPrincipal {
             } else {
                 raw_token
             };
-            let (ctx, oauth, daemon_token) = state
+            let (ctx, oauth, credential) = state
                 .auth_org
                 .authenticate_bearer_scoped(token, req_path)
                 .await?;
-            if let Some(id) = daemon_token {
-                parts.extensions.insert(DaemonTokenId(id));
+            if let Some(id) = credential.daemon_token_id() {
+                parts.extensions.insert(DaemonTokenId(id.to_owned()));
             }
+            parts.extensions.insert(credential);
             if let Some(scope) = oauth {
                 parts.extensions.insert(scope);
             }
@@ -92,10 +93,11 @@ impl FromRequestParts<Application> for AuthPrincipal {
                 .headers
                 .get("x-cobordum-csrf")
                 .and_then(|h| h.to_str().ok());
-            let ctx = state
+            let (ctx, credential) = state
                 .auth_org
-                .authenticate_session(token, csrf, is_mutating)
+                .authenticate_session_scoped(token, csrf, is_mutating)
                 .await?;
+            parts.extensions.insert(credential);
             check_api_rate_limit(state, &ctx, is_mutating).await?;
             return Ok(AuthPrincipal(ctx));
         }

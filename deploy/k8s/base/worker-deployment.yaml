@@ -18,6 +18,10 @@ spec:
       labels:
         app.kubernetes.io/name: cobordum-worker
         cobordum.io/zone: worker
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 35
@@ -30,6 +34,10 @@ spec:
         - name: worker
           image: ghcr.io/cobordum/cobordum:latest
           args: ["worker"]
+          ports:
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
           envFrom:
             - configMapRef:
                 name: cobordum-config

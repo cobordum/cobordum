@@ -17,6 +17,10 @@ spec:
       labels:
         app.kubernetes.io/name: cobordum-maintenance
         cobordum.io/zone: maintenance
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 15
@@ -29,6 +33,10 @@ spec:
         - name: maintenance
           image: ghcr.io/cobordum/cobordum:latest
           args: ["maintenance"]
+          ports:
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
           envFrom:
             - configMapRef:
                 name: cobordum-config

@@ -517,6 +517,246 @@ async fn router_scope_scorer_and_judge_are_all_metered() {
 }
 
 #[tokio::test]
+async fn a_verdict_only_selects_an_edge_that_it_matches_alone() {
+    // The router always answers with the index of the last listed edge.
+    async fn route(output: &'static str, edges: &str) -> (Vec<String>, Vec<String>) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(|request: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let text = body["messages"].to_string();
+                let answer = if text.contains("blueprint router") {
+                    format!(
+                        "{{\"edge_index\":{}}}",
+                        text.matches("target='").count() - 1
+                    )
+                } else {
+                    output.to_owned()
+                };
+                ollama_chat_response("worker", &answer, 1, 1)
+            })
+            .mount(&server)
+            .await;
+        let (_, app, ctx, _, org, project) =
+            boot_test_server(SandboxIsolationMode::Direct, &server.uri()).await;
+        let fixture = Fixture {
+            server,
+            app,
+            ctx,
+            org,
+            project,
+        };
+        let bundle = factory(&format!(
+            r#"
+blueprint:
+  worker: foreman
+  start: {{to: review}}
+  stages:
+    review:
+      worker: foreman
+      prompt: Review
+      to: [{edges}]
+    revise: {{worker: foreman, prompt: Revise, to: end}}
+    ship: {{worker: foreman, prompt: Ship, to: end}}
+"#
+        ));
+        let report = fixture
+            .run(&bundle, OpenFactoryRunRequest::default())
+            .await
+            .unwrap();
+        let routers = fixture
+            .calls()
+            .await
+            .iter()
+            .filter_map(|call| {
+                let text = call["messages"].as_array()?.last()?["content"].as_str()?;
+                Some(text.split_once("Candidate outgoing edges")?.1.to_owned())
+            })
+            .collect();
+        (
+            report.stages.into_iter().map(|s| s.stage).collect(),
+            routers,
+        )
+    }
+
+    // Both conditions contain the word. Only a router can tell them apart.
+    const APPROVED: &str = "Looks fine.\nVERDICT: approved";
+    let (stages, routers) = route(
+        APPROVED,
+        r#"{stage: revise, when: "changes are not approved"}, {stage: end, when: "work is rejected"}, {stage: ship, when: "approved"}"#,
+    )
+    .await;
+    assert_eq!(stages, ["review", "ship"]);
+    assert_eq!(routers.len(), 1);
+    assert!(routers[0].contains("target='revise'") && routers[0].contains("target='ship'"));
+    assert!(!routers[0].contains("target='end'"));
+
+    // One match, or several that agree on the target, need no model call.
+    for edges in [
+        r#"{stage: revise, when: "work is rejected"}, {stage: ship, when: "approved"}"#,
+        r#"{stage: ship, when: "approved"}, {stage: ship, when: "approved with remarks"}, {stage: revise, when: "rejected"}"#,
+    ] {
+        let (stages, routers) = route(APPROVED, edges).await;
+        assert_eq!(stages, ["review", "ship"], "{edges}");
+        assert!(routers.is_empty(), "{edges}");
+    }
+
+    // The word "pass" in the prose must not outweigh the verdict.
+    const FAILED: &str = "The tests pass, but a check is missing.\nVERDICT: fail";
+    let pass = r#"{stage: ship, when: "review verdict is pass"}"#;
+    let changes = r#"{stage: revise, when: "review verdict is changes_requested"}"#;
+    let (stages, routers) = route(FAILED, &format!("{pass}, {changes}")).await;
+    assert_eq!(stages, ["review", "revise"]);
+    assert_eq!(routers.len(), 1);
+    for spelling in [
+        "The tests pass.\nVERDICT: changes-requested",
+        "The tests pass.\n**VERDICT: CHANGES REQUESTED.** See above.",
+    ] {
+        let (stages, routers) = route(spelling, &format!("{changes}, {pass}")).await;
+        assert_eq!(stages, ["review", "revise"], "{spelling}");
+        assert!(routers.is_empty(), "{spelling}");
+    }
+}
+
+fn triggered(prompts: &[(&str, &str)]) -> OpenFactoryBundle {
+    let policy = factory(
+        "hooks: [{format: cobordum, path: policy.json, repository: {owner: acme, name: demo}}]",
+    )
+    .with_file(
+        "policy.json",
+        r#"{"hooks":[{"deny_patterns":["blocked_operation"]}]}"#,
+    );
+    prompts.iter().fold(policy, |bundle, (name, prompt)| {
+        bundle.with_file(
+            format!("automations/{name}/automation.md"),
+            format!("---\ntriggers: [{{provider: github, event: push}}]\n---\n{prompt}\n"),
+        )
+    })
+}
+
+#[tokio::test]
+async fn a_failed_automation_keeps_the_other_reports_and_the_audit_record() {
+    let fixture = Fixture::new().await;
+    let trigger = async |bundle: &OpenFactoryBundle| {
+        fixture
+            .app
+            .open_factory
+            .trigger_automations(
+                &fixture.ctx,
+                fixture.org,
+                fixture.project,
+                &compile_open_factory(bundle).unwrap(),
+                bundle,
+                AutomationTriggerRequest {
+                    provider: "github".into(),
+                    event: "push".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+    };
+    let audits = async || {
+        let mut entries = fixture
+            .app
+            .audit
+            .list(Some(fixture.org), 0, 200)
+            .await
+            .unwrap();
+        entries.retain(|entry| entry.action == "open_factory.automations_triggered");
+        entries
+    };
+
+    let report = trigger(&triggered(&[
+        ("a", "Work."),
+        ("b", "blocked_operation"),
+        ("c", "Work."),
+    ]))
+    .await
+    .unwrap();
+    assert_eq!(report.matched_automations, ["a", "b", "c"]);
+    let completed: Vec<_> = report.runs.iter().map(|r| &r.automation_name).collect();
+    assert_eq!(completed, ["a", "c"]);
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(report.failures[0].automation_name, "b");
+    assert_eq!(report.failures[0].error_code, ErrorCode::ContractViolation);
+    assert_eq!(fixture.calls().await.len(), 2);
+    let records = audits().await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].outcome,
+        cobordum_domain::audit::AuditOutcome::Failed
+    );
+    assert_eq!(
+        records[0].details["failed_automations"],
+        serde_json::json!([{"automation_name": "b", "error_code": "contract_violation"}])
+    );
+
+    // Nothing ran, so the sender gets an error. A single match keeps its original message.
+    let blocked = [("a", "blocked_operation"), ("b", "blocked_operation")];
+    let error = trigger(&triggered(&blocked)).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::ContractViolation);
+    assert!(
+        error.message.starts_with(
+            "none of the 2 matched automations completed, starting with 'a': OFS hook"
+        ),
+        "{error}"
+    );
+    let error = trigger(&triggered(&blocked[..1])).await.unwrap_err();
+    assert!(error.message.starts_with("OFS hook"), "{error}");
+    assert_eq!(audits().await.len(), 3);
+
+    // A report without failures looks the same as before.
+    let report = trigger(&triggered(&[("a", "Work.")])).await.unwrap();
+    let json = serde_json::to_value(&report).unwrap();
+    assert!(json.get("failures").is_none());
+}
+
+#[tokio::test]
+async fn trigger_cli_prints_every_result_and_exits_with_the_failure() {
+    let fixture = Fixture::new().await;
+    let root = tempfile::tempdir().unwrap();
+    for (name, contents) in &triggered(&[("a", "Work."), ("b", "blocked_operation")]).files {
+        let path = root.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+    let dir = root.path().to_str().unwrap();
+    let provider = fixture.server.uri();
+    let args = [
+        "factory",
+        "trigger",
+        dir,
+        "--provider",
+        "github",
+        "--event",
+        "push",
+        "--provider-url",
+        &provider,
+        "--ephemeral",
+    ];
+    let out = resume_cli::invoke_cli(&args).await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        stderr.contains("1 of 2 matched automations failed"),
+        "{stderr}"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["runs"][0]["automation_name"], "a");
+    assert_eq!(report["failures"][0]["automation_name"], "b");
+
+    let out = resume_cli::invoke_cli_text(&args).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success());
+    assert!(stdout.contains("automation 'a':"), "{stdout}");
+    assert!(
+        stdout.contains("automation 'b' failed: OFS hook policy denied"),
+        "{stdout}"
+    );
+}
+
+#[tokio::test]
 async fn failed_judges_and_invalid_labels_never_become_passes() {
     let fixture = Fixture::new().await;
     let scored = scorer(factory(""), "scopeMode: task", "scorer");
@@ -638,7 +878,7 @@ async fn worker_inherits_managed_output_limits_and_keeps_unmanaged_fallback() {
             fixture.project,
             KIND_MODEL_GRANT,
             model.id,
-            serde_json::json!({"max_output_tokens":128,"default_max_output_tokens":64}),
+            serde_json::json!({"max_output_tokens":128,"default_max_output_tokens":64,"context_window_tokens":16384}),
         )
         .await
         .unwrap();
@@ -648,6 +888,8 @@ async fn worker_inherits_managed_output_limits_and_keeps_unmanaged_fallback() {
     assert_eq!(calls[0]["options"]["num_predict"], 2048);
     assert_eq!(calls[1]["model"], "worker-slug");
     assert_eq!(calls[1]["options"]["num_predict"], 64);
+    assert!(calls[0]["options"]["num_ctx"].is_null());
+    assert_eq!(calls[1]["options"]["num_ctx"], 16384);
 }
 
 #[tokio::test]

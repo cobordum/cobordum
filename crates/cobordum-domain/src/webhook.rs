@@ -176,10 +176,10 @@ pub fn validate_otel_exporter(
 pub fn validate_header_value(value: &str) -> DomainResult<()> {
     if value.is_empty()
         || value.len() > 8192
-        || value.bytes().any(|b| (b < 32 && b != b'\t') || b == 127)
+        || !value.bytes().all(|b| b == b'\t' || (32..=126).contains(&b))
     {
         return Err(DomainError::validation(
-            "OTel header values must be nonempty, free of control characters and at most 8192 bytes",
+            "OTel header values must be nonempty printable ASCII of at most 8192 bytes",
         ));
     }
     Ok(())
@@ -411,7 +411,7 @@ mod tests {
             assert!(exp.validate().is_err(), "{reserved}");
         }
         exp.secret_headers.clear();
-        for malformed in ["", "\0", "one\ntwo", "bad\rvalue", "\u{7f}"] {
+        for malformed in ["", "\0", "one\ntwo", "bad\rvalue", "\u{7f}", "diseño"] {
             exp.headers = BTreeMap::from([("x-public".into(), malformed.into())]);
             assert!(exp.validate().is_err());
         }

@@ -374,6 +374,58 @@ tools: {web_fetch: {}}
 }
 
 #[tokio::test]
+async fn swarm_token_report_reads_only_usage_since_its_start() {
+    let mut observed = None;
+    let app = build_app_with_async_mock_configured(
+        SandboxIsolationMode::Direct,
+        |req| {
+            std::future::ready(Ok(if req.messages.iter().any(
+                |msg| matches!(msg, ModelChatMessage::User{content} if content.contains("child_task")),
+            ) || req.messages.len() > 1
+            {
+                text_resp("done")
+            } else {
+                tool_call_resp("spawn", "spawn_agent", json!({"agent":"helper","task":"child_task"}))
+            }))
+        },
+        |deps| observed = Some(ObservedResources::install(deps)),
+    )
+    .await;
+    let observed = observed.unwrap();
+    let (ctx, _, org, project) = setup_user_org_project(&app).await;
+    let run = async || {
+        app.swarm
+            .run_swarm(
+                &ctx,
+                org,
+                project,
+                &parent_and_child(),
+                None,
+                &BTreeMap::new(),
+                None,
+            )
+            .await
+            .unwrap()
+    };
+    let first = run().await;
+    // One tool step and an answer by the parent, one answer by the child.
+    assert_eq!(
+        (first.total_input_tokens, first.total_output_tokens),
+        (80, 50)
+    );
+    assert_eq!(first.agents[0].total_input_tokens, 55);
+    observed.usage.lock().unwrap().clear();
+    let second = run().await;
+    assert_eq!(
+        (second.total_input_tokens, second.total_output_tokens),
+        (80, 50)
+    );
+    // The history of the first run is not part of the second report's read.
+    assert_eq!(observed.usage.lock().unwrap().last().unwrap().1, 3);
+    assert_eq!(observed.usage_lists.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn refused_child_is_incomplete_even_when_the_parent_finishes() {
     let (_, app) = build_app_with_mock(SandboxIsolationMode::Direct, |req| {
         if req.messages.iter().any(

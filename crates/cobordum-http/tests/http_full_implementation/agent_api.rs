@@ -1210,3 +1210,58 @@ async fn cancel_controls_stop_only_live_calls_owned_by_the_current_turn() {
 
 #[path = "agent_api/controls.rs"]
 mod controls;
+
+#[tokio::test]
+async fn model_providers_can_be_filtered_sorted_and_paged() {
+    let (addr, app) = spawn_server(true).await;
+    let (uid, token, org, _, _) = setup_user_org_project(&app, "providers@example.org").await;
+    let oid = PublicId::parse(IdKind::Organization, &org).unwrap();
+    let ctx = app
+        .auth_org
+        .build_auth_context(PrincipalKind::User, uid, true)
+        .await
+        .unwrap();
+    for name in ["alpha", "zulu", "mike"] {
+        app.platform
+            .create_model_provider_config(
+                &ctx,
+                oid,
+                name,
+                cobordum_ports::model_provider::ModelApiFormat::OpenaiChatCompletions,
+                cobordum_ports::model_provider::ModelApiVariant::Default,
+                "http://127.0.0.1:8181",
+                "none",
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let url = format!("http://{addr}/api/v1/orgs/{org}/model-provider-configs");
+    let client = reqwest::Client::new();
+    let get = async |query: &str| {
+        let request = client.get(format!("{url}?{query}")).bearer_auth(&token);
+        let response = request.send().await.unwrap();
+        let status = response.status().as_u16();
+        (status, response.json::<Value>().await.unwrap())
+    };
+    for (query, expected) in [
+        ("", vec!["mike", "zulu", "alpha"]),
+        ("sort=created_at", vec!["alpha", "zulu", "mike"]),
+        ("sort=-name", vec!["zulu", "mike", "alpha"]),
+        ("name=ALPHA", vec!["alpha"]),
+        ("name=nomatch*", vec![]),
+    ] {
+        let (_, body) = get(query).await;
+        let rows = body["data"].as_array().unwrap().iter();
+        let names: Vec<_> = rows.map(|p| p["name"].as_str().unwrap()).collect();
+        assert_eq!(names, expected, "{query}");
+    }
+    let (_, first) = get("sort=name&limit=2").await;
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let (_, second) = get(&format!("sort=name&limit=2&cursor={cursor}")).await;
+    assert_eq!(second["data"][0]["name"], "zulu");
+    assert_eq!(second["data"].as_array().unwrap().len(), 1);
+    for query in ["sort=bogus", "name="] {
+        assert_eq!(get(query).await.0, 400, "{query}");
+    }
+}

@@ -34,6 +34,20 @@ impl OAuthScope {
     }
 }
 
+/// The stored row behind an authenticated request. It never holds the bearer
+/// or session token itself, so it can travel into a long-lived task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialRef {
+    kind: &'static str,
+    id: String,
+}
+
+impl CredentialRef {
+    pub fn daemon_token_id(&self) -> Option<&str> {
+        (self.kind == KIND_DAEMON_TOKEN).then_some(self.id.as_str())
+    }
+}
+
 fn invalid_token() -> DomainError {
     DomainError::unauthorized("invalid or revoked token")
 }
@@ -66,7 +80,7 @@ impl AuthOrgService {
         &self,
         raw: &str,
         path: &str,
-    ) -> DomainResult<(AuthContext, Option<OAuthScope>, Option<String>)> {
+    ) -> DomainResult<(AuthContext, Option<OAuthScope>, CredentialRef)> {
         let parsed = parse_bearer_token(raw)?;
         let kind = match parsed.kind {
             BearerTokenKind::Oauth => KIND_OAUTH_TOKEN,
@@ -171,8 +185,36 @@ impl AuthOrgService {
                 return Err(invalid_token());
             }
         }
-        let daemon_token_id = (principal == PrincipalKind::MachineDaemon).then_some(row.id);
-        Ok((ctx, auth_scope, daemon_token_id))
+        Ok((ctx, auth_scope, CredentialRef { kind, id: row.id }))
+    }
+
+    /// Repeat the authentication of a request that is still being served.
+    /// `Unauthorized` means that access was withdrawn. Any other error says
+    /// nothing about the caller, so retry it.
+    pub async fn reauthenticate(
+        &self,
+        ctx: &AuthContext,
+        credential: &CredentialRef,
+    ) -> DomainResult<AuthContext> {
+        let principal = ctx.principal_id.encode();
+        let timed = matches!(credential.kind, KIND_SESSION | KIND_OAUTH_TOKEN);
+        self.deps
+            .resources
+            .get(credential.kind, &credential.id)
+            .await?
+            .filter(|r| {
+                r.state.as_deref() == Some("active")
+                    && r.payload["revoked_at"].is_null()
+                    && (r.id == principal || r.parent_id.as_ref() == Some(&principal))
+                    && !(timed && self.expired(r))
+            })
+            .ok_or_else(invalid_token)?;
+        self.build_auth_context(
+            ctx.principal_kind,
+            ctx.principal_id,
+            ctx.has_browser_session,
+        )
+        .await
     }
 
     pub async fn authenticate_session(
@@ -181,6 +223,17 @@ impl AuthOrgService {
         csrf: Option<&str>,
         mutating: bool,
     ) -> DomainResult<AuthContext> {
+        self.authenticate_session_scoped(token, csrf, mutating)
+            .await
+            .map(|(ctx, _)| ctx)
+    }
+
+    pub async fn authenticate_session_scoped(
+        &self,
+        token: &str,
+        csrf: Option<&str>,
+        mutating: bool,
+    ) -> DomainResult<(AuthContext, CredentialRef)> {
         let row = self
             .deps
             .resources
@@ -213,8 +266,14 @@ impl AuthOrgService {
                 return Err(mismatch());
             }
         }
-        self.build_auth_context(PrincipalKind::User, user_id(&row)?, true)
-            .await
+        let ctx = self
+            .build_auth_context(PrincipalKind::User, user_id(&row)?, true)
+            .await?;
+        let credential = CredentialRef {
+            kind: KIND_SESSION,
+            id: row.id,
+        };
+        Ok((ctx, credential))
     }
 
     pub async fn build_auth_context(

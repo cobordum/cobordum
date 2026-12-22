@@ -74,7 +74,7 @@ impl SecretSkillMemoryService {
             })
             .ok_or_else(|| DomainError::not_found("grant not found"))?;
         tx.remove(&row, self.deps.clock.now()).await?;
-        tx.commit().await
+        self.commit_grant(ctx, org, tx, "grant.revoked", &row).await
     }
 
     pub async fn grant_secret_to_project(
@@ -183,7 +183,32 @@ impl SecretSkillMemoryService {
             deleted_at: None,
         };
         tx.insert(&row).await?;
-        tx.commit().await?;
+        self.commit_grant(ctx, org, tx, "grant.created", &row)
+            .await?;
         Ok(row)
+    }
+
+    async fn commit_grant(
+        &self,
+        ctx: &AuthContext,
+        org: PublicId,
+        tx: Box<dyn ResourceWritePort>,
+        action: &str,
+        row: &StoredResource,
+    ) -> DomainResult<()> {
+        let project = row
+            .project_id
+            .as_deref()
+            .and_then(|id| PublicId::parse(IdKind::Project, id).ok());
+        let entry = self.audit.succeeded(
+            Some(org),
+            project,
+            Some(ctx.principal_id),
+            AuditCategory::Rbac,
+            action,
+            Some(row.id.clone()),
+            serde_json::json!({"grant_kind": row.kind, "resource_id": row.parent_id}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await
     }
 }

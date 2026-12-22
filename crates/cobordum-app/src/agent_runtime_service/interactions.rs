@@ -97,12 +97,15 @@ const CUSTOM_TIMEOUT: &str = "Custom tool call timed out waiting for a result.";
 enum CancellationScope<'a> {
     FailedTurn(Uuid),
     Current(&'a AuthContext, Option<&'a ExternalActorParams>),
-    All,
+    /// `paused` if the agent waited for an answer until it was archived.
+    All {
+        paused: bool,
+    },
 }
 
 enum ResolvedAction {
     PublishResult(Box<AgentEvent>, Option<PendingArtifact>),
-    NotifyCustom,
+    AwaitResult,
     Execute(PublicId),
 }
 
@@ -278,23 +281,25 @@ impl AgentRuntimeService {
             .collect()
     }
 
-    pub(super) async fn publish_cancellation_updates(
+    pub(super) fn cancellation_updates(
         &self,
         agent: &AgentRecord,
-        rows: Vec<(StoredResource, StoredResource)>,
-    ) -> DomainResult<()> {
+        rows: &[(StoredResource, StoredResource)],
+    ) -> DomainResult<Vec<ToolCallUpdateEvent>> {
         let mut interactions = BTreeMap::new();
+        let mut tools = Vec::new();
         for (_, row) in rows {
             if row.kind == KIND_INTERACTION {
-                let interaction: AgentInteraction = decode(row)?;
+                let interaction: AgentInteraction = decode(row.clone())?;
                 interactions.insert(interaction.tool_call_id, interaction);
             } else {
-                let tc: ToolCallRecord = decode(row)?;
-                self.emit_tool_call_update(agent, &tc, interactions.get(&tc.id))
-                    .await;
+                tools.push(decode::<ToolCallRecord>(row.clone())?);
             }
         }
-        Ok(())
+        Ok(tools
+            .iter()
+            .map(|tc| self.tool_call_update(agent, tc, interactions.get(&tc.id)))
+            .collect())
     }
 
     async fn commit_cancellations(
@@ -302,10 +307,15 @@ impl AgentRuntimeService {
         agent: &AgentRecord,
         scope: CancellationScope<'_>,
         mut changes: Vec<(StoredResource, StoredResource)>,
-        mut events: Vec<AgentEvent>,
+        (mut events, updates): (Vec<AgentEvent>, Vec<ToolCallUpdateEvent>),
         running_commands: &BTreeSet<String>,
     ) -> DomainResult<Option<Option<AgentEvent>>> {
         changes.sort_unstable_by(|(a, _), (b, _)| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
+        let paused = matches!(scope, CancellationScope::All { paused: true })
+            || changes.iter().any(|(prior, _)| {
+                prior.kind == KIND_AGENT
+                    && prior.payload["activity_state"] == "waiting_on_interaction"
+            });
         let mut tx = match scope {
             CancellationScope::Current(ctx, _) => {
                 self.project_write(ctx, agent.org_id, agent.project_id, Action::AgentOperate)
@@ -355,12 +365,18 @@ impl AgentRuntimeService {
         for event in &mut events {
             tx.append_sequenced_event(event).await?;
         }
+        // Nothing resumes a pause that is canceled here, so its turn ends now.
+        let ended_pause = events.first().filter(|_| paused).map(|e| e.turn_id);
         if let Some(event) = &control {
             // The control was sequenced before the cancellation results.
             events.insert(0, event.clone());
         }
-        self.commit_events(tx, &events).await?;
+        self.commit_tool_changes(tx, &events, &updates).await?;
         self.stop_processes(stops).await;
+        if let Some(turn) = ended_pause {
+            self.export_ended_turn(agent.org_id, agent.project_id, agent.id, turn)
+                .await;
+        }
         Ok(Some(control))
     }
 
@@ -376,7 +392,7 @@ impl AgentRuntimeService {
         let _guard = input_lock.lock().await;
         // Hold the admission lock through signaling and committing the
         // cancellation so a local drain cannot pick up discarded steering.
-        let discard_all = matches!(scope, CancellationScope::All);
+        let discard_all = matches!(scope, CancellationScope::All { .. });
         let explicit = !matches!(scope, CancellationScope::FailedTurn(_));
         let mut running_commands = BTreeSet::new();
         if let CancellationScope::Current(ctx, _) = scope {
@@ -481,7 +497,10 @@ impl AgentRuntimeService {
             }
             changes.push((prior, next));
             changes.extend(pending.iter().cloned());
-            let events = self.cancellation_events(&latest, &pending)?;
+            let results = (
+                self.cancellation_events(&latest, &pending)?,
+                self.cancellation_updates(&latest, &pending)?,
+            );
             for (row, _) in &pending {
                 if row.kind == KIND_TOOL_CALL
                     && row.state.as_deref() == Some("running")
@@ -491,10 +510,9 @@ impl AgentRuntimeService {
                 }
             }
             if let Some(event) = self
-                .commit_cancellations(&latest, scope, changes, events, &running_commands)
+                .commit_cancellations(&latest, scope, changes, results, &running_commands)
                 .await?
             {
-                self.publish_cancellation_updates(&latest, pending).await?;
                 return Ok((
                     Some(latest),
                     CancelResult {
@@ -517,11 +535,26 @@ impl AgentRuntimeService {
     ) -> DomainResult<()> {
         self.cancel_batch(agent, CancellationScope::FailedTurn(lock_id))
             .await?;
+        self.export_unfinished_turn(agent).await;
         Ok(())
     }
 
     pub(super) async fn stop_turn(&self, agent: &mut AgentRecord) -> DomainResult<()> {
-        if let Some(latest) = self.cancel_batch(agent, CancellationScope::All).await?.0 {
+        self.stop_turn_of(agent, false).await
+    }
+
+    /// Clean up after the archive commit, which hides that the agent `paused`.
+    pub(super) async fn stop_archived_turn(
+        &self,
+        agent: &mut AgentRecord,
+        paused: bool,
+    ) -> DomainResult<()> {
+        self.stop_turn_of(agent, paused).await
+    }
+
+    async fn stop_turn_of(&self, agent: &mut AgentRecord, paused: bool) -> DomainResult<()> {
+        let scope = CancellationScope::All { paused };
+        if let Some(latest) = self.cancel_batch(agent, scope).await?.0 {
             *agent = latest;
         }
         Ok(())
@@ -551,6 +584,13 @@ impl AgentRuntimeService {
             return Ok(false);
         }
         let mut tc: ToolCallRecord = decode(row.clone())?;
+        // An approved tool runs without a lease and may still be waiting.
+        let limit =
+            chrono::Duration::from_std(execution_grants::declared_time(&tc.name, &tc.input))
+                .map_err(|e| DomainError::internal(e.to_string()))?;
+        if self.deps.clock.now() - row.updated_at <= limit {
+            return Ok(false);
+        }
         let agent = self.get_agent_internal(tc.agent_id).await?;
         self.finish_tool(
             &agent,
@@ -698,7 +738,7 @@ impl AgentRuntimeService {
         tc: &ToolCallRecord,
         mut next: StoredResource,
         lock_id: Uuid,
-        interaction: Option<StoredResource>,
+        interaction: Option<&AgentInteraction>,
     ) -> DomainResult<bool> {
         let mut tx = self.deps.resources.begin_resource_write().await?;
         let current = tx
@@ -738,10 +778,12 @@ impl AgentRuntimeService {
         copy_tool_context(&prior, &mut next);
         next.created_at = prior.created_at;
         tx.replace(&prior, &next).await?;
-        if let Some(row) = interaction {
-            tx.insert(&row).await?;
+        if let Some(form) = interaction {
+            tx.insert(&self.interaction_resource(agent.org_id, form)?)
+                .await?;
         }
-        tx.commit().await?;
+        let update = self.tool_call_update(agent, tc, interaction);
+        self.commit_tool_changes(tx, &[], &[update]).await?;
         Ok(true)
     }
 
@@ -758,7 +800,6 @@ impl AgentRuntimeService {
         {
             return Err(state_conflict("tool was canceled before it could run"));
         }
-        self.emit_tool_call_update(agent, tc, None).await;
         Ok(())
     }
 
@@ -783,7 +824,7 @@ impl AgentRuntimeService {
             Err(err) => return Err(err),
         };
         result.blocks = blocks;
-        result.bound_visible()?;
+        result.bound_visible(tc.taint)?;
         let blocks = &result.blocks;
         advance(tc, ToolCallState::Completed)?;
         tc.outcome = Some(outcome);
@@ -942,10 +983,10 @@ impl AgentRuntimeService {
             let response = self
                 .stage_continuation(&mut *tx, &live, tc.turn_id, Some(tc.id))
                 .await?;
-            self.commit_events(tx, &[event]).await?;
-            self.emit_tool_call_update(agent, tc, interaction).await;
-            if let Some(input) = response {
-                self.dispatch_async(input).await;
+            let update = self.tool_call_update(agent, tc, interaction);
+            self.commit_tool_changes(tx, &[event], &[update]).await?;
+            if let Some(response) = response {
+                self.resume(response).await;
             }
         } else {
             next.payload["result_content_blocks"] = configuration::encode(&result.content_blocks)?;
@@ -1002,14 +1043,8 @@ impl AgentRuntimeService {
             return Ok(false);
         }
         let row = self.custom_ready_resource(tc, timeout_seconds)?;
-        if !self
-            .transition_authorized_tool(agent, tc, row, lock_id, None)
-            .await?
-        {
-            return Ok(false);
-        }
-        self.emit_tool_call_update(agent, tc, None).await;
-        Ok(true)
+        self.transition_authorized_tool(agent, tc, row, lock_id, None)
+            .await
     }
 
     pub(crate) async fn expire_custom_tool_if_due(
@@ -1104,8 +1139,42 @@ impl AgentRuntimeService {
         .await
     }
 
+    /// An accepted answer is durable and may already have started a tool, so
+    /// it must outlive an HTTP client, webhook sender or MCP caller that gives
+    /// up. Connected callers still receive the outcome.
     #[allow(clippy::too_many_arguments)]
     pub async fn resolve_interaction_as(
+        &self,
+        ctx: &AuthContext,
+        org_id: PublicId,
+        project_id: PublicId,
+        agent_id: PublicId,
+        interaction_id: PublicId,
+        resolution: InteractionResolution,
+        external: Option<ExternalActorParams>,
+    ) -> DomainResult<AgentInteraction> {
+        let (service, ctx) = (self.clone(), ctx.clone());
+        let ticket = self.detached.subscribe();
+        tokio::spawn(async move {
+            let _ticket = ticket;
+            service
+                .resolve_owned_interaction(
+                    &ctx,
+                    org_id,
+                    project_id,
+                    agent_id,
+                    interaction_id,
+                    resolution,
+                    external,
+                )
+                .await
+        })
+        .await
+        .map_err(|_| DomainError::internal("interaction task stopped unexpectedly"))?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_owned_interaction(
         &self,
         ctx: &AuthContext,
         org_id: PublicId,
@@ -1267,7 +1336,8 @@ impl AgentRuntimeService {
                 } else {
                     None
                 };
-                self.commit_events(tx, results).await?;
+                let update = self.tool_call_update(&live, &tc, Some(&interaction));
+                self.commit_tool_changes(tx, results, &[update]).await?;
                 Some((tc, action, response))
             } else {
                 tx.replace(&prior, &updated).await?;
@@ -1285,30 +1355,18 @@ impl AgentRuntimeService {
         ).await;
 
         if let Some((mut tc, action, response)) = claimed {
-            let agent = self.get_agent_internal(agent_id).await?;
-            match action {
-                ResolvedAction::PublishResult(_, _) => {
-                    self.emit_tool_call_update(&agent, &tc, Some(&interaction))
-                        .await;
+            if let ResolvedAction::Execute(config_id) = action {
+                let agent = self.get_agent_internal(agent_id).await?;
+                if agent.state != AgentState::Active {
+                    return Err(state_conflict(
+                        "cannot resume tool execution on archived agent",
+                    ));
                 }
-                ResolvedAction::NotifyCustom => {
-                    self.emit_tool_call_update(&agent, &tc, Some(&interaction))
-                        .await;
-                }
-                ResolvedAction::Execute(config_id) => {
-                    if agent.state != AgentState::Active {
-                        return Err(state_conflict(
-                            "cannot resume tool execution on archived agent",
-                        ));
-                    }
-                    self.emit_tool_call_update(&agent, &tc, Some(&interaction))
-                        .await;
-                    self.dispatch_claimed_tool(&agent, &interaction, &mut tc, config_id)
-                        .await?;
-                }
+                self.dispatch_claimed_tool(&agent, &interaction, &mut tc, config_id)
+                    .await?;
             }
-            if let Some(input) = response {
-                self.dispatch_async(input).await;
+            if let Some(response) = response {
+                self.resume(response).await;
             }
         }
         Ok(interaction)
@@ -1368,7 +1426,7 @@ impl AgentRuntimeService {
             } else if let Some(tool) = custom {
                 if tool.timeout_seconds != Some(0) {
                     let row = self.custom_ready_resource(tc, tool.timeout_seconds)?;
-                    return Ok((row, ResolvedAction::NotifyCustom));
+                    return Ok((row, ResolvedAction::AwaitResult));
                 }
                 (ToolCallOutcome::Failed, CUSTOM_TIMEOUT.to_owned())
             } else {
@@ -1414,6 +1472,7 @@ impl AgentRuntimeService {
         if !live.is_some_and(|row| row.state.as_deref() == Some("running")) {
             return Err(state_conflict("tool call was canceled before execution"));
         }
+        let start = Instant::now();
         let output = if agent.current_config_id != config_id
             || cfg
                 .compiled
@@ -1436,6 +1495,11 @@ impl AgentRuntimeService {
             tc.taint = tc.taint.join(TaintLevel::Untrusted);
         }
         let outcome = output.outcome;
+        self.deps.metrics.record_tool_call(
+            tool_metric_label(&tc.name),
+            &format!("{outcome:?}"),
+            start.elapsed().as_secs_f64(),
+        );
         let blocks = output.into_blocks();
         self.finish_tool(agent, tc, None, outcome, blocks, Some(interaction))
             .await?;
@@ -1583,16 +1647,15 @@ impl AgentRuntimeService {
                 tc,
                 self.tool_resource(tc)?,
                 lock_id,
-                Some(self.interaction_resource(agent.org_id, interaction)?),
+                Some(interaction),
             )
             .await?
         {
             return Err(state_conflict("tool call no longer awaits authorization"));
         }
-        self.emit_tool_call_update(agent, tc, Some(interaction))
-            .await;
         Ok(())
     }
+
     pub(super) async fn open_permission_interaction(
         &self,
         agent: &AgentRecord,
@@ -1632,64 +1695,9 @@ impl AgentRuntimeService {
         &self,
         agent: &AgentRecord,
         tc: &mut ToolCallRecord,
+        form: InteractionForm,
         lock_id: Uuid,
     ) -> DomainResult<AgentInteraction> {
-        let mut questions = Vec::new();
-        if let Some(arr) = tc
-            .input
-            .get("questions")
-            .and_then(serde_json::Value::as_array)
-        {
-            for q in arr {
-                let prompt = q
-                    .get("prompt")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("Please respond")
-                    .to_owned();
-                let multiple = q
-                    .get("multiple")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                let mut options: Vec<InteractionOption> = q
-                    .get("options")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|opts| {
-                        opts.iter()
-                            .filter_map(|o| o.get("label").and_then(serde_json::Value::as_str))
-                            .map(|l| InteractionOption {
-                                label: l.to_owned(),
-                                allows_text: false,
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                // Cobordum automatically appends free-text Other option
-                options.push(InteractionOption {
-                    label: "Other".to_owned(),
-                    allows_text: true,
-                });
-                questions.push(InteractionQuestion {
-                    prompt,
-                    multiple,
-                    options,
-                });
-            }
-        }
-        if questions.is_empty() {
-            questions.push(InteractionQuestion {
-                prompt: "Agent requires input".to_owned(),
-                multiple: false,
-                options: vec![InteractionOption {
-                    label: "Other".to_owned(),
-                    allows_text: true,
-                }],
-            });
-        }
-        let form = InteractionForm {
-            title: "Agent question".to_owned(),
-            context: Vec::new(),
-            questions,
-        };
         let interaction = AgentInteraction {
             id: PublicId::new(IdKind::AgentInteraction),
             project_id: agent.project_id,

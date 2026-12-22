@@ -21,29 +21,82 @@ pub(super) struct Cancellation {
     pub(super) tx: watch::Sender<bool>,
 }
 
+const LEASE: Duration = Duration::from_secs(DEFAULT_LEASE_DURATION_SECONDS.unsigned_abs());
+
 struct TurnLease {
     service: AgentRuntimeService,
     agent_id: PublicId,
     lock_id: Uuid,
+    /// Taken before the request, so we never outlive the stored expiry.
+    acquired: tokio::time::Instant,
     released: bool,
 }
 
+/// Renew at a third of the lifetime. A failed or stalled request says nothing
+/// about ownership, so retry it until the last confirmed lease runs out. A
+/// refusal is definitive. Returns the reason the lease can no longer be held.
+async fn renew_until_lost<F>(
+    lifetime: Duration,
+    acquired: tokio::time::Instant,
+    renew: impl Fn() -> F,
+) -> DomainError
+where
+    F: Future<Output = DomainResult<bool>>,
+{
+    let mut expires = acquired + lifetime;
+    let mut delay = lifetime / 3;
+    loop {
+        tokio::time::sleep(delay).await;
+        let requested = tokio::time::Instant::now();
+        let limit = expires.min(requested + lifetime / 9);
+        let error = match tokio::time::timeout_at(limit, renew()).await {
+            Ok(Ok(true)) => {
+                expires = requested + lifetime;
+                delay = lifetime / 3;
+                continue;
+            }
+            Ok(Ok(false)) => {
+                return DomainError::new(
+                    ErrorCode::StateTransitionConflict,
+                    "runtime lease was canceled or expired",
+                );
+            }
+            Ok(Err(error)) => error,
+            Err(_) => DomainError::new(
+                ErrorCode::ServiceUnavailable,
+                "runtime lease renewal timed out",
+            ),
+        };
+        let left = expires.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return error;
+        }
+        tracing::warn!(%error, remaining_ms = left.as_millis(), "retrying runtime lease renewal");
+        delay = left.min(lifetime / 18);
+    }
+}
+
 impl TurnLease {
+    /// Returns `None` while another worker owns the agent.
     async fn acquire(
         service: &AgentRuntimeService,
         agent_id: PublicId,
         worker_id: &str,
-    ) -> DomainResult<(Self, watch::Receiver<bool>)> {
-        let lock_id = service
+    ) -> DomainResult<Option<(Self, watch::Receiver<bool>)>> {
+        let acquired = tokio::time::Instant::now();
+        let Some(lock_id) = service
             .deps
             .events
             .try_acquire_runtime_lock(agent_id, worker_id, DEFAULT_LEASE_DURATION_SECONDS)
             .await?
-            .ok_or_else(|| DomainError::conflict("agent is currently locked by another worker"))?;
+        else {
+            return Ok(None);
+        };
         let lease = Self {
             service: service.clone(),
             agent_id,
             lock_id,
+            acquired,
             released: false,
         };
         let (tx, rx) = watch::channel(false);
@@ -52,38 +105,33 @@ impl TurnLease {
             .lock()
             .await
             .insert(agent_id, Cancellation { lock_id, tx });
-        Ok((lease, rx))
+        Ok(Some((lease, rx)))
     }
 
     async fn renew_until_lost(&self) -> DomainError {
-        let period = Duration::from_secs((DEFAULT_LEASE_DURATION_SECONDS / 3).max(5) as u64);
-        loop {
-            tokio::time::sleep(period).await;
-            match self
-                .service
-                .deps
-                .events
-                .renew_runtime_lock(self.agent_id, self.lock_id, DEFAULT_LEASE_DURATION_SECONDS)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    return DomainError::new(
-                        ErrorCode::StateTransitionConflict,
-                        "runtime lease was canceled or expired",
-                    );
-                }
-                Err(error) => return error,
-            }
-        }
+        renew_until_lost(LEASE, self.acquired, || {
+            self.service.deps.events.renew_runtime_lock(
+                self.agent_id,
+                self.lock_id,
+                DEFAULT_LEASE_DURATION_SECONDS,
+            )
+        })
+        .await
     }
 
-    async fn release(mut self) -> DomainResult<()> {
-        self.service
+    /// The turn has already committed its outcome. A failed release must not
+    /// replace it. Dropping the unreleased lease retries the cleanup.
+    async fn release(mut self) {
+        match self
+            .service
             .release_lease(self.agent_id, self.lock_id, false)
-            .await?;
-        self.released = true;
-        Ok(())
+            .await
+        {
+            Ok(()) => self.released = true,
+            Err(error) => {
+                tracing::warn!(agent_id=%self.agent_id, %error, "could not release turn lease");
+            }
+        }
     }
 }
 
@@ -105,6 +153,10 @@ impl Drop for TurnLease {
             });
         }
     }
+}
+
+fn busy() -> DomainError {
+    DomainError::conflict("agent is currently locked by another worker")
 }
 
 impl AgentRuntimeService {
@@ -190,6 +242,26 @@ impl AgentRuntimeService {
         Ok(true)
     }
 
+    /// Close a turn whose worker died. An agent row can stay unchanged during a
+    /// long healthy turn, so only holding the lease proves it has no owner.
+    pub(crate) async fn close_abandoned_turn(&self, agent_id: PublicId) -> DomainResult<bool> {
+        let Some((lease, _)) = TurnLease::acquire(self, agent_id, "maintenance").await? else {
+            return Ok(false);
+        };
+        let agent = self.get_agent_internal(agent_id).await?;
+        let abandoned = agent.state == AgentState::Active
+            && agent.activity_state == AgentActivityState::Running;
+        if abandoned {
+            self.close_failed_turn(&agent, lease.lock_id).await?;
+        }
+        lease.release().await;
+        // Input queued behind the dead turn needs no further message to run.
+        if abandoned && let Some(input) = self.next_runnable_input(agent_id).await? {
+            self.dispatch_async(input).await;
+        }
+        Ok(abandoned)
+    }
+
     /// Synchronous execution and background workers share admission and drainage.
     /// Boxing breaks the recursion through asynchronous tool dispatch.
     pub fn run_agent_turn(
@@ -199,7 +271,11 @@ impl AgentRuntimeService {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = DomainResult<TurnRunSummary>> + Send + '_>,
     > {
-        Box::pin(self.execute_turn(agent_id, opening_input, true, None))
+        Box::pin(async move {
+            self.execute_turn(agent_id, opening_input, true, None)
+                .await?
+                .ok_or_else(busy)
+        })
     }
 
     /// Finish an admitted turn during shutdown, leaving the next queue
@@ -212,7 +288,8 @@ impl AgentRuntimeService {
         shutdown: &watch::Receiver<bool>,
     ) -> DomainResult<TurnRunSummary> {
         self.execute_turn(agent_id, input, true, Some(shutdown))
-            .await
+            .await?
+            .ok_or_else(busy)
     }
 
     pub(crate) async fn run_inline_turn(
@@ -220,6 +297,18 @@ impl AgentRuntimeService {
         agent_id: PublicId,
         input: AgentInputRecord,
     ) -> DomainResult<TurnRunSummary> {
+        self.try_inline_turn(agent_id, input)
+            .await?
+            .ok_or_else(busy)
+    }
+
+    /// Returns `None` if another worker owns the agent. Nothing was consumed
+    /// and the stored input remains queued behind that worker's turn.
+    pub(super) async fn try_inline_turn(
+        &self,
+        agent_id: PublicId,
+        input: AgentInputRecord,
+    ) -> DomainResult<Option<TurnRunSummary>> {
         // A synchronous API request may execute its own input, but queued
         // follow-up work remains the responsibility of the worker role.
         self.execute_turn(agent_id, input, !self.deps.config.queue_only_async, None)
@@ -232,7 +321,7 @@ impl AgentRuntimeService {
         opening_input: AgentInputRecord,
         drain: bool,
         shutdown: Option<&watch::Receiver<bool>>,
-    ) -> DomainResult<TurnRunSummary> {
+    ) -> DomainResult<Option<TurnRunSummary>> {
         let worker_id = format!("worker-{}", self.deps.ids.next_uuid());
         let mut next = opening_input;
         let mut first_result = None;
@@ -243,12 +332,14 @@ impl AgentRuntimeService {
         loop {
             if shutdown.is_some_and(|stop| *stop.borrow()) {
                 return first_result
-                    .unwrap_or_else(|| Err(DomainError::conflict("worker is stopping")));
+                    .unwrap_or_else(|| Err(DomainError::conflict("worker is stopping")))
+                    .map(Some);
             }
             let (lease, mut cancel) = match TurnLease::acquire(self, agent_id, &worker_id).await {
-                Ok(lease) => lease,
-                Err(_) if first_result.is_some() => break,
-                Err(error) => return Err(error),
+                Ok(Some(lease)) => lease,
+                Ok(None) if first_result.is_none() => return Ok(None),
+                Err(error) if first_result.is_none() => return Err(error),
+                _ => break,
             };
             let current = next.id;
             let result = tokio::select! {
@@ -263,7 +354,7 @@ impl AgentRuntimeService {
                 tracing::error!(%agent_id, error = %err, "queued turn failed");
             }
             first_result.get_or_insert(result);
-            lease.release().await?;
+            lease.release().await;
             if !drain || shutdown.is_some_and(|stop| *stop.borrow()) {
                 break;
             }
@@ -281,7 +372,9 @@ impl AgentRuntimeService {
             }
             next = input;
         }
-        first_result.unwrap_or_else(|| Err(DomainError::internal("opening execution was skipped")))
+        first_result
+            .unwrap_or_else(|| Err(DomainError::internal("opening execution was skipped")))
+            .map(Some)
     }
 
     async fn run_agent_turn_locked(
@@ -323,7 +416,9 @@ impl AgentRuntimeService {
         F: Future<Output = DomainResult<(AgentRecord, AgentInputRecord)>> + Send,
     {
         let owner = format!("inline-{}", self.deps.ids.next_uuid());
-        let (lease, mut cancel) = TurnLease::acquire(self, agent_id, &owner).await?;
+        let (lease, mut cancel) = TurnLease::acquire(self, agent_id, &owner)
+            .await?
+            .ok_or_else(busy)?;
         let result = tokio::select! {
             biased;
             error = lease.renew_until_lost() => return Err(error),
@@ -334,7 +429,7 @@ impl AgentRuntimeService {
                 Ok((input, summary))
             } => result,
         };
-        lease.release().await?;
+        lease.release().await;
         // A message may have arrived during our turn. The ordinary worker
         // handles follow-ups, keeping their results separate from this one.
         if !self.deps.config.queue_only_async
@@ -523,5 +618,68 @@ impl AgentRuntimeService {
             return Ok(None);
         }
         self.next_received_input_fifo(&agent).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    type Script = fn(usize) -> DomainResult<bool>;
+
+    /// Returns the elapsed time and number of requests until ownership ended.
+    async fn renewals(lifetime: Duration, script: Script) -> (DomainError, Duration, usize) {
+        let calls = AtomicUsize::new(0);
+        let start = tokio::time::Instant::now();
+        let renew = || {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            async move { script(call) }
+        };
+        let error = tokio::time::timeout(lifetime * 10, renew_until_lost(lifetime, start, renew))
+            .await
+            .unwrap();
+        (error, start.elapsed(), calls.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn renewal_errors_are_retried_until_the_confirmed_lease_expires() {
+        let lifetime = Duration::from_millis(900);
+        // Two transient failures, a success, then a definitive refusal.
+        let (error, elapsed, calls) = renewals(lifetime, |call| match call {
+            0 | 1 => Err(DomainError::internal("database is locked")),
+            2 => Ok(true),
+            _ => Ok(false),
+        })
+        .await;
+        assert_eq!(error.code, ErrorCode::StateTransitionConflict);
+        assert_eq!(calls, 4);
+        assert!(elapsed >= lifetime * 2 / 3);
+
+        let (error, elapsed, calls) = renewals(lifetime, |_| {
+            Err(DomainError::internal("database is locked"))
+        })
+        .await;
+        assert_eq!(error.message, "database is locked");
+        assert!(elapsed >= lifetime, "gave up after {elapsed:?}");
+        assert!(calls > 2);
+    }
+
+    #[tokio::test]
+    async fn refusal_and_a_stalled_store_end_ownership_in_time() {
+        let lifetime = Duration::from_millis(900);
+        let (_, elapsed, calls) = renewals(lifetime, |_| Ok(false)).await;
+        assert_eq!(calls, 1);
+        assert!(elapsed < lifetime);
+
+        let start = tokio::time::Instant::now();
+        let error = tokio::time::timeout(
+            lifetime * 10,
+            renew_until_lost(lifetime, start, std::future::pending),
+        )
+        .await
+        .unwrap();
+        assert_eq!(error.code, ErrorCode::ServiceUnavailable);
+        assert!(start.elapsed() >= lifetime);
     }
 }

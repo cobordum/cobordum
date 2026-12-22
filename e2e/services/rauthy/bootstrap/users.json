@@ -1,0 +1,3 @@
+[{"email": "ada@example.test", "given_name": "Ada", "family_name": "Tester",
+  "password": {"Plain": "E2e-local-only-1"}, "roles": ["user"],
+  "enabled": true, "email_verified": true}]

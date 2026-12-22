@@ -349,21 +349,16 @@ impl AuthOrgService {
             tx.remove(&row, now).await?;
             ("rbac.member_removed", serde_json::json!({}))
         };
-        tx.commit().await?;
-        let _ = self
-            .audit
-            .record(
-                Some(org),
-                None,
-                Some(ctx.principal_id),
-                AuditCategory::Rbac,
-                action,
-                Some(target.encode()),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                details,
-            )
-            .await;
+        let entry = self.audit.succeeded(
+            Some(org),
+            None,
+            Some(ctx.principal_id),
+            AuditCategory::Rbac,
+            action,
+            Some(target.encode()),
+            details,
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(m)
     }
 
@@ -428,21 +423,16 @@ impl AuthOrgService {
             tx.remove(&credential, now).await?;
         }
         tx.remove(&account, now).await?;
-        tx.commit().await?;
-        let _ = self
-            .audit
-            .record(
-                None,
-                None,
-                Some(uid),
-                AuditCategory::Auth,
-                "auth.user_deactivated",
-                Some(account.id),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({}),
-            )
-            .await;
+        let entry = self.audit.succeeded(
+            None,
+            None,
+            Some(uid),
+            AuditCategory::Auth,
+            "auth.user_deactivated",
+            Some(account.id),
+            serde_json::json!({}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(())
     }
 }
@@ -462,6 +452,7 @@ impl AuthOrgService {
         Ok(details)
     }
 
+    #[deprecated(note = "use update_current_membership")]
     pub async fn update_member_profile(
         &self,
         ctx: &AuthContext,
@@ -499,38 +490,28 @@ impl AuthOrgService {
             m.welcome_pending = false;
         }
         if let Some(name) = display_name {
-            let name = name.trim();
-            if name.is_empty() || name.chars().count() > 128 {
-                return Err(DomainError::validation(
-                    "display_name must be 1 to 128 characters",
-                ));
-            }
+            let name = cobordum_domain::identity::normalize_display_name(name)?;
             let mut updated_user = account.clone();
-            updated_user.payload["display_name"] = name.into();
+            updated_user.payload["display_name"] = name.as_str().into();
             updated_user.payload["updated_at"] = serialize(&now)?;
             updated_user.updated_at = now;
             tx.replace(&account, &updated_user).await?;
-            m.display_name = name.to_owned();
+            m.display_name = name;
         }
         let mut updated = row.clone();
         updated.payload = serialize(m)?;
         updated.updated_at = now;
         tx.replace(&row, &updated).await?;
-        tx.commit().await?;
-        let _ = self
-            .audit
-            .record(
-                Some(org),
-                None,
-                Some(uid),
-                AuditCategory::Rbac,
-                "member.profile_updated",
-                Some(uid.encode()),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({"display_name": m.display_name}),
-            )
-            .await;
+        let entry = self.audit.succeeded(
+            Some(org),
+            None,
+            Some(uid),
+            AuditCategory::Rbac,
+            "member.profile_updated",
+            Some(uid.encode()),
+            serde_json::json!({"display_name": m.display_name}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(details)
     }
 
@@ -607,7 +588,25 @@ impl AuthOrgService {
             }
         } else if let Some(old) = &prior {
             tx.remove(old, now).await?;
+        } else {
+            return tx.commit().await;
         }
-        tx.commit().await
+        let (action, details) = match role {
+            Some(role) => (
+                "rbac.project_role_set",
+                serde_json::json!({"new_role": role}),
+            ),
+            None => ("rbac.project_role_removed", serde_json::json!({})),
+        };
+        let entry = self.audit.succeeded(
+            Some(org),
+            Some(project),
+            Some(ctx.principal_id),
+            AuditCategory::Rbac,
+            action,
+            Some(principal.encode()),
+            details,
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await
     }
 }

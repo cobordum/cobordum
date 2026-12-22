@@ -2,6 +2,28 @@
 use super::*;
 use crate::ServerShutdown;
 use cobordum_app::open_factory_service::{FactoryRunPage, FactoryRunQuery};
+use cobordum_domain::open_factory::CompiledOpenFactory;
+use tokio::sync::Semaphore;
+
+// A bundle within the limits can still take seconds of CPU and hold tens of
+// megabytes. The slot moves into the blocking task, which outlives its caller.
+static COMPILE_SLOTS: Semaphore = Semaphore::const_new(4);
+
+async fn compile_bundle(
+    bundle: OpenFactoryBundle,
+) -> DomainResult<(OpenFactoryBundle, CompiledOpenFactory)> {
+    let slot = COMPILE_SLOTS
+        .acquire()
+        .await
+        .map_err(|_| DomainError::internal("factory compiler is closed"))?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let compiled = compile_open_factory(&bundle)?;
+        Ok((bundle, compiled))
+    })
+    .await
+    .map_err(|_| DomainError::internal("factory compilation stopped unexpectedly"))?
+}
 
 /// The SQL claim must outlive a disconnected caller. Awaiting a Tokio task
 /// forwards its result while connected. Dropping this wait leaves that same
@@ -131,7 +153,7 @@ pub(super) async fn validate_open_factory(
         "project not found",
     )
     .await?;
-    let compiled = compile_open_factory(&req.bundle)?;
+    let (_, compiled) = compile_bundle(req.bundle).await?;
     Ok(Json(serde_json::json!({
         "valid": true,
         "schema_version": compiled.schema_version,
@@ -174,7 +196,7 @@ pub(super) async fn run_open_factory(
         "project not found",
     )
     .await?;
-    let compiled = compile_open_factory(&req.bundle)?;
+    let (bundle, compiled) = compile_bundle(req.bundle).await?;
     let report = serve_factory(shutdown, async move {
         app.open_factory
             .run_factory(
@@ -182,7 +204,7 @@ pub(super) async fn run_open_factory(
                 oid,
                 pid,
                 &compiled,
-                &req.bundle,
+                &bundle,
                 OpenFactoryRunRequest {
                     message: req.message,
                     stage: req.stage,
@@ -277,7 +299,7 @@ pub(super) async fn benchmark_open_factory(
         "project not found",
     )
     .await?;
-    let compiled = compile_open_factory(&req.bundle)?;
+    let (bundle, compiled) = compile_bundle(req.bundle).await?;
     let report = serve_factory(shutdown, async move {
         app.open_factory
             .run_benchmark(
@@ -285,7 +307,7 @@ pub(super) async fn benchmark_open_factory(
                 oid,
                 pid,
                 &compiled,
-                &req.bundle,
+                &bundle,
                 BenchmarkRunRequest {
                     suite: req.suite,
                     provider_config: req.provider_config,
@@ -325,7 +347,7 @@ pub(super) async fn trigger_open_factory(
         "project not found",
     )
     .await?;
-    let compiled = compile_open_factory(&req.bundle)?;
+    let (bundle, compiled) = compile_bundle(req.bundle).await?;
     // HTTP API NEVER reads host env vars or accepts raw webhook secret overrides.
     let report = serve_factory(shutdown, async move {
         app.open_factory
@@ -334,7 +356,7 @@ pub(super) async fn trigger_open_factory(
                 oid,
                 pid,
                 &compiled,
-                &req.bundle,
+                &bundle,
                 AutomationTriggerRequest {
                     provider: req.provider,
                     event: req.event,
@@ -365,6 +387,25 @@ mod tests {
     use super::*;
     use tokio::sync::{oneshot, watch};
     use tokio::time::{Duration, timeout};
+
+    #[tokio::test]
+    async fn compiling_a_bundle_leaves_the_async_worker_free() {
+        let bundle = OpenFactoryBundle::new()
+            .with_file(
+                "factory.yaml",
+                "schemaVersion: \"0.2.0\"\nname: sample\nrepositories: [{owner: acme, name: demo}]\nworkerDefaults: {model: sample}\n",
+            )
+            .with_file(
+                "workers/foreman/worker.md",
+                format!("---\nworkerRole: foreman\n---\n{}", "x".repeat(1024 * 1024)),
+            );
+        let mut pending = std::pin::pin!(compile_bundle(bundle.clone()));
+        // Inline compilation would finish within the first poll.
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+        assert!(matches!(pending.await, Ok((same, compiled))
+            if same == bundle && compiled.foreman_worker == "foreman"));
+        assert!(compile_bundle(OpenFactoryBundle::new()).await.is_err());
+    }
 
     #[tokio::test]
     async fn disconnect_retains_drain_ticket_and_shutdown_refuses_new_work() {

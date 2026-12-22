@@ -157,21 +157,42 @@ impl SecretSkillMemoryService {
         })
     }
 
-    pub(crate) async fn audit_created_secret(&self, ctx: &AuthContext, meta: &SecretMetadata) {
-        let _ = self
-            .audit
-            .record(
-                Some(meta.org_id),
-                meta.owner_project_id,
-                Some(ctx.principal_id),
-                AuditCategory::Secret,
+    /// Commit a transaction that may have staged a new secret.
+    pub(crate) async fn commit_created_secret(
+        &self,
+        ctx: &AuthContext,
+        tx: Box<dyn ResourceWritePort>,
+        secret: Option<&PreparedSecret>,
+    ) -> DomainResult<()> {
+        let entry = secret.map(|PreparedSecret { meta, .. }| {
+            self.secret_entry(
+                ctx,
+                meta,
                 "secret.created",
-                Some(meta.id.encode()),
-                AuditOutcome::Succeeded,
-                Some("api"),
                 serde_json::json!({"name":meta.name,"kind":meta.kind,"owner_kind":meta.owner_kind}),
             )
-            .await;
+        });
+        self.audit
+            .commit_with_audit(tx, entry.into_iter().collect())
+            .await
+    }
+
+    pub(super) fn secret_entry(
+        &self,
+        ctx: &AuthContext,
+        meta: &SecretMetadata,
+        action: &str,
+        details: serde_json::Value,
+    ) -> AuditRecordInput {
+        self.audit.succeeded(
+            Some(meta.org_id),
+            meta.owner_project_id,
+            Some(ctx.principal_id),
+            AuditCategory::Secret,
+            action,
+            Some(meta.id.encode()),
+            details,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -200,8 +221,7 @@ impl SecretSkillMemoryService {
             .owner_write(ctx, org_id, secret.owner, KIND_SECRET)
             .await?;
         secret.stage(&mut *tx).await?;
-        tx.commit().await?;
-        self.audit_created_secret(ctx, &secret.meta).await;
+        self.commit_created_secret(ctx, tx, Some(&secret)).await?;
         Ok(secret.meta)
     }
 
@@ -228,7 +248,9 @@ impl SecretSkillMemoryService {
         next.payload = encode(&meta)?;
         next.updated_at = meta.updated_at;
         tx.replace(&prior, &next).await?;
-        tx.commit().await?;
+        let details = serde_json::json!({"name": meta.name});
+        let entry = self.secret_entry(ctx, &meta, "secret.updated", details);
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(meta)
     }
 
@@ -263,7 +285,7 @@ impl SecretSkillMemoryService {
         let owner = Owner::of(&prior)?;
         // Prepare the envelope outside the SQL transaction. A concurrent
         // rotation changes its version number and requires a fresh envelope.
-        let meta = loop {
+        loop {
             let mut meta: SecretMetadata = decode(&prior)?;
             if expected_kind.is_some_and(|kind| kind != meta.kind) {
                 return Err(DomainError::validation(
@@ -298,24 +320,11 @@ impl SecretSkillMemoryService {
             next.updated_at = meta.updated_at;
             tx.replace(&prior, &next).await?;
             tx.insert(&version).await?;
-            tx.commit().await?;
-            break meta;
-        };
-        let _ = self
-            .audit
-            .record(
-                Some(org_id),
-                meta.owner_project_id,
-                Some(ctx.principal_id),
-                AuditCategory::Secret,
-                "secret.version_added",
-                Some(secret_id.encode()),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({"version_number": meta.current_version_number}),
-            )
-            .await;
-        Ok(meta)
+            let details = serde_json::json!({"version_number": meta.current_version_number});
+            let entry = self.secret_entry(ctx, &meta, "secret.version_added", details);
+            self.audit.commit_with_audit(tx, vec![entry]).await?;
+            return Ok(meta);
+        }
     }
 
     pub(crate) async fn decrypt_org_credential(
@@ -579,6 +588,7 @@ impl SecretSkillMemoryService {
         selected.ok_or_else(|| DomainError::not_found("secret not accessible to project"))
     }
 
+    #[deprecated(note = "use list_project_secrets_with_grants")]
     pub async fn get_project_secret_with_grants(
         &self,
         ctx: &AuthContext,

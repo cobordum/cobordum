@@ -33,6 +33,8 @@ mod initial_machines;
 mod machine_environment;
 mod machine_provisioning;
 mod processes;
+
+pub mod daemon_relay;
 pub(crate) use initial_machines::KIND_INITIAL_MACHINES;
 mod turn_lease;
 mod turn_receipts;
@@ -68,8 +70,7 @@ use cobordum_domain::guardrails::{evaluate_text_guardrails, evaluate_tool_execut
 use cobordum_domain::integration::{Integration, IntegrationKind};
 use cobordum_domain::interaction::{
     AgentInteraction, AgentInteractionKind, AgentInteractionState, InteractionContextItem,
-    InteractionForm, InteractionOption, InteractionQuestion, InteractionResolution,
-    is_permission_approved,
+    InteractionForm, InteractionQuestion, InteractionResolution, is_permission_approved,
 };
 use cobordum_domain::machine::{
     DaemonWsMessage, Machine, MachineKind, MachinePool, MachineStatus, ProcessRecord, ProcessState,
@@ -87,7 +88,7 @@ use cobordum_domain::swarm::{
     authorize_inter_agent_action, check_spawn_quota, classify_agent_relation,
     collect_descendant_ids, is_descendant_of, merge_sandbox_mode,
 };
-use cobordum_domain::tool_catalog::{builtin_tool, capability_for_tool};
+use cobordum_domain::tool_catalog::{builtin_tool, capability_for_tool, tool_metric_label};
 use cobordum_ports::event_bus::WorkerControlSignal;
 use cobordum_ports::machine_provider::{DaemonDispatchPort, ProvisionRequest};
 use cobordum_ports::mcp::RemoteMcpTool;
@@ -263,6 +264,9 @@ pub struct AgentRuntimeService {
     spawn_locks: Arc<Mutex<BTreeMap<PublicId, Weak<Mutex<()>>>>>,
     /// Per-agent weak async locks serializing input backlog checks, enqueues, and cancellations.
     input_locks: Arc<Mutex<BTreeMap<PublicId, Weak<Mutex<()>>>>>,
+    /// Work that must finish without its caller holds a receiver. Shutdown
+    /// waits for the last one to drop.
+    detached: Arc<watch::Sender<()>>,
     /// Optional real-time WebSocket daemon dispatch hub (attached by HTTP/CLI runtime when active).
     daemon_dispatch: Arc<tokio::sync::RwLock<Option<Arc<dyn DaemonDispatchPort>>>>,
 }
@@ -288,6 +292,7 @@ impl AgentRuntimeService {
             cancel_signals: Arc::new(Mutex::new(BTreeMap::new())),
             spawn_locks: Arc::new(Mutex::new(BTreeMap::new())),
             input_locks: Arc::new(Mutex::new(BTreeMap::new())),
+            detached: Arc::new(watch::channel(()).0),
             daemon_dispatch: Arc::new(tokio::sync::RwLock::new(None)),
         }
     }
@@ -295,6 +300,12 @@ impl AgentRuntimeService {
     pub async fn attach_daemon_dispatch(&self, dispatch: Arc<dyn DaemonDispatchPort>) {
         let mut guard = self.daemon_dispatch.write().await;
         *guard = Some(dispatch);
+    }
+
+    /// Finish work accepted from callers that may have disconnected. Stop
+    /// accepting requests first and bound the wait.
+    pub async fn wait_for_detached(&self) {
+        self.detached.closed().await;
     }
 
     async fn get_daemon_dispatch(&self) -> Option<Arc<dyn DaemonDispatchPort>> {
@@ -846,7 +857,10 @@ impl AgentRuntimeService {
         let mut triggered_guardrails = Vec::new();
         let (opening_input, open_seq) = self
             .admit_input(agent, opening_input, owner, true, &mut triggered_guardrails)
-            .await?;
+            .await?
+            .ok_or_else(|| {
+                DomainError::contract_violation("inbound message blocked by guardrail policy")
+            })?;
         let mut current_taint = agent.taint_level;
 
         let mut invoked_tools = Vec::new();
@@ -950,7 +964,12 @@ impl AgentRuntimeService {
                 selected.provider_slug.clone(),
                 compiled.definition.instruction.clone(),
             );
-            selected.apply_options(&mut model_req, agent.id, model.cache_retention);
+            selected.apply_options(
+                &mut model_req,
+                agent.id,
+                model.cache_retention,
+                model.context_window_tokens,
+            );
             if allow_tools {
                 model_req.tools = advertised_tools.clone();
             }
@@ -962,7 +981,7 @@ impl AgentRuntimeService {
                 .or_else(|| selected.limits.options.default_reasoning_effort.clone());
             model_req.stream_deltas = true;
 
-            let budget = selected.request_budget(&model_req, model.context_window_tokens, spent)?;
+            let budget = selected.request_budget(&model_req, spent)?;
             // Compaction can publish a durable checkpoint and notifications.
             if !discover_remote && budget.input_target().is_some() {
                 self.admit_model(agent, &selected).await?;
@@ -1038,7 +1057,7 @@ impl AgentRuntimeService {
                         "runtime lease lost before model dispatch",
                     ));
                 }
-                // Only a successful attempt records spend. Retries can
+                // Only an attempt with reported usage records spend. Retries can
                 // straddle the UTC day, week or month boundary.
                 let started_at = self.deps.clock.now();
                 let invoke_outcome = tokio::select! {
@@ -1052,13 +1071,13 @@ impl AgentRuntimeService {
                         break;
                     }
                     Some(Ok(r)) => {
-                        model_res_opt = Some(Ok((r, root_profile, started_at)));
+                        model_res_opt = Some((Ok(r), root_profile, started_at));
                         break;
                     }
                     Some(Err(err)) => {
                         let Some(backoff) = model_retry_delay(&mcc_id.encode(), attempt, &err)
                         else {
-                            model_res_opt = Some(Err(err));
+                            model_res_opt = Some((Err(err), root_profile, started_at));
                             break;
                         };
                         let sleep_ms = backoff.num_milliseconds() as u64;
@@ -1081,7 +1100,7 @@ impl AgentRuntimeService {
                     }
                 }
             }
-            let Some(model_res) = model_res_opt else {
+            let Some((model_res, root_profile, model_started_at)) = model_res_opt else {
                 return Ok(TurnRunSummary {
                     turn_id,
                     final_response,
@@ -1097,46 +1116,37 @@ impl AgentRuntimeService {
                 });
             };
 
-            let (mut model_resp, root_profile, model_started_at) = match model_res {
-                Ok((r, profile, started)) => {
-                    self.deps.metrics.record_model_call(
-                        &compiled.definition.model.provider_config,
-                        &compiled.definition.model.name,
-                        r.usage.input_tokens_total,
-                        r.usage.output_tokens_total,
-                        call_start.elapsed().as_secs_f64(),
-                        true,
-                    );
-                    (r, profile, started)
-                }
-                Err(err) => {
-                    self.deps.metrics.record_model_call(
-                        &compiled.definition.model.provider_config,
-                        &compiled.definition.model.name,
-                        0,
-                        0,
-                        call_start.elapsed().as_secs_f64(),
-                        false,
-                    );
-                    return Err(err);
-                }
+            // Charge a completed provider call even if its answer is invalid
+            // or cancellation arrives before delivery.
+            let billed = match &model_res {
+                Ok(response) => Some(&response.usage),
+                Err(error) => error.billed_usage.as_deref(),
             };
-
-            // Charge a completed provider call even if cancellation arrives before delivery.
-            total_input_tokens =
-                total_input_tokens.saturating_add(model_resp.usage.input_tokens_total);
-            total_output_tokens =
-                total_output_tokens.saturating_add(model_resp.usage.output_tokens_total);
-            self.record_usage(
-                agent,
-                &model.provider_config,
-                &model.name,
-                &model_resp.usage,
-                &selected,
-                root_profile,
-                model_started_at,
-            )
-            .await?;
+            let (input_tokens, output_tokens) =
+                billed.map_or((0, 0), |u| (u.input_tokens_total, u.output_tokens_total));
+            self.deps.metrics.record_model_call(
+                &compiled.definition.model.provider_config,
+                &compiled.definition.model.name,
+                input_tokens,
+                output_tokens,
+                call_start.elapsed().as_secs_f64(),
+                model_res.is_ok(),
+            );
+            total_input_tokens = total_input_tokens.saturating_add(input_tokens);
+            total_output_tokens = total_output_tokens.saturating_add(output_tokens);
+            if let Some(usage) = billed {
+                self.record_usage(
+                    agent,
+                    &model.provider_config,
+                    &model.name,
+                    usage,
+                    &selected,
+                    root_profile,
+                    model_started_at,
+                )
+                .await?;
+            }
+            let mut model_resp = model_res?;
 
             // C1: Re-check cancelled/archived after LLM returns before emitting output or running tools.
             if self
@@ -1214,6 +1224,7 @@ impl AgentRuntimeService {
             }
 
             let safe_text = model_resp.text;
+            let answered = !safe_text.trim().is_empty();
             if continuing_text {
                 final_response.push_str(&safe_text);
             } else {
@@ -1307,6 +1318,13 @@ impl AgentRuntimeService {
 
             if pending_calls.is_empty() {
                 match model_resp.stop_reason {
+                    // Without any text, the same request would only be cut off again.
+                    ModelOutputStopReason::MaxTokens if !answered => {
+                        return Err(DomainError::new(
+                            ErrorCode::UpstreamUnavailable,
+                            "the model used its whole output limit without answering; raise default_max_output_tokens or lower the reasoning effort",
+                        ));
+                    }
                     ModelOutputStopReason::MaxTokens => continue,
                     ModelOutputStopReason::ToolUse | ModelOutputStopReason::Error => {
                         return Err(DomainError::new(
@@ -1420,10 +1438,29 @@ impl AgentRuntimeService {
                         )
                         .await?;
                     } else if tc.tool_type != ToolCallType::Custom {
-                        let interaction = self
-                            .open_question_interaction(agent, &mut tc, lock_id)
-                            .await?;
-                        first_paused_interaction.get_or_insert(interaction.id);
+                        match InteractionForm::question_form(&tc.input) {
+                            Ok(form) => {
+                                let interaction = self
+                                    .open_question_interaction(agent, &mut tc, form, lock_id)
+                                    .await?;
+                                first_paused_interaction.get_or_insert(interaction.id);
+                            }
+                            Err(error) => {
+                                consecutive_tool_errors += 1;
+                                self.finish_tool(
+                                    agent,
+                                    &mut tc,
+                                    None,
+                                    ToolCallOutcome::Failed,
+                                    vec![ContentBlock::Text {
+                                        text: error.message,
+                                        metadata: None,
+                                    }],
+                                    None,
+                                )
+                                .await?;
+                            }
+                        }
                     } else if authorization == ToolCallState::AwaitingPermission {
                         let interaction = self
                             .open_permission_interaction(agent, &mut tc, approval_reason, lock_id)
@@ -1447,6 +1484,7 @@ impl AgentRuntimeService {
                 }
 
                 // Branch cleanly by optional SandboxIsolationMode
+                let tool_start = Instant::now();
                 let mut output = match effective_sandbox_mode {
                     SandboxIsolationMode::DualSandbox => {
                         if !tool_enabled {
@@ -1589,18 +1627,13 @@ impl AgentRuntimeService {
                 // Persist taint in the same commit as the result, including
                 // the worker's observation of an untrusted external failure.
                 current_taint = current_taint.join(output.taint);
-                if matches!(
-                    capability_for_tool(&tc.name),
-                    Capability::WebRead | Capability::McpCall | Capability::IntegrationRead
-                ) {
-                    current_taint = current_taint.join(TaintLevel::Untrusted);
-                }
+                current_taint = current_taint.join(artifacts::source_taint(&tc.name));
                 agent.taint_level = agent.taint_level.join(current_taint);
 
                 self.deps.metrics.record_tool_call(
-                    &tc.name,
+                    tool_metric_label(&tc.name),
                     &format!("{outcome:?}"),
-                    start.elapsed().as_secs_f64(),
+                    tool_start.elapsed().as_secs_f64(),
                 );
 
                 tc.taint = tc.taint.join(current_taint);
@@ -1788,7 +1821,7 @@ impl AgentRuntimeService {
     ) -> DomainResult<(String, Option<serde_json::Value>, TaintLevel)> {
         if tc.name.starts_with("mcp__") {
             return self
-                .external_call(agent.id, self.dispatch_mcp(agent, compiled, tc))
+                .external_call(agent.id, tc.id, self.dispatch_mcp(agent, compiled, tc))
                 .await;
         }
 
@@ -1850,13 +1883,14 @@ impl AgentRuntimeService {
                                 || art.id.encode().starts_with(prefix)
                                 || art.filename.as_deref().is_some_and(|f| f.contains(prefix))
                             {
-                                entries.push(serde_json::json!({
+                                let entry = serde_json::json!({
                                     "path": full,
                                     "filename": art.filename,
                                     "content_type": art.content_type,
                                     "size_bytes": art.size_bytes,
                                     "digest": art.digest,
-                                }));
+                                });
+                                entries.push((entry, art.taint));
                             }
                         }
                     }
@@ -1881,11 +1915,14 @@ impl AgentRuntimeService {
                             .list_memory_files(store.id, sub_prefix)
                             .await?
                         {
-                            entries.push(serde_json::json!({
-                                "path": format!("/memory/{}/{}", store.name, f.path),
-                                "size_bytes": f.size_bytes,
-                                "digest": f.digest,
-                            }));
+                            entries.push((
+                                serde_json::json!({
+                                    "path": format!("/memory/{}/{}", store.name, f.path),
+                                    "size_bytes": f.size_bytes,
+                                    "digest": f.digest,
+                                }),
+                                TaintLevel::Trusted,
+                            ));
                         }
                     }
                 } else if let Some(stores) = &compiled.definition.memory_stores {
@@ -1900,25 +1937,37 @@ impl AgentRuntimeService {
                                 .list_memory_files(store.id, None)
                                 .await?
                             {
-                                entries.push(serde_json::json!({
-                                    "path": format!("/memory/{}/{}", store.name, f.path),
-                                    "size_bytes": f.size_bytes,
-                                    "digest": f.digest,
-                                }));
+                                entries.push((
+                                    serde_json::json!({
+                                        "path": format!("/memory/{}/{}", store.name, f.path),
+                                        "size_bytes": f.size_bytes,
+                                        "digest": f.digest,
+                                    }),
+                                    TaintLevel::Trusted,
+                                ));
                             }
                         }
                     }
                 }
                 let total = entries.len();
-                let paged: Vec<serde_json::Value> =
-                    entries.into_iter().skip(offset).take(limit).collect();
+                // A process on a machine chooses the names of the files it uploads.
+                let mut taint = TaintLevel::Trusted;
+                let paged: Vec<serde_json::Value> = entries
+                    .into_iter()
+                    .skip(offset)
+                    .take(limit)
+                    .map(|(entry, level)| {
+                        taint = taint.join(level);
+                        entry
+                    })
+                    .collect();
                 let val = serde_json::json!({
                     "entries": paged,
                     "total": total,
                     "offset": offset,
                     "limit": limit,
                 });
-                Ok((val.to_string(), Some(val), TaintLevel::Trusted))
+                Ok((val.to_string(), Some(val), taint))
             }
             "storage_read" => {
                 let path = tc
@@ -1946,7 +1995,7 @@ impl AgentRuntimeService {
                     .get("limit_chars")
                     .and_then(serde_json::Value::as_u64)
                     .map(|n| n as usize);
-                let (full_text, digest) = if let Some(rest) = path.strip_prefix("/memory/") {
+                let (full_text, digest, taint) = if let Some(rest) = path.strip_prefix("/memory/") {
                     let Some((store_name, rel_path)) = rest.split_once('/') else {
                         return Err(DomainError::validation(
                             "invalid /memory/<store>/<file> path",
@@ -1973,14 +2022,17 @@ impl AgentRuntimeService {
                         .secret_skill_memory
                         .read_memory_file(store.id, rel_path)
                         .await?;
-                    (String::from_utf8_lossy(&bytes).into_owned(), digest)
+                    // A tainted agent needs human approval to write memory.
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    (text, digest, TaintLevel::Trusted)
                 } else if let Some(art_id_str) = path.strip_prefix("/artifacts/") {
                     let art_id = PublicId::parse(IdKind::Artifact, art_id_str)?;
                     let art = self
                         .project_artifact(agent.org_id, agent.project_id, None, art_id)
                         .await?;
                     let bytes = self.artifact_content(&art).await?;
-                    (String::from_utf8_lossy(&bytes).into_owned(), art.digest)
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    (text, art.digest, art.taint)
                 } else {
                     return Err(DomainError::validation(
                         "storage_read path must start with /memory/ or /artifacts/",
@@ -1994,7 +2046,7 @@ impl AgentRuntimeService {
                     limit_chars,
                 );
                 let val = serde_json::json!({"path": path, "digest": digest, "content": sliced});
-                Ok((sliced, Some(val), TaintLevel::Trusted))
+                Ok((sliced, Some(val), taint))
             }
             "storage_write" => {
                 let path = tc
@@ -2115,6 +2167,7 @@ impl AgentRuntimeService {
                     .map(|ms| ms.name.as_str())
                     .collect();
                 let mut matches = Vec::new();
+                let mut taint = TaintLevel::Trusted;
                 if path == "/artifacts" || path.starts_with("/artifacts/") {
                     let re_str = if case_i {
                         format!("(?i){pattern}")
@@ -2152,6 +2205,7 @@ impl AgentRuntimeService {
                                     continue;
                                 }
                                 if re.is_match(line) {
+                                    taint = taint.join(art.taint);
                                     matches.push(serde_json::json!({
                                         "path": format!("/artifacts/{aid}"),
                                         "line": line_no,
@@ -2165,12 +2219,16 @@ impl AgentRuntimeService {
                         }
                     }
                 } else if let Some(rest) = path.strip_prefix("/memory/") {
-                    let store_name = rest.split('/').next().unwrap_or("");
+                    let (store_name, within) = rest.split_once('/').unwrap_or((rest, ""));
                     if !mounted.contains(store_name) {
                         return Err(DomainError::forbidden(format!(
                             "memory store '{store_name}' is not mounted on this agent"
                         )));
                     }
+                    let within = match within.trim_end_matches('/') {
+                        "" => None,
+                        path => Some(cobordum_domain::memory::validate_memory_path(path)?),
+                    };
                     if let Some(store) = self
                         .secret_skill_memory
                         .get_memory_store_by_name(agent.org_id, agent.project_id, store_name)
@@ -2180,19 +2238,14 @@ impl AgentRuntimeService {
                             .secret_skill_memory
                             .search_memory_store(
                                 store.id,
+                                within.as_deref(),
                                 pattern,
                                 case_i,
-                                limit.saturating_add(offset_line),
+                                offset_line,
+                                limit,
                             )
                             .await?
                         {
-                            let line_no = m
-                                .get("line")
-                                .and_then(serde_json::Value::as_u64)
-                                .unwrap_or(0) as usize;
-                            if line_no < offset_line {
-                                continue;
-                            }
                             if let Some(p) = m
                                 .get("path")
                                 .and_then(serde_json::Value::as_str)
@@ -2222,20 +2275,14 @@ impl AgentRuntimeService {
                                     .secret_skill_memory
                                     .search_memory_store(
                                         store.id,
+                                        None,
                                         pattern,
                                         case_i,
-                                        limit.saturating_add(offset_line),
+                                        offset_line,
+                                        limit,
                                     )
                                     .await?
                                 {
-                                    let line_no = m
-                                        .get("line")
-                                        .and_then(serde_json::Value::as_u64)
-                                        .unwrap_or(0)
-                                        as usize;
-                                    if line_no < offset_line {
-                                        continue;
-                                    }
                                     if let Some(p) = m
                                         .get("path")
                                         .and_then(serde_json::Value::as_str)
@@ -2261,9 +2308,12 @@ impl AgentRuntimeService {
                     ));
                 }
                 let val = serde_json::json!({"matches": matches});
-                Ok((val.to_string(), Some(val), TaintLevel::Trusted))
+                Ok((val.to_string(), Some(val), taint))
             }
-            "web_search" | "web_fetch" => self.external_call(agent.id, self.dispatch_web(tc)).await,
+            "web_search" | "web_fetch" => {
+                self.external_call(agent.id, tc.id, self.dispatch_web(tc))
+                    .await
+            }
             "tool_search" => {
                 let pat = tc
                     .input
@@ -2314,7 +2364,7 @@ impl AgentRuntimeService {
                 {
                     'mcp_loop: for (key, server) in mcp_servers {
                         let (tools, _) = self
-                            .external_call(agent.id, async {
+                            .external_call(agent.id, tc.id, async {
                                 Ok(self.mcp_specs(agent, key, server, true).await)
                             })
                             .await?;
@@ -2712,20 +2762,24 @@ impl AgentRuntimeService {
 
                 if wait_ms > 0 {
                     let deadline = Instant::now() + Duration::from_millis(wait_ms);
-                    while Instant::now() < deadline {
-                        if self.is_agent_settled(&target).await? {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        target = self.get_agent_internal(target_id).await?;
-                    }
+                    target = self
+                        .external_call(agent.id, tc.id, async {
+                            while Instant::now() < deadline
+                                && !self.is_agent_settled(&target).await?
+                            {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                target = self.get_agent_internal(target_id).await?;
+                            }
+                            Ok(target)
+                        })
+                        .await?;
                 }
 
-                // M3: Paginate through all events so agents with >500 events never return stale tails.
+                // Read backwards. Only the tail and the latest turn affect the result.
                 let events = if let Some(tid) = turn_id {
                     self.deps.events.list_turn_events(target.id, tid).await?
                 } else {
-                    self.list_all_agent_events(target.id).await?
+                    self.recent_events(target.id, limit).await?
                 };
                 let start_idx = events.len().saturating_sub(limit);
                 let slice = &events[start_idx..];
@@ -2966,7 +3020,10 @@ impl AgentRuntimeService {
                 let val = serde_json::json!({"processes": procs});
                 Ok((val.to_string(), Some(val), TaintLevel::Trusted))
             }
-            "read_process" | "watch_process" => self.read_process(agent, tc).await,
+            "read_process" | "watch_process" => {
+                self.external_call(agent.id, tc.id, self.read_process(agent, tc))
+                    .await
+            }
             "write_process" | "stop_process" => self.control_process(agent, compiled, tc).await,
             "skill" => {
                 let name = tc
@@ -3075,29 +3132,26 @@ impl AgentRuntimeService {
                 }
                 let mut tx = self.deps.resources.begin_resource_write().await?;
                 processes::lock_project(&mut *tx, agent).await?;
+                let mut entry = self.audit.succeeded(
+                    Some(agent.org_id),
+                    Some(agent.project_id),
+                    None,
+                    AuditCategory::MachineDaemon,
+                    "machine.deleted_by_agent",
+                    Some(mid.encode()),
+                    serde_json::json!({"agent_id": agent.id.encode()}),
+                );
+                entry.sandbox_zone = Some("agent_runtime".to_owned());
                 crate::platform_service::request_machine_deletion(
-                    &self.deps,
+                    &self.audit,
                     &self.secret_skill_memory,
                     tx,
                     agent.org_id,
                     Some(agent.project_id),
                     mid,
+                    entry,
                 )
                 .await?;
-                let _ = self
-                    .audit
-                    .record(
-                        Some(agent.org_id),
-                        Some(agent.project_id),
-                        None,
-                        AuditCategory::MachineDaemon,
-                        "machine.deleted_by_agent",
-                        Some(mid.encode()),
-                        AuditOutcome::Succeeded,
-                        Some("agent_runtime"),
-                        serde_json::json!({"agent_id": agent.id.encode()}),
-                    )
-                    .await;
                 let val = serde_json::json!({"machine_id": mid.encode(), "deleted": true});
                 Ok((val.to_string(), Some(val), TaintLevel::Trusted))
             }
@@ -3444,12 +3498,13 @@ impl AgentRuntimeService {
         }
     }
 
-    async fn emit_tool_call_update(
+    /// Describe a transition for SSE and webhooks before it commits.
+    fn tool_call_update(
         &self,
         agent: &AgentRecord,
         tc: &ToolCallRecord,
         interaction: Option<&AgentInteraction>,
-    ) {
+    ) -> ToolCallUpdateEvent {
         let ready = tc.tool_type == ToolCallType::Custom && tc.state == ToolCallState::Ready;
         // This payload is shared by SSE and webhooks. Never distribute an
         // executable copy of arguments that require redaction, or a truncated
@@ -3459,7 +3514,7 @@ impl AgentRuntimeService {
             && tc.input.to_string().len() <= 64 * 1024
             && self.visible_tool_arguments(&tc.input, tc.taint) == tc.input)
             .then(|| tc.input.clone());
-        let update = ToolCallUpdateEvent {
+        ToolCallUpdateEvent {
             org_id: agent.org_id,
             project_id: agent.project_id,
             agent_id: agent.id,
@@ -3476,24 +3531,28 @@ impl AgentRuntimeService {
                 interaction_kind: i.interaction_kind,
                 state: i.state,
             }),
-        };
+        }
+    }
+
+    async fn publish_tool_call_update(&self, update: &ToolCallUpdateEvent) {
         let _ = self
             .deps
             .event_bus
             .publish_agent_stream(
-                agent.root_agent_id,
+                update.root_agent_id,
                 SseStreamEvent::ToolCallUpdate(update.clone()),
             )
             .await;
-        if agent.id != agent.root_agent_id {
+        if update.agent_id != update.root_agent_id {
             let _ = self
                 .deps
                 .event_bus
-                .publish_agent_stream(agent.id, SseStreamEvent::ToolCallUpdate(update.clone()))
+                .publish_agent_stream(
+                    update.agent_id,
+                    SseStreamEvent::ToolCallUpdate(update.clone()),
+                )
                 .await;
         }
-        // M5: Deliver matching WebhookEventType::ToolCallUpdate webhooks
-        self.dispatch_tool_call_update_webhooks(update).await;
     }
 
     pub async fn wait_for_tree_idle(
@@ -3684,10 +3743,13 @@ impl AgentRuntimeService {
         }
     }
 
-    async fn list_all_agent_events(&self, agent_id: PublicId) -> DomainResult<Vec<AgentEvent>> {
+    async fn list_agent_events_after(
+        &self,
+        agent_id: PublicId,
+        mut after_seq: i64,
+    ) -> DomainResult<Vec<AgentEvent>> {
         const PAGE_SIZE: usize = 500;
         let mut all = Vec::new();
-        let mut after_seq = 0i64;
         loop {
             let page = self
                 .deps
@@ -3729,8 +3791,27 @@ impl AgentRuntimeService {
         &self,
         agent: &AgentRecord,
     ) -> DomainResult<(String, Option<ModelOutputStopReason>)> {
-        let events = self.list_all_agent_events(agent.id).await?;
+        let events = self.recent_events(agent.id, 0).await?;
         Ok(turn_output(&events, agent.turn_counter))
+    }
+
+    /// At least this many of the newest events, in order, reaching back to the
+    /// last opening event. Nothing before it affects the latest turn's output.
+    async fn recent_events(
+        &self,
+        agent: PublicId,
+        at_least: usize,
+    ) -> DomainResult<Vec<AgentEvent>> {
+        let mut events = Vec::new();
+        let mut opened = false;
+        self.reverse_event_search(agent, |event| {
+            opened |= event.is_opening_event;
+            events.push(event);
+            (opened && events.len() >= at_least).then_some(())
+        })
+        .await?;
+        events.reverse();
+        Ok(events)
     }
 
     /// Loads a target agent while preventing cross-tenant & nonexistent existence oracles (H7):
@@ -4203,6 +4284,8 @@ fn summarize_event_brief(ev: &AgentEvent) -> Option<String> {
     }
 }
 
+const CONTINUE_CUT_OFF_ANSWER: &str = "Your answer was cut off at the output limit. Continue exactly where it stopped, without repeating or explaining anything.";
+
 fn build_messages_from_events(events: &[AgentEvent]) -> Vec<ModelChatMessage> {
     let mut msgs = Vec::new();
     let mut tool_calls = BTreeMap::new();
@@ -4236,6 +4319,7 @@ fn build_messages_from_events(events: &[AgentEvent]) -> Vec<ModelChatMessage> {
         })
         .max_by_key(|(seq, _, _)| *seq);
     let skip_through = latest_cp.map_or(0, |(_, through, _)| through);
+    let mut cut_off = false;
     if let Some((_, _, summary)) = latest_cp {
         // Summaries may quote user and tool content. Keep them out of the system
         // instruction, and preserve them on transports without a system role.
@@ -4259,11 +4343,16 @@ fn build_messages_from_events(events: &[AgentEvent]) -> Vec<ModelChatMessage> {
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                if !text.is_empty() {
+                if !text.trim().is_empty() {
                     msgs.push(ModelChatMessage::User { content: text });
+                    cut_off = false;
                 }
             }
-            AgentEventPayload::ModelOutput { content_blocks, .. } => {
+            AgentEventPayload::ModelOutput {
+                content_blocks,
+                stop_reason,
+                ..
+            } => {
                 let mut text = String::new();
                 let mut tcs = Vec::new();
                 for b in content_blocks {
@@ -4297,10 +4386,15 @@ fn build_messages_from_events(events: &[AgentEvent]) -> Vec<ModelChatMessage> {
                         _ => {}
                     }
                 }
-                msgs.push(ModelChatMessage::Assistant {
-                    content: text,
-                    tool_calls: tcs,
-                });
+                // A refusal or an answer cut off while thinking has neither.
+                // Providers reject an empty message on every later turn.
+                if !text.trim().is_empty() || !tcs.is_empty() {
+                    cut_off = *stop_reason == ModelOutputStopReason::MaxTokens;
+                    msgs.push(ModelChatMessage::Assistant {
+                        content: text,
+                        tool_calls: tcs,
+                    });
+                }
             }
             AgentEventPayload::ToolResult {
                 tool_call_id,
@@ -4327,6 +4421,12 @@ fn build_messages_from_events(events: &[AgentEvent]) -> Vec<ModelChatMessage> {
             AgentEventPayload::ContextCheckpoint { .. } => {}
             _ => {}
         }
+    }
+    // Current Claude models reject a request that ends with their own message.
+    if cut_off {
+        msgs.push(ModelChatMessage::User {
+            content: CONTINUE_CUT_OFF_ANSWER.to_owned(),
+        });
     }
     msgs
 }

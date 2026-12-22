@@ -1,5 +1,6 @@
 //! Unified Machine Pool Sandbox Provider Adapter covering all 14 Cobordum providers:
 //! agent37, arker, blaxel, boxd, createos, daytona, docker, e2b, freestyle, modal, novita, superserve, tenki, unikraft.
+//! `endpoint` names those that need a gateway of the operator.
 
 use async_trait::async_trait;
 use cobordum_domain::error::{DomainError, DomainResult, ErrorCode};
@@ -14,7 +15,7 @@ use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::time::Duration;
 mod child;
-pub use child::{SupervisedChild, read_bounded_pipe};
+pub use child::{Captured, PIPE_GRACE, PipeCapture, SupervisedChild};
 
 /// Hard output ceiling (1 MiB) for local isolated command execution so a noisy child can never OOM the host.
 pub const MAX_LOCAL_EXEC_OUTPUT_BYTES: usize = 1_048_576;
@@ -78,7 +79,7 @@ impl UnifiedMachinePoolProvider {
         Ok(false)
     }
 
-    fn default_endpoint(provider: SandboxProviderKind, cfg: &serde_json::Value) -> String {
+    fn endpoint(provider: SandboxProviderKind, cfg: &serde_json::Value) -> DomainResult<String> {
         if let Some(url) = cfg
             .get("api_base_url")
             .or_else(|| cfg.get("base_url"))
@@ -86,24 +87,32 @@ impl UnifiedMachinePoolProvider {
             .or_else(|| cfg.get("endpoint"))
             .and_then(serde_json::Value::as_str)
         {
-            return url.to_owned();
+            return Ok(url.to_owned());
         }
-        match provider {
-            SandboxProviderKind::Agent37 => "https://api.agent37.ai".to_owned(),
-            SandboxProviderKind::Arker => "https://us-east.arker.ai/api".to_owned(),
-            SandboxProviderKind::Blaxel => "https://api.blaxel.ai".to_owned(),
-            SandboxProviderKind::Boxd => "https://api.boxd.dev".to_owned(),
-            SandboxProviderKind::Createos => "https://api.sb.createos.sh".to_owned(),
-            SandboxProviderKind::Daytona => "https://app.daytona.io/api".to_owned(),
-            SandboxProviderKind::Docker => "https://127.0.0.1:2376".to_owned(),
-            SandboxProviderKind::E2b => "https://api.e2b.app".to_owned(),
-            SandboxProviderKind::Freestyle => "https://api.freestyle.sh/v5".to_owned(),
-            SandboxProviderKind::Modal => "https://api.modal.com".to_owned(),
-            SandboxProviderKind::Novita => "https://us-phx-1.sandbox.novita.ai".to_owned(),
-            SandboxProviderKind::Superserve => "https://api.superserve.dev".to_owned(),
-            SandboxProviderKind::Tenki => "https://api.tenki.cloud".to_owned(),
-            SandboxProviderKind::Unikraft => "https://api.fra0.unikraft.cloud".to_owned(),
-        }
+        let default = match provider {
+            SandboxProviderKind::Agent37 => "https://api.agent37.com",
+            SandboxProviderKind::Blaxel => "https://api.blaxel.ai",
+            SandboxProviderKind::Daytona => "https://app.daytona.io/api",
+            SandboxProviderKind::Docker => "https://127.0.0.1:2376",
+            SandboxProviderKind::E2b => "https://api.e2b.app",
+            SandboxProviderKind::Novita => "https://api.us-phx-1.sandbox.novita.ai",
+            SandboxProviderKind::Superserve => "https://api.superserve.ai",
+            SandboxProviderKind::Unikraft => "https://api.fra.unikraft.cloud",
+            // Their public APIs are gRPC only, or a sandbox cannot get the
+            // daemon's variables when it is created. A gateway could offer the
+            // requests below.
+            SandboxProviderKind::Arker
+            | SandboxProviderKind::Boxd
+            | SandboxProviderKind::Createos
+            | SandboxProviderKind::Freestyle
+            | SandboxProviderKind::Modal
+            | SandboxProviderKind::Tenki => {
+                return Err(DomainError::validation(format!(
+                    "the public API of {provider:?} cannot start a machine; set api_base_url to a compatible gateway or choose another provider"
+                )));
+            }
+        };
+        Ok(default.to_owned())
     }
 
     fn validated_base(
@@ -111,7 +120,7 @@ impl UnifiedMachinePoolProvider {
         provider: SandboxProviderKind,
         cfg: &serde_json::Value,
     ) -> DomainResult<String> {
-        let endpoint = Self::default_endpoint(provider, cfg);
+        let endpoint = Self::endpoint(provider, cfg)?;
         self.ssrf
             .validate_endpoint_url(&endpoint, "machine_pool_provider")?;
         Ok(endpoint.trim_end_matches('/').to_owned())
@@ -161,10 +170,10 @@ impl UnifiedMachinePoolProvider {
             },
             SandboxProviderKind::Agent37 => GenericProviderSpec {
                 auth: ProviderAuthKind::Bearer,
-                health_path: "/v1/sandboxes",
-                create_path: "/v1/sandboxes",
-                instance_prefix: "/v1/sandboxes",
-                wake_suffix: "/wake",
+                health_path: "/v1/instances",
+                create_path: "/v1/instances",
+                instance_prefix: "/v1/instances",
+                wake_suffix: "/start",
                 wake_method: "POST",
             },
             SandboxProviderKind::Arker => GenericProviderSpec {
@@ -208,19 +217,19 @@ impl UnifiedMachinePoolProvider {
                 wake_method: "POST",
             },
             SandboxProviderKind::Novita => GenericProviderSpec {
-                auth: ProviderAuthKind::Bearer,
-                health_path: "/v1/sandboxes",
-                create_path: "/v1/sandboxes",
-                instance_prefix: "/v1/sandboxes",
-                wake_suffix: "/start",
+                auth: ProviderAuthKind::XApiKey,
+                health_path: "/sandboxes",
+                create_path: "/sandboxes",
+                instance_prefix: "/sandboxes",
+                wake_suffix: "/resume",
                 wake_method: "POST",
             },
             SandboxProviderKind::Superserve => GenericProviderSpec {
-                auth: ProviderAuthKind::Bearer,
-                health_path: "/v1/instances",
-                create_path: "/v1/instances",
-                instance_prefix: "/v1/instances",
-                wake_suffix: "/wake",
+                auth: ProviderAuthKind::XApiKey,
+                health_path: "/sandboxes",
+                create_path: "/sandboxes",
+                instance_prefix: "/sandboxes",
+                wake_suffix: "/resume",
                 wake_method: "POST",
             },
             SandboxProviderKind::Tenki => GenericProviderSpec {
@@ -417,7 +426,7 @@ impl UnifiedMachinePoolProvider {
         candidate.map_or(ProviderRuntimeState::Unknown, map_runtime_state_str)
     }
 
-    fn build_provision_payload(req: &ProvisionRequest) -> serde_json::Value {
+    fn build_provision_payload(req: &ProvisionRequest) -> DomainResult<serde_json::Value> {
         let env_map = Self::build_env_map(req);
         let cfg = &req.provider_config;
         let image = cfg
@@ -425,7 +434,7 @@ impl UnifiedMachinePoolProvider {
             .and_then(serde_json::Value::as_str)
             .unwrap_or("ghcr.io/cobordum/sandbox:latest");
 
-        match req.provider {
+        Ok(match req.provider {
             SandboxProviderKind::Docker => serde_json::json!({
                 "Image": image,
                 "Env": Self::build_env_list(req),
@@ -439,7 +448,7 @@ impl UnifiedMachinePoolProvider {
                     "NanoCpus": (req.cpu as u64).saturating_mul(1_000_000_000),
                 },
             }),
-            SandboxProviderKind::E2b => {
+            SandboxProviderKind::E2b | SandboxProviderKind::Novita => {
                 let template_id = cfg
                     .get("template_id")
                     .or_else(|| cfg.get("templateID"))
@@ -447,6 +456,11 @@ impl UnifiedMachinePoolProvider {
                     .unwrap_or("base");
                 serde_json::json!({
                     "templateID": template_id,
+                    // Without it, the sandbox ends after seconds (E2B) or minutes.
+                    "timeout": cfg
+                        .get("timeout_seconds")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(SANDBOX_LIFETIME_SECONDS),
                     "envVars": env_map,
                     "metadata": {
                         "machine_id": req.machine_id.to_string(),
@@ -459,12 +473,14 @@ impl UnifiedMachinePoolProvider {
             }
             SandboxProviderKind::Daytona => serde_json::json!({
                 "name": req.allocation_name,
-                "image": image,
+                "buildInfo": { "dockerfileContent": format!("FROM {image}\n") },
                 "env": env_map,
-                "resources": {
-                    "cpu": req.cpu,
-                    "memory": req.memory_mb,
-                },
+                "cpu": req.cpu,
+                // In whole GB.
+                "memory": req.memory_mb.div_ceil(1024),
+                // Daytona does not see the daemon's work as activity. The idle
+                // timeout of the pool applies instead.
+                "autoStopInterval": 0,
                 "labels": {
                     "cobordum.machine_id": req.machine_id.to_string(),
                 },
@@ -505,20 +521,6 @@ impl UnifiedMachinePoolProvider {
                     }
                 })
             }
-            SandboxProviderKind::Novita => {
-                let template_id = cfg
-                    .get("template_id")
-                    .or_else(|| cfg.get("templateID"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("base");
-                serde_json::json!({
-                    "name": req.allocation_name,
-                    "template_id": template_id,
-                    "cpu": req.cpu,
-                    "memory_mb": req.memory_mb,
-                    "env_vars": env_map,
-                })
-            }
             SandboxProviderKind::Arker => serde_json::json!({
                 "name": req.allocation_name,
                 "image": image,
@@ -526,11 +528,40 @@ impl UnifiedMachinePoolProvider {
                 "memory_mb": req.memory_mb,
                 "env": env_map,
             }),
-            SandboxProviderKind::Agent37
-            | SandboxProviderKind::Boxd
+            SandboxProviderKind::Agent37 => {
+                let (cpu, memory_gb) = agent37_shape(req.cpu, req.memory_mb)?;
+                let mut body = serde_json::json!({
+                    "name": req.allocation_name,
+                    "resources": { "cpu": cpu, "memory": memory_gb },
+                    "env": env_map,
+                    "metadata": { "machine_id": req.machine_id.to_string() },
+                });
+                // Here an image is a registered template.
+                if let Some(template) = cfg.get("image") {
+                    body["template"] = template.clone();
+                }
+                body
+            }
+            SandboxProviderKind::Superserve => {
+                let mut body = serde_json::json!({
+                    "name": req.allocation_name,
+                    "env_vars": env_map,
+                    // The template sets the size. A request with a size fails
+                    // for every template that does not declare a range.
+                    "metadata": {
+                        "machine_id": req.machine_id.to_string(),
+                        "cpu": req.cpu.to_string(),
+                        "memory_mb": req.memory_mb.to_string(),
+                    },
+                });
+                if let Some(template) = cfg.get("image") {
+                    body["from_template"] = template.clone();
+                }
+                body
+            }
+            SandboxProviderKind::Boxd
             | SandboxProviderKind::Createos
             | SandboxProviderKind::Modal
-            | SandboxProviderKind::Superserve
             | SandboxProviderKind::Tenki => serde_json::json!({
                 "name": req.allocation_name,
                 "image": image,
@@ -543,7 +574,7 @@ impl UnifiedMachinePoolProvider {
                     "installation_id": req.installation_id.to_string(),
                 },
             }),
-        }
+        })
     }
 
     fn extract_provision_outcome(
@@ -555,7 +586,7 @@ impl UnifiedMachinePoolProvider {
                 .get("Id")
                 .or_else(|| body.get("id"))
                 .and_then(serde_json::Value::as_str),
-            SandboxProviderKind::E2b => body
+            SandboxProviderKind::E2b | SandboxProviderKind::Novita => body
                 .get("sandboxID")
                 .or_else(|| body.get("sandbox_id"))
                 .or_else(|| body.get("id"))
@@ -601,6 +632,7 @@ impl UnifiedMachinePoolProvider {
             .or_else(|| body.get("sandboxUrl"))
             .or_else(|| body.pointer("/data/instances/0/dns"))
             .or_else(|| body.pointer("/data/url"))
+            .or_else(|| body.pointer("/metadata/url"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
 
@@ -610,6 +642,18 @@ impl UnifiedMachinePoolProvider {
         })
     }
 }
+
+/// The smallest size on Agent37's list that fits, in cores and GB. It refuses
+/// every other size.
+fn agent37_shape(cpu: u32, memory_mb: u32) -> DomainResult<(u32, u32)> {
+    [(2, 4), (4, 8), (4, 16), (4, 32)]
+        .into_iter()
+        .find(|&(cores, gb)| cpu <= cores && memory_mb <= gb * 1024)
+        .ok_or_else(|| DomainError::validation("Agent37 offers at most 4 CPUs and 32 GB of memory"))
+}
+
+/// The longest lifetime that every E2B plan accepts.
+const SANDBOX_LIFETIME_SECONDS: u64 = 3600;
 
 fn map_runtime_state_str(raw: &str) -> ProviderRuntimeState {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -683,32 +727,51 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
             .validate_endpoint_url(&create_url, "machine_pool_provider")?;
         let client = self.client_for_url(&parsed_create)?;
 
-        let payload = Self::build_provision_payload(&req);
+        let payload = Self::build_provision_payload(&req)?;
         let mut builder = client.post(parsed_create.as_str()).json(&payload);
         if req.provider == SandboxProviderKind::Docker {
             builder = builder.query(&[("name", req.allocation_name.as_str())]);
         }
         builder = Self::apply_auth(builder, spec.auth, req.credentials.as_ref());
 
+        // The resource may exist although no usable response arrived.
+        let ambiguous = |error: DomainError| ProvisionError {
+            error,
+            pending_cleanup: req
+                .provider
+                .resource_id_is_allocation_name()
+                .then(|| req.allocation_name.clone()),
+        };
         let resp = builder.send().await.map_err(|e| {
-            DomainError::new(
+            let error = DomainError::new(
                 ErrorCode::UpstreamUnavailable,
                 format!("provider {:?} provision request failed: {e}", req.provider),
-            )
+            );
+            if e.is_connect() {
+                error.into()
+            } else {
+                ambiguous(error)
+            }
         })?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(DomainError::new(
+            let error = DomainError::new(
                 ErrorCode::UpstreamUnavailable,
                 format!(
                     "provider {:?} provision failed with HTTP {status}",
                     req.provider
                 ),
-            )
-            .into());
+            );
+            return Err(
+                if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT {
+                    ambiguous(error)
+                } else {
+                    error.into()
+                },
+            );
         }
-        let body = Self::read_provider_json(resp).await?;
-        let outcome = Self::extract_provision_outcome(req.provider, &body)?;
+        let body = Self::read_provider_json(resp).await.map_err(ambiguous)?;
+        let outcome = Self::extract_provision_outcome(req.provider, &body).map_err(ambiguous)?;
 
         // A Docker create acknowledgement identifies a stopped resource.
         // On failed start, compensate only for the ID actually returned.
@@ -795,7 +858,7 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
         provider_config: &serde_json::Value,
         credentials: Option<&serde_json::Value>,
         provider_resource_id: &str,
-        _sandbox_url: Option<&str>,
+        sandbox_url: Option<&str>,
     ) -> DomainResult<()> {
         if self.check_simulated_mode(provider_config)? {
             return Ok(());
@@ -803,13 +866,34 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
         Self::validate_resource_id(provider_resource_id)?;
         let base = self.validated_base(provider, provider_config)?;
         let spec = Self::provider_spec(provider);
-        let url = format!(
-            "{base}{}/{provider_resource_id}{}",
-            spec.instance_prefix, spec.wake_suffix
-        );
+        let url = if provider == SandboxProviderKind::Blaxel {
+            // Only the API of the sandbox itself can resume it.
+            let host = sandbox_url.ok_or_else(|| {
+                DomainError::validation("Blaxel did not return a URL for this machine")
+            })?;
+            format!("{}{}", host.trim_end_matches('/'), spec.wake_suffix)
+        } else {
+            format!(
+                "{base}{}/{provider_resource_id}{}",
+                spec.instance_prefix, spec.wake_suffix
+            )
+        };
         let parsed = self
             .ssrf
             .validate_endpoint_url(&url, "machine_pool_provider")?;
+        // The request carries the API key, so a stored URL must not name
+        // any other host.
+        if provider == SandboxProviderKind::Blaxel
+            && url::Url::parse(&base).is_ok_and(|base| base.origin() != parsed.origin())
+            && !(parsed.scheme() == "https"
+                && parsed
+                    .host_str()
+                    .is_some_and(|host| host.ends_with(".bl.run")))
+        {
+            return Err(DomainError::validation(
+                "the machine's URL is not a Blaxel sandbox",
+            ));
+        }
         let client = self.client_for_url(&parsed)?;
 
         let method = if spec.wake_method == "PUT" {
@@ -998,42 +1082,37 @@ impl TokioLocalExecAdapter {
 
         let mut child = SupervisedChild::spawn(&mut cmd)
             .map_err(|e| DomainError::internal(format!("command spawn failed: {e}")))?;
-        let stdout_pipe = child
-            .take_stdout()
-            .ok_or_else(|| DomainError::internal("failed to capture child stdout"))?;
-        let stderr_pipe = child
-            .take_stderr()
-            .ok_or_else(|| DomainError::internal("failed to capture child stderr"))?;
+        let stdout = PipeCapture::start(child.take_stdout(), MAX_LOCAL_EXEC_OUTPUT_BYTES);
+        let stderr = PipeCapture::start(child.take_stderr(), MAX_LOCAL_EXEC_OUTPUT_BYTES / 4);
 
         let timeout = Duration::from_secs(timeout_secs.clamp(1, 300));
-        let exec_fut = async {
-            let (out_res, err_res) = tokio::join!(
-                read_bounded_pipe(stdout_pipe, MAX_LOCAL_EXEC_OUTPUT_BYTES),
-                read_bounded_pipe(stderr_pipe, MAX_LOCAL_EXEC_OUTPUT_BYTES / 4),
-            );
-            let (stdout_bytes, out_trunc) = out_res?;
-            let (stderr_bytes, err_trunc) = err_res?;
-            let status = child.wait().await?;
-            Ok::<_, std::io::Error>((status, stdout_bytes, out_trunc, stderr_bytes, err_trunc))
-        };
+        // The command decides when it is done, not whoever inherited its pipes.
+        match tokio::time::timeout(timeout, child.exited()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = child.terminate().await;
+                return Err(DomainError::internal(format!("command exec failed: {e}")));
+            }
+            Err(_) => {
+                let _ = child.terminate().await;
+                return Err(DomainError::internal(format!(
+                    "command timed out after {timeout_secs}s"
+                )));
+            }
+        }
+        let grace = tokio::time::Instant::now() + PIPE_GRACE;
+        let (out, err) = tokio::join!(stdout.finish(grace), stderr.finish(grace));
+        if out.open || err.open {
+            // Nobody can stop a leftover job after this call returns.
+            child.kill_group();
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| DomainError::internal(format!("command exec failed: {e}")))?;
 
-        let (status, stdout_bytes, out_trunc, stderr_bytes, err_trunc) =
-            match tokio::time::timeout(timeout, exec_fut).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(e)) => {
-                    let _ = child.terminate().await;
-                    return Err(DomainError::internal(format!("command exec failed: {e}")));
-                }
-                Err(_) => {
-                    let _ = child.terminate().await;
-                    return Err(DomainError::internal(format!(
-                        "command timed out after {timeout_secs}s"
-                    )));
-                }
-            };
-
-        let stdout = String::from_utf8_lossy(&stdout_bytes).replace('\0', "\u{2400}");
-        let stderr = String::from_utf8_lossy(&stderr_bytes).replace('\0', "\u{2400}");
+        let stdout = String::from_utf8_lossy(&out.bytes).replace('\0', "\u{2400}");
+        let stderr = String::from_utf8_lossy(&err.bytes).replace('\0', "\u{2400}");
         let mut combined = if stderr.is_empty() {
             stdout
         } else {
@@ -1046,8 +1125,12 @@ impl TokioLocalExecAdapter {
             }
             combined.truncate(end);
             combined.push_str("\n[output truncated at 1 MiB]");
-        } else if out_trunc || err_trunc {
+        } else if out.truncated || err.truncated {
             combined.push_str("\n[output truncated at 1 MiB]");
+        }
+        if out.open || err.open {
+            combined
+                .push_str("\n[background processes still held the output open and were stopped]");
         }
         Ok((status.code().unwrap_or(-1), combined))
     }
@@ -1272,6 +1355,180 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cloud_requests_match_the_published_provider_schemas() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "sandboxID": "sbx", "id": "sbx"
+            })))
+            .mount(&server)
+            .await;
+        let provider = UnifiedMachinePoolProvider::new(loopback_ssrf()).unwrap();
+        let mut req = sample_req(SandboxProviderKind::E2b, &server.uri());
+        provider.provision(req.clone()).await.unwrap();
+        req.provider_config["timeout_seconds"] = serde_json::json!(86_400);
+        provider.provision(req).await.unwrap();
+        let mut req = sample_req(SandboxProviderKind::Daytona, &server.uri());
+        req.memory_mb = 1536;
+        req.provider_config["image"] = serde_json::json!("example/box:1");
+        provider.provision(req.clone()).await.unwrap();
+        let sent: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.body_json().unwrap())
+            .collect();
+        assert_eq!(sent[0]["timeout"], 3600);
+        assert_eq!(sent[1]["timeout"], 86_400);
+        assert_eq!(sent[2]["cpu"], req.cpu);
+        assert_eq!(sent[2]["memory"], 2);
+        assert_eq!(sent[2]["autoStopInterval"], 0);
+        assert_eq!(
+            sent[2]["buildInfo"]["dockerfileContent"],
+            "FROM example/box:1\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_paths_headers_and_ids_match_the_published_apis() {
+        let server = MockServer::start().await;
+        let provider = UnifiedMachinePoolProvider::new(loopback_ssrf()).unwrap();
+        for (kind, at, (name, value), reply) in [
+            (
+                SandboxProviderKind::Agent37,
+                "/v1/instances",
+                ("Authorization", "Bearer secret-api-key"),
+                serde_json::json!({"id": "box", "status": "running"}),
+            ),
+            (
+                SandboxProviderKind::Novita,
+                "/sandboxes",
+                ("X-API-KEY", "secret-api-key"),
+                serde_json::json!({"sandboxID": "box", "state": "running"}),
+            ),
+            (
+                SandboxProviderKind::Superserve,
+                "/sandboxes",
+                ("X-API-Key", "secret-api-key"),
+                serde_json::json!({"id": "box", "status": "active"}),
+            ),
+        ] {
+            server.reset().await;
+            for (verb, at) in [("POST", at.to_owned()), ("GET", format!("{at}/box"))] {
+                Mock::given(method(verb))
+                    .and(path(at))
+                    .and(header(name, value))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(&reply))
+                    .mount(&server)
+                    .await;
+            }
+            let mut req = sample_req(kind, &server.uri());
+            req.memory_mb = 1536;
+            let created = provider.provision(req.clone()).await.unwrap();
+            assert_eq!(created.provider_resource_id, "box");
+            let state = provider
+                .observe_runtime(kind, &req.provider_config, req.credentials.as_ref(), "box")
+                .await
+                .unwrap();
+            assert_eq!(state, ProviderRuntimeState::Running);
+            let sent = server.received_requests().await.unwrap();
+            let sent: serde_json::Value = sent[0].body_json().unwrap();
+            let (env, size) = match kind {
+                SandboxProviderKind::Agent37 => {
+                    let size = serde_json::json!({"cpu": 2, "memory": 4});
+                    assert_eq!(sent["template"], "alpine:latest");
+                    (&sent["env"], sent["resources"] == size)
+                }
+                SandboxProviderKind::Novita => {
+                    assert_eq!(sent["templateID"], "base");
+                    (&sent["envVars"], sent["timeout"] == 3600)
+                }
+                _ => {
+                    assert_eq!(sent["from_template"], "alpine:latest");
+                    let size = sent.get("vcpu").is_none() && sent.get("memory_mib").is_none();
+                    (&sent["env_vars"], size)
+                }
+            };
+            assert!(size, "{sent}");
+            assert_eq!(env["COBORDUM_MACHINE_TOKEN"], "cbdm_test_token_123");
+        }
+    }
+
+    #[test]
+    fn agent37_gets_the_smallest_listed_size_that_fits() {
+        for (cpu, memory_mb, shape) in [
+            (1, 512, (2, 4)),
+            (2, 4096, (2, 4)),
+            (2, 4097, (4, 8)),
+            (3, 1024, (4, 8)),
+            (4, 32_768, (4, 32)),
+        ] {
+            assert_eq!(agent37_shape(cpu, memory_mb).unwrap(), shape);
+        }
+        assert!(agent37_shape(5, 1024).is_err());
+        assert!(agent37_shape(2, 32_769).is_err());
+    }
+
+    #[tokio::test]
+    async fn providers_without_a_usable_public_api_need_a_gateway() {
+        let provider = UnifiedMachinePoolProvider::new(loopback_ssrf()).unwrap();
+        for kind in [
+            SandboxProviderKind::Arker,
+            SandboxProviderKind::Boxd,
+            SandboxProviderKind::Createos,
+            SandboxProviderKind::Freestyle,
+            SandboxProviderKind::Modal,
+            SandboxProviderKind::Tenki,
+        ] {
+            let error = provider
+                .check_connection(kind, &serde_json::json!({}), None)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::ValidationFailed);
+            assert!(error.message.contains("api_base_url"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blaxel_machine_is_resumed_through_its_own_host() {
+        let server = MockServer::start().await;
+        let provider = UnifiedMachinePoolProvider::new(loopback_ssrf()).unwrap();
+        let own = format!("{}/own", server.uri());
+        Mock::given(method("POST"))
+            .and(path("/v0/sandboxes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "metadata": {"name": "box", "url": own}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/own/resume"))
+            .and(header("Authorization", "Bearer secret-api-key"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let kind = SandboxProviderKind::Blaxel;
+        let req = sample_req(kind, &server.uri());
+        let created = provider.provision(req.clone()).await.unwrap();
+        assert_eq!(created.sandbox_url.as_deref(), Some(own.as_str()));
+        let wake = async |url: Option<&str>| {
+            let (config, key) = (&req.provider_config, req.credentials.as_ref());
+            provider.wake(kind, config, key, "box", url).await
+        };
+        wake(Some(&own)).await.unwrap();
+        for refused in [
+            None,
+            Some("https://bl.run.example.com"),
+            Some("https://8.8.8.8"),
+        ] {
+            let error = wake(refused).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::ValidationFailed, "{refused:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn e2b_and_unikraft_drivers_use_provider_specific_headers_and_methods() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -1353,6 +1610,44 @@ mod tests {
         assert!(out2.contains(&expected_name));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_exec_returns_when_the_command_exits_and_stops_its_background_job() {
+        let started = std::time::Instant::now();
+        let (code, out) = TokioLocalExecAdapter
+            .run_command(
+                PublicId::new(IdKind::Agent),
+                "sh",
+                "sleep 30 & echo started $!; exit 3",
+                20,
+            )
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(code, 3);
+        let job = out
+            .strip_prefix("started ")
+            .and_then(|rest| rest.lines().next())
+            .unwrap();
+        assert!(out.contains("were stopped"), "{out}");
+        let alive = || {
+            std::process::Command::new("kill")
+                .args(["-0", job])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        // Its adoptive parent reaps it a moment later.
+        for _ in 0..50 {
+            if !alive() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("background job {job} is still running");
+    }
+
     #[tokio::test]
     async fn failed_docker_start_rolls_back_only_the_returned_resource() {
         let server = MockServer::start().await;
@@ -1402,8 +1697,43 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(err.error.code, ErrorCode::UpstreamUnavailable);
+            // The container may exist. Docker also finds it by its name.
+            let name = sample_req(SandboxProviderKind::Docker, "").allocation_name;
+            assert_eq!(err.pending_cleanup, Some(name));
             assert_eq!(server.received_requests().await.unwrap().len(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn only_an_ambiguous_docker_create_leaves_a_resource_to_clean_up() {
+        let provider = UnifiedMachinePoolProvider::new(loopback_ssrf()).unwrap();
+        for (kind, status, pending) in [
+            (SandboxProviderKind::Docker, 500, true),
+            (SandboxProviderKind::Docker, 408, true),
+            (SandboxProviderKind::Docker, 404, false),
+            (SandboxProviderKind::Docker, 409, false),
+            (SandboxProviderKind::E2b, 503, false),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            let err = provider
+                .provision(sample_req(kind, &server.uri()))
+                .await
+                .unwrap_err();
+            assert_eq!(err.pending_cleanup.is_some(), pending, "{kind:?} {status}");
+        }
+        // Nothing was sent, so nothing can exist.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let err = provider
+            .provision(sample_req(SandboxProviderKind::Docker, &url))
+            .await
+            .unwrap_err();
+        assert_eq!(err.pending_cleanup, None);
     }
 
     #[test]
@@ -1418,7 +1748,7 @@ mod tests {
         for key in ["api_base_url", "base_url", "endpoint_url", "endpoint"] {
             let cfg = serde_json::json!({ key: "https://custom.provider.example" });
             assert_eq!(
-                UnifiedMachinePoolProvider::default_endpoint(SandboxProviderKind::Daytona, &cfg),
+                UnifiedMachinePoolProvider::endpoint(SandboxProviderKind::Daytona, &cfg).unwrap(),
                 "https://custom.provider.example"
             );
         }

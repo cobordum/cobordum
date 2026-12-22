@@ -3,6 +3,7 @@ use super::{
     ConfiguredModel, KIND_CONFIGURED_MODEL, KIND_MODEL_GRANT, KIND_MODEL_PROVIDER,
     ModelManagementKind, PlatformService,
 };
+use cobordum_domain::audit::{AuditCategory, AuditRecordInput};
 use cobordum_domain::budget::ModelPricing;
 use cobordum_domain::error::{DomainError, DomainResult};
 use cobordum_domain::model_limits::ModelLimits;
@@ -385,7 +386,28 @@ impl PlatformService {
             })
             .ok_or_else(|| DomainError::not_found("model grant not found"))?;
         tx.remove(&row, self.deps.clock.now()).await?;
-        tx.commit().await
+        let entry = self.model_grant_entry(ctx, "grant.revoked", &row, org, project);
+        self.audit.commit_with_audit(tx, vec![entry]).await
+    }
+
+    fn model_grant_entry(
+        &self,
+        ctx: &AuthContext,
+        action: &str,
+        grant: &StoredResource,
+        org: PublicId,
+        project: PublicId,
+    ) -> AuditRecordInput {
+        self.audit.succeeded(
+            Some(org),
+            Some(project),
+            Some(ctx.principal_id),
+            AuditCategory::Rbac,
+            action,
+            Some(grant.id.clone()),
+            serde_json::json!({"grant_kind": KIND_MODEL_GRANT, "resource_id": grant.parent_id,
+                "state": grant.state}),
+        )
     }
 
     /// Apply only mutable policy fields and preserve the organization, project and parent model.
@@ -398,25 +420,31 @@ impl PlatformService {
         patch: &serde_json::Value,
     ) -> DomainResult<StoredResource> {
         ctx.require_org(org, Action::OrgManage)?;
-        let mut rec = self
+        let in_project = |r: &StoredResource| {
+            r.org_id.as_deref() == Some(&org.encode())
+                && r.project_id.as_deref() == Some(&project.encode())
+        };
+        let missing = || DomainError::not_found("model grant not found");
+        let known = self
             .deps
             .resources
             .get(KIND_MODEL_GRANT, grant_id)
             .await?
-            .filter(|r| {
-                r.org_id.as_deref() == Some(&org.encode())
-                    && r.project_id.as_deref() == Some(&project.encode())
-            })
-            .ok_or_else(|| DomainError::not_found("model grant not found"))?;
-        let model_id = rec
+            .filter(in_project)
+            .ok_or_else(missing)?;
+        let model_id = known
             .parent_id
             .as_deref()
             .ok_or_else(|| DomainError::internal("model grant has no target"))?;
-        let target = self
-            .deps
-            .resources
-            .get(KIND_CONFIGURED_MODEL, model_id)
+        let mut tx = self.deps.resources.begin_resource_write().await?;
+        let target = tx.lock(KIND_CONFIGURED_MODEL, model_id).await?;
+        let mut rec = tx
+            .lock(KIND_MODEL_GRANT, grant_id)
             .await?
+            .filter(in_project)
+            .filter(|r| r.parent_id == known.parent_id)
+            .ok_or_else(missing)?;
+        let target = target
             .filter(|m| m.org_id == rec.org_id)
             .ok_or_else(|| DomainError::not_found("configured model not found"))?;
         let model: ConfiguredModel = serde_json::from_value(target.payload.clone())
@@ -436,10 +464,9 @@ impl PlatformService {
         rec.state = Some(if grant.enabled { "active" } else { "disabled" }.into());
         rec.updated_at = self.deps.clock.now();
         rec.payload["updated_at"] = serde_json::json!(rec.updated_at);
-        self.deps
-            .resources
-            .save_catalog_entry(&target, &[original], &rec, None)
-            .await?;
+        tx.replace(&original, &rec).await?;
+        let entry = self.model_grant_entry(ctx, "grant.updated", &rec, org, project);
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(rec)
     }
 

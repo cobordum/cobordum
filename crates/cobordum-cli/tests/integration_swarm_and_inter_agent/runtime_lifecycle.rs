@@ -728,7 +728,12 @@ async fn model_output_limit_continues_and_preserves_partial_text() {
             partial.stop_reason = ModelOutputStopReason::MaxTokens;
             partial
         } else {
-            assert!(matches!(req.messages.last(),Some(ModelChatMessage::Assistant{content,..}) if content=="first "));
+            // Current Claude models refuse to continue their own last message.
+            assert!(matches!(
+                req.messages.as_slice(),
+                [_, ModelChatMessage::Assistant { content, .. }, ModelChatMessage::User { content: more }]
+                    if content == "first " && more.contains("cut off")
+            ));
             text_resp("second")
         }
     }).await;
@@ -736,6 +741,63 @@ async fn model_output_limit_continues_and_preserves_partial_text() {
     let (agent, result) = launch(&app, &ctx, oid, pid, "", Some("continue")).await;
     assert_eq!(result.unwrap().final_response, "first second");
     assert_eq!(agent.activity_state, AgentActivityState::Idle);
+}
+
+#[tokio::test]
+async fn an_answer_cut_off_before_its_first_word_is_not_requested_again() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let app = scripted_app(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        ModelInvokeResponse {
+            stop_reason: ModelOutputStopReason::MaxTokens,
+            ..text_resp("")
+        }
+    })
+    .await;
+    let (ctx, _, oid, pid) = setup_user_org_project(&app).await;
+    let (agent, _) = launch(&app, &ctx, oid, pid, "", None).await;
+    let error = app
+        .agent_runtime
+        .send_input(
+            &ctx,
+            oid,
+            pid,
+            agent.id,
+            new_msg("think"),
+            AgentInputDeliveryMode::Queued,
+            None,
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.message.contains("default_max_output_tokens"),
+        "{error:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_blank_message_is_refused() {
+    let app = scripted_app(|_| text_resp("answered")).await;
+    let (ctx, _, oid, pid) = setup_user_org_project(&app).await;
+    let (agent, _) = launch(&app, &ctx, oid, pid, "", None).await;
+    let error = app
+        .agent_runtime
+        .send_input(
+            &ctx,
+            oid,
+            pid,
+            agent.id,
+            new_msg(" \n"),
+            AgentInputDeliveryMode::Queued,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("blank"), "{error:?}");
 }
 
 #[tokio::test]
@@ -1329,6 +1391,86 @@ async fn incomplete_model_outcomes_are_not_reported_as_end_turn() {
 mod owned_turn;
 
 #[tokio::test]
+async fn an_empty_answer_is_not_sent_back_to_the_provider() {
+    let app = scripted_app(|req| {
+        for message in &req.messages {
+            if let ModelChatMessage::Assistant {
+                content,
+                tool_calls,
+            } = message
+            {
+                assert!(!content.is_empty() || !tool_calls.is_empty());
+            }
+        }
+        match req.messages.len() {
+            1 => ModelInvokeResponse {
+                stop_reason: ModelOutputStopReason::Refusal,
+                ..text_resp("")
+            },
+            _ => text_resp("answered"),
+        }
+    })
+    .await;
+    let (ctx, _, oid, pid) = setup_user_org_project(&app).await;
+    let (agent, _) = launch(&app, &ctx, oid, pid, "", Some("first")).await;
+    app.agent_runtime
+        .send_input(
+            &ctx,
+            oid,
+            pid,
+            agent.id,
+            new_msg("second"),
+            AgentInputDeliveryMode::Queued,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let summary = run_next(&app, agent.id).await;
+    assert_eq!(summary.final_response, "answered");
+}
+
+#[tokio::test]
+async fn a_malformed_question_goes_back_to_the_model_instead_of_the_operator() {
+    let app = scripted_app(|req| {
+        let result = req.messages.iter().rev().find_map(|m| match m {
+            ModelChatMessage::Tool { content, .. } => Some(content.clone()),
+            _ => None,
+        });
+        let questions = match result {
+            None => json!([{"question":"Where?","options":["staging"]}]),
+            Some(error) => {
+                assert!(error.contains("prompt"), "{error}");
+                json!([{"prompt":"Where?","options":["staging"]}])
+            }
+        };
+        tool_call_resp("q", "ask_question", json!({"questions":questions}))
+    })
+    .await;
+    let (ctx, _, oid, pid) = setup_user_org_project(&app).await;
+    let (_, summary) = launch(
+        &app,
+        &ctx,
+        oid,
+        pid,
+        "tools:\n  ask_question: {}",
+        Some("ask"),
+    )
+    .await;
+    let gate = summary.unwrap().paused_on_interaction.unwrap();
+    let row = app
+        .deps
+        .resources
+        .get("agent_interaction", &gate.encode())
+        .await
+        .unwrap()
+        .unwrap();
+    let question = &row.payload["request"]["questions"][0];
+    assert_eq!(question["prompt"], "Where?");
+    assert_eq!(question["options"][0]["label"], "staging");
+}
+
+#[tokio::test]
 async fn stale_running_tool_finishes_once_after_lease_release() {
     use cobordum_domain::execution::INTERRUPTED_TOOL_MESSAGE;
     let app = scripted_app(|req| {
@@ -1360,6 +1502,13 @@ async fn stale_running_tool_finishes_once_after_lease_release() {
     row.state = Some("running".to_owned());
     row.payload["state"] = json!("running");
     row.updated_at -= Duration::from_secs(31 * 60);
+    // An approved watch may take an hour and holds no lease.
+    let mut watch = row.clone();
+    watch.payload["name"] = json!("watch_process");
+    watch.payload["input"] = json!({"timeout_seconds":3600});
+    app.deps.resources.upsert(watch).await.unwrap();
+    app.platform.run_maintenance_cycle().await.unwrap();
+    assert_eq!(tool(&app, id).await.state, ToolCallState::Running);
     app.deps.resources.upsert(row).await.unwrap();
     let lease = app
         .deps
@@ -1436,6 +1585,70 @@ async fn incomplete_responses_never_authorize_parsed_tools() {
                 .is_empty()
         );
     }
+}
+
+#[tokio::test]
+async fn blocked_steering_is_consumed_without_ending_the_turn() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let (signal, wait) = (entered.clone(), resume.clone());
+    let app = build_app_with_async_mock_configured(
+        SandboxIsolationMode::Direct,
+        move |req| {
+            let (signal, wait) = (signal.clone(), wait.clone());
+            async move {
+                assert!(!format!("{:?}", req.messages).contains("blocked input"));
+                if matches!(req.messages.last(), Some(ModelChatMessage::Tool { .. })) {
+                    return Ok(text_resp("done"));
+                }
+                signal.notify_one();
+                wait.notified().await;
+                Ok(tool_call_resp("time", "get_current_time", json!({})))
+            }
+        },
+        |deps| {
+            deps.config.queue_only_async = true;
+            deps.config.default_guardrails.custom_blocked_patterns = vec!["blocked input".into()];
+        },
+    )
+    .await;
+    let (ctx, _, org, project) = setup_user_org_project(&app).await;
+    let (agent, _) = launch(&app, &ctx, org, project, "", None).await;
+    let send = |text, mode| {
+        app.agent_runtime.send_input(
+            &ctx,
+            org,
+            project,
+            agent.id,
+            new_msg(text),
+            mode,
+            None,
+            false,
+        )
+    };
+    send("start", AgentInputDeliveryMode::Queued).await.unwrap();
+    let steer = async {
+        entered.notified().await;
+        let (input, _) = send("blocked input", AgentInputDeliveryMode::Steering)
+            .await
+            .unwrap();
+        resume.notify_one();
+        input.id
+    };
+    let (summary, steering) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(run_next(&app, agent.id), steer)
+    })
+    .await
+    .unwrap();
+    assert_eq!(summary.final_response, "done");
+    assert!(inputs(&app, "received").await.is_empty());
+    let entries = app.deps.audit_log.list(Some(org), 0, 500).await.unwrap();
+    let blocked: Vec<_> = entries
+        .iter()
+        .filter(|e| e.action == "guardrail.input_blocked")
+        .collect();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].details["input_id"], json!(steering));
 }
 
 #[tokio::test]
@@ -1895,6 +2108,12 @@ mod schedules;
 
 #[path = "tool_outputs.rs"]
 mod tool_outputs;
+
+#[path = "tool_update_delivery.rs"]
+mod tool_update_delivery;
+
+#[path = "lease_recovery.rs"]
+mod lease_recovery;
 
 #[tokio::test]
 async fn always_deny_takes_precedence_over_a_guardrail_approval_request() {

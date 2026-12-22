@@ -17,7 +17,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from evidence_lib import (  # noqa: E402
-    container_spdx_sha256, detect_git_metadata, read_json, repo_root, sha256_file, utc_now_iso, write_json,
+    CONTAINER_PLATFORMS, container_spdx_name, container_spdx_sha256, detect_git_metadata, read_json, repo_root,
+    sha256_file, utc_now_iso, write_json,
 )
 
 # Mapping from Rust target triple to (os, arch, uname_arch, libc, installer_daemon_name)
@@ -31,13 +32,18 @@ TARGET_META: Dict[str, Tuple[str, str, str, str, Optional[str]]] = {
     "x86_64-pc-windows-msvc": ("windows", "x86_64", "amd64", "msvc", None),
 }
 
+CONTAINER_SBOMS = {
+    platform: "cobordum-" + container_spdx_name(platform).replace(".json", ".sbom.json")
+    for platform in CONTAINER_PLATFORMS
+}
+
 ALLOWED_EXTRA_RELEASE_FILES = {
     "release-manifest.json",
     "evidence-manifest.json",
     "EVIDENCE-SUMMARY.md",
     "formal-evidence.json",
     "cobordum-cyclonedx.sbom.json",
-    "cobordum-container-spdx.sbom.json",
+    *CONTAINER_SBOMS.values(),
 }
 
 
@@ -284,23 +290,29 @@ def assemble_manifest(args: argparse.Namespace) -> int:
         "container": {
             "image": args.container_image or "",
             "digest": args.container_digest or "",
-            "platforms": ["linux/amd64", "linux/arm64"],
+            "platforms": list(CONTAINER_PLATFORMS),
         },
         "targets": targets_map,
     }
-    sbom = assets_dir / "cobordum-container-spdx.sbom.json"
-    if evidence_dir is not None and (args.container_image or args.container_digest or sbom.exists()):
+    sboms = {platform: assets_dir / name for platform, name in CONTAINER_SBOMS.items()}
+    if evidence_dir is not None and (
+        args.container_image or args.container_digest or any(path.exists() for path in sboms.values())
+    ):
         suite = read_json(evidence_dir / "container.json")
         if suite["suite"] != "container" or suite["status"] != "PASS" or suite["git_sha"] != git_sha:
             raise ValueError("Stale or unsuccessful container evidence")
         metrics = suite["metrics"]
         if metrics["image"] != f"{args.container_image}@{args.container_digest}":
             raise ValueError("Container image disagrees with published evidence")
-        sbom_sha = container_spdx_sha256(sbom, metrics)
-        if sbom_sha != metrics["spdx_sha256"]:
-            raise ValueError("Released container SPDX disagrees with published evidence")
-        manifest["container"]["spdx_sha256"] = sbom_sha
-        manifest["container"]["spdx_subject_digest"] = metrics["spdx_subject_digest"]
+        manifest["container"]["spdx"] = {}
+        for platform, path in sboms.items():
+            sbom_sha = container_spdx_sha256(path, metrics, platform)
+            if sbom_sha != metrics["spdx"][platform]["sha256"]:
+                raise ValueError(f"Released {platform} container SPDX disagrees with published evidence")
+            manifest["container"]["spdx"][platform] = {
+                "filename": path.name, "sha256": sbom_sha,
+                "subject_digest": metrics["spdx"][platform]["subject_digest"],
+            }
     manifest_path = assets_dir / "release-manifest.json"
     write_json(manifest_path, manifest)
 

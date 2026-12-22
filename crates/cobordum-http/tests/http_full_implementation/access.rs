@@ -559,6 +559,82 @@ async fn external_actor_identity_is_namespaced_and_partial_updates_preserve_omit
         400,
     )
     .await;
+    // PostgreSQL cannot store these values, so no database accepts them.
+    for field in ["provider_user_id", "provider_tenant_id", "display_name"] {
+        let mut body = params("a");
+        body[field] = "a\0b".into();
+        json_at(put(body), 400).await;
+    }
+    let get = |path: String| client.get(path).bearer_auth(&pat);
+    let id = first["id"].as_str().unwrap();
+    assert_eq!(json_at(get(format!("{actors}/{id}")), 200).await["id"], id);
+    json_at(get(format!("{actors}/%00")), 400).await;
+    let missing = PublicId::new(IdKind::Actor);
+    json_at(get(format!("{actors}/{missing}")), 404).await;
+    let agents = actors.replace("/actors", "/agents");
+    json_at(get(format!("{agents}/%00/inputs/backlog")), 400).await;
+}
+
+#[tokio::test]
+async fn stored_names_reject_only_values_an_index_cannot_hold() {
+    let (addr, app) = spawn_server(true).await;
+    let (a, org, project) = owner(&app).await;
+    let (_, pat) = app.auth_org.create_pat(&a, "test").await.unwrap();
+    let base = format!("http://{addr}/api/v1/orgs/{org}/projects/{project}");
+    let client = reqwest::Client::new();
+    let post = |path: &str, body: Value| {
+        client
+            .post(format!("{base}/{path}"))
+            .bearer_auth(&pat)
+            .json(&body)
+    };
+    let cfg = app
+        .agent_runtime
+        .create_agent_config(
+            &a,
+            org,
+            project,
+            "instruction: test\nmodel: {provider_config: local-ollama, name: mock-model}",
+            cobordum_domain::agent_config::ConfigSourceFormat::Yaml,
+        )
+        .await
+        .unwrap();
+    // Longer than a display name and with inner whitespace, as before.
+    let accepted = format!("nightly  {}", "x".repeat(300));
+    let mut exporter = None;
+    for (name, status) in [
+        (accepted, 201),
+        ("x".repeat(2049), 400),
+        ("a\0b".to_owned(), 400),
+    ] {
+        let suite = json!({"name":name,"target_agent_config_id":cfg.id,"pass_threshold_pct":100,
+            "cases":[{"case_id":"a","name":"a","input_message":"a",
+                "assertions":[{"kind":"contains","substring":"a","case_insensitive":false}]}]});
+        json_at(post("eval-suites", suite), status).await;
+        let destination = json!({"name":name,"endpoint":"http://127.0.0.1:9"});
+        let created = json_at(post("otel-exporters", destination), status).await;
+        let id = exporter.get_or_insert_with(|| created["id"].as_str().unwrap().to_owned());
+        json_at(
+            client
+                .patch(format!("{base}/otel-exporters/{id}"))
+                .bearer_auth(&pat)
+                .json(&json!({"name":name})),
+            if status == 201 { 200 } else { status },
+        )
+        .await;
+        let code = app
+            .auth_org
+            .create_oauth_code(
+                &a,
+                &name,
+                "http://127.0.0.1:1/cb",
+                &"c".repeat(43),
+                "S256",
+                "openid",
+            )
+            .await;
+        assert_eq!(code.is_ok(), status == 201, "{code:?}");
+    }
 }
 
 #[tokio::test]
@@ -963,3 +1039,245 @@ async fn organization_and_project_replays_recheck_access_and_return_current_reco
 
 #[path = "access_deletion.rs"]
 mod deletion;
+
+#[tokio::test]
+async fn anonymous_limits_follow_the_account_and_reject_unbounded_identifiers() {
+    let (addr, app) = spawn_server(true).await;
+    let client = reqwest::Client::new();
+    let post = |path: &str, body: Value| {
+        client
+            .post(format!("http://{addr}/api/auth/{path}"))
+            .json(&body)
+            .send()
+    };
+    let login = |email: &str| post("login", json!({"email":email, "password":"wrong"}));
+    // Together, because the limit refills while a rejected login is held back.
+    for reply in futures::future::join_all((0..10).map(|_| login("mark@kk.example"))).await {
+        assert_eq!(reply.unwrap().status(), 401);
+    }
+    // U+212A lowercases to an ASCII k and names the same account.
+    let respelled = login("MAR\u{212a}@kk.example").await.unwrap();
+    assert_eq!(respelled.status(), 429);
+    assert!(respelled.headers().contains_key("retry-after"));
+
+    let long = "x".repeat(4096);
+    for path in ["login", "signup", "password-reset/request"] {
+        let body = json!({"email":format!("{long}@example.org"), "password":"wrong"});
+        assert_eq!(post(path, body).await.unwrap().status(), 400);
+    }
+    for body in [
+        json!({"client_id":long, "scope":"mcp"}),
+        json!({"client_id":"cli", "scope":"mcp ".repeat(1024)}),
+    ] {
+        assert_eq!(post("device/code", body).await.unwrap().status(), 400);
+    }
+    let flows = app
+        .deps
+        .resources
+        .list(KIND_DEVICE_FLOW, None, None, None, true);
+    assert!(flows.await.unwrap().is_empty());
+}
+
+/// A mail provider that never answers.
+struct StalledEmail;
+
+#[async_trait::async_trait]
+impl cobordum_ports::observability::EmailPort for StalledEmail {
+    async fn send_email(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> cobordum_domain::error::DomainResult<()> {
+        std::future::pending().await
+    }
+}
+
+#[derive(Default)]
+struct CountingHasher(std::sync::atomic::AtomicUsize);
+
+impl cobordum_ports::crypto::PasswordHasherPort for CountingHasher {
+    fn hash_password(&self, password: &str) -> cobordum_domain::error::DomainResult<String> {
+        Argon2idPasswordHasher.hash_password(password)
+    }
+    fn verify_password(
+        &self,
+        password: &str,
+        hash: &str,
+    ) -> cobordum_domain::error::DomainResult<bool> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Argon2idPasswordHasher.verify_password(password, hash)
+    }
+}
+
+#[tokio::test]
+async fn login_and_password_reset_do_not_reveal_which_accounts_exist() {
+    let store = Arc::new(UnifiedSqlStore::connect("sqlite::memory:").await.unwrap());
+    let hasher = Arc::new(CountingHasher::default());
+    let (addr, app) = spawn_server_with(true, store, |deps| {
+        deps.email = Arc::new(StalledEmail);
+        deps.password_hasher = hasher.clone();
+    })
+    .await;
+    let (known, _) = user(&app, "known@example.org").await;
+    let client = reqwest::Client::new();
+    let post = |path: &str, body: Value| {
+        client
+            .post(format!("http://{addr}/api/auth/{path}"))
+            .timeout(std::time::Duration::from_secs(10))
+            .json(&body)
+            .send()
+    };
+    let mut replies = Vec::new();
+    for email in ["known@example.org", "unknown@example.org"] {
+        let started = std::time::Instant::now();
+        let login = post("login", json!({"email": email, "password": "wrong"}))
+            .await
+            .unwrap();
+        assert_eq!(login.status(), 401);
+        let took = started.elapsed();
+        assert!(took.as_millis() >= 1000, "{email} answered after {took:?}");
+        let login: Value = login.json().await.unwrap();
+        let reset = post("password-reset/request", json!({"email": email}))
+            .await
+            .expect("the response must not wait for the mail provider");
+        assert_eq!(reset.status(), 202);
+        replies.push((
+            login["code"].clone(),
+            login["error"].clone(),
+            reset.text().await.unwrap(),
+        ));
+    }
+    assert_eq!(replies[0], replies[1]);
+
+    // Made-up addresses must not use up the password checks of real accounts.
+    let checks = || hasher.0.load(std::sync::atomic::Ordering::SeqCst);
+    let before = checks();
+    let flood = futures::future::join_all((0..60).map(|i| {
+        let email = format!("made-up-{i}@example.org");
+        post("login", json!({"email": email, "password": "wrong"}))
+    }));
+    let valid = post(
+        "login",
+        json!({"email": "known@example.org", "password": PASS}),
+    );
+    let (flood, valid) = tokio::join!(flood, valid);
+    assert_eq!(valid.unwrap().status(), 200);
+    assert!(
+        flood
+            .into_iter()
+            .all(|reply| reply.unwrap().status() == 401)
+    );
+    assert_eq!(checks() - before, 1);
+    // The request for the known account is still carried out.
+    let id = known.principal_id.encode();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let audit = app.audit.list(None, 0, 100).await.unwrap();
+            if audit.iter().any(|entry| {
+                entry.action == "auth.password_reset_requested"
+                    && entry.resource_id.as_ref() == Some(&id)
+            }) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// A mail provider that is down.
+struct FailingEmail;
+
+#[async_trait::async_trait]
+impl cobordum_ports::observability::EmailPort for FailingEmail {
+    async fn send_email(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> cobordum_domain::error::DomainResult<()> {
+        Err(cobordum_domain::error::DomainError::new(
+            ErrorCode::UpstreamUnavailable,
+            "down",
+        ))
+    }
+}
+
+#[tokio::test]
+async fn an_invitation_whose_email_fails_is_returned_and_can_be_used() {
+    let store = Arc::new(UnifiedSqlStore::connect("sqlite::memory:").await.unwrap());
+    let (_, app) = spawn_server_with(true, store, |deps| deps.email = Arc::new(FailingEmail)).await;
+    let (admin, org, _) = owner(&app).await;
+    let (guest, _) = user(&app, "guest@example.org").await;
+    let invited = app
+        .auth_org
+        .create_invitation(&admin, org, "guest@example.org", OrgRole::Member)
+        .await
+        .unwrap();
+    assert!(invited.email_failed);
+    assert_eq!(json!(invited)["email_failed"], true);
+    let row = app
+        .deps
+        .resources
+        .get(KIND_INVITATION, &invited.id.encode())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.payload.get("email_failed").is_none());
+    app.auth_org
+        .respond_invitation(&guest, invited.id, true)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_long_display_name_is_refused_and_an_old_one_does_not_break_paging() {
+    let (addr, app) = spawn_server(true).await;
+    let (admin, org, _) = owner(&app).await;
+    let long = "n".repeat(1500);
+    let refused = app
+        .auth_org
+        .create_user_with_password("long@example.org", "Str0ng!Passw0rd#2026", &long)
+        .await;
+    let error = refused.unwrap_err();
+    assert!(error.message.contains("display_name"), "{error:?}");
+
+    let (guest, _) = user(&app, "guest@example.org").await;
+    let invited = app
+        .auth_org
+        .create_invitation(&admin, org, "guest@example.org", OrgRole::Member)
+        .await
+        .unwrap();
+    app.auth_org
+        .respond_invitation(&guest, invited.id, true)
+        .await
+        .unwrap();
+    let store = &app.deps.resources;
+    let memberships = store
+        .list(KIND_ORG_MEMBER, Some(&org.encode()), None, None, false)
+        .await
+        .unwrap();
+    for mut row in memberships {
+        row.payload["display_name"] = json!(long);
+        store.upsert(row).await.unwrap();
+    }
+    let (_, key) = app
+        .auth_org
+        .create_org_api_key(&admin, org, "reader", OrgRole::Admin)
+        .await
+        .unwrap();
+    let get = async |cursor: &str| {
+        let url = format!("http://{addr}/api/v1/orgs/{org}/members?sort=-name&limit=1{cursor}");
+        json_at(reqwest::Client::new().get(url).bearer_auth(&key), 200).await
+    };
+    let first = get("").await;
+    let second = get(&format!(
+        "&cursor={}",
+        first["next_cursor"].as_str().unwrap()
+    ))
+    .await;
+    assert_ne!(first["data"][0]["user_id"], second["data"][0]["user_id"]);
+    assert!(second["next_cursor"].is_null());
+}

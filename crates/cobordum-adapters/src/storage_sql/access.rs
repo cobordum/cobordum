@@ -58,22 +58,36 @@ impl ResourceWritePort for WriteTx {
         kind: &str,
         filter: ResourceFilter<'_>,
     ) -> DomainResult<Vec<StoredResource>> {
-        const SELECT: &str = "SELECT * FROM resources WHERE kind = $1 AND deleted_at IS NULL
-          AND (CAST($2 AS TEXT) IS NULL OR id = $2)
-          AND (CAST($3 AS TEXT) IS NULL OR org_id = $3)
-          AND (CAST($4 AS TEXT) IS NULL OR project_id = $4)
-          AND (CAST($5 AS TEXT) IS NULL OR parent_id = $5)
-          AND (CAST($6 AS TEXT) IS NULL OR name = $6)
-          AND (CAST($7 AS TEXT) IS NULL OR state = $7)
-          ORDER BY id";
-        super::transactions::on_connection!(self, |conn| sqlx::query(SELECT)
-            .bind(kind)
-            .bind(filter.id)
-            .bind(filter.org_id)
-            .bind(filter.project_id)
-            .bind(filter.parent_id)
-            .bind(filter.name)
-            .bind(filter.state)
+        let (sql, values) = super::selection::select((&*self).into(), kind, filter, false, "id");
+        super::transactions::on_connection!(self, |conn| {
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+            for value in values {
+                query = query.bind(value);
+            }
+            query
+                .fetch_all(conn)
+                .await
+                .map_err(db_error)?
+                .iter()
+                .map(row_to_resource)
+                .collect()
+        })
+    }
+
+    async fn actors_by_external_id(
+        &mut self,
+        org: PublicId,
+        project: PublicId,
+        external_id: &str,
+    ) -> DomainResult<Vec<StoredResource>> {
+        let (sql, value) = match self {
+            Self::Sqlite(_) => (actor_lookup!(sqlite), external_id.to_owned()),
+            Self::Postgres(_) => (actor_lookup!(postgres), super::projected_text(external_id)?),
+        };
+        super::transactions::on_connection!(self, |conn| sqlx::query(sql)
+            .bind(org.encode())
+            .bind(project.encode())
+            .bind(value)
             .fetch_all(conn)
             .await
             .map_err(db_error)?

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 mod execution_inputs;
@@ -39,6 +40,14 @@ pub const MAX_OFS_BUNDLE_TOTAL_FILES: usize = 2_048;
 
 /// Cumulative maximum byte size across root bundle and all imported sources (16 MiB).
 pub const MAX_OFS_BUNDLE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum serialized size of the workers, stages, runners, automations and scorers in one
+/// compiled factory (64 MiB). Each of them gets its own copy of the skills, prompts and defaults
+/// it inherits, so the input limits alone do not bound the result.
+pub const MAX_OFS_COMPILED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Text that YAML aliases may add to one document beyond its own size (1 MiB).
+pub const MAX_YAML_ALIAS_BYTES: usize = 1024 * 1024;
 
 /// Hard upper bound on YAML AST nodes per document (Billion-Laughs alias-bomb guard).
 pub const MAX_YAML_NODES: usize = 50_000;
@@ -284,9 +293,10 @@ impl OrderedYaml {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct YamlParseBudget {
     nodes: usize,
+    text_bytes: usize,
 }
 
 impl YamlParseBudget {
@@ -297,6 +307,16 @@ impl YamlParseBudget {
                 "YAML document exceeds maximum node limit of {MAX_YAML_NODES} (possible alias bomb)"
             )));
         }
+        Ok(())
+    }
+
+    /// An alias to one long string costs a single node each time.
+    fn consume_text<E: de::Error>(&mut self, len: usize) -> Result<(), E> {
+        self.text_bytes = self.text_bytes.checked_sub(len).ok_or_else(|| {
+            de::Error::custom(format!(
+                "YAML aliases add more than {MAX_YAML_ALIAS_BYTES} bytes of text to the document"
+            ))
+        })?;
         Ok(())
     }
 }
@@ -362,11 +382,19 @@ impl<'de> Visitor<'de> for StrictOrderedYamlVisitor<'_> {
         Ok(OrderedYaml::Number(num))
     }
 
-    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.budget.consume_text(v.len())?;
         Ok(OrderedYaml::String(v.to_owned()))
     }
 
-    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        self.budget.consume_text(v.len())?;
         Ok(OrderedYaml::String(v))
     }
 
@@ -447,7 +475,10 @@ fn parse_yaml_ordered_doc(raw: &str) -> DomainResult<OrderedYaml> {
     let Some(first_doc) = docs.next() else {
         return Ok(OrderedYaml::Null);
     };
-    let mut budget = YamlParseBudget::default();
+    let mut budget = YamlParseBudget {
+        nodes: 0,
+        text_bytes: normalized.len() + MAX_YAML_ALIAS_BYTES,
+    };
     let parsed = BudgetedYamlSeed {
         budget: &mut budget,
         depth: 0,
@@ -5703,9 +5734,33 @@ struct LoadedImportSource {
     // Compilation is synchronous. Only portable exports need to record
     // selected files, including inherited dependencies and imported prompts.
     consumed: Option<std::cell::RefCell<BTreeSet<String>>>,
+    // Many components can extend one shared base. Parse each file once.
+    workers: ParsedFiles<RawWorker>,
+    automations: ParsedFiles<RawAutomation>,
+    scorers: ParsedFiles<RawScorer>,
+    runners: ParsedFiles<RawRunner>,
+    // Matching every include pattern is slow. Do it once per kind.
+    selections: std::cell::RefCell<BTreeMap<SharedKind, Rc<BTreeSet<String>>>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+type ParsedFiles<T> = std::cell::RefCell<BTreeMap<String, Rc<T>>>;
+
+fn parse_once<T>(
+    files: &ParsedFiles<T>,
+    path: &str,
+    parse: impl FnOnce() -> DomainResult<T>,
+) -> DomainResult<Rc<T>> {
+    if let Some(parsed) = files.borrow().get(path) {
+        return Ok(Rc::clone(parsed));
+    }
+    let parsed = Rc::new(parse()?);
+    files
+        .borrow_mut()
+        .insert(path.to_owned(), Rc::clone(&parsed));
+    Ok(parsed)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum SharedKind {
     Blueprints,
     Workers,
@@ -5717,6 +5772,22 @@ enum SharedKind {
 }
 
 impl LoadedImportSource {
+    fn selection(&self, kind: SharedKind) -> Rc<BTreeSet<String>> {
+        let known = self.selections.borrow().get(&kind).cloned();
+        known.unwrap_or_else(|| {
+            let names = Rc::new(self.selected_names(kind, &self.discover_kind_names(kind)));
+            self.selections.borrow_mut().insert(kind, Rc::clone(&names));
+            names
+        })
+    }
+
+    fn raw_runner(&self, path: &str, content: &str) -> DomainResult<Rc<RawRunner>> {
+        parse_once(&self.runners, path, || {
+            let ctx = format!("@{}/{path}", self.alias);
+            parse_raw_runner(content, &ctx, false, Some(&self.alias))
+        })
+    }
+
     fn selected_names(&self, kind: SharedKind, available: &BTreeSet<String>) -> BTreeSet<String> {
         let mut included = BTreeSet::new();
         if let Some(exports) = &self.exports {
@@ -5823,6 +5894,90 @@ impl LoadedImportSource {
         Ok(out)
     }
 
+    /// A shared package cannot know which alias a consumer gives it. A bare name in its files
+    /// means the consumer's own component if there is one, otherwise the one in this source.
+    fn qualify(
+        &self,
+        name: &mut String,
+        local_files: &BTreeMap<String, String>,
+        path_of: impl Fn(&str) -> String,
+    ) {
+        if name.contains('/') {
+            return;
+        }
+        let path = path_of(name);
+        if !local_files.contains_key(&path) && self.files.contains_key(&path) {
+            *name = format!("{}/{name}", self.alias);
+        }
+    }
+
+    fn qualify_worker(&self, name: &mut String, local_files: &BTreeMap<String, String>) {
+        self.qualify(name, local_files, |n| format!("workers/{n}/worker.md"));
+    }
+
+    fn qualify_runner(
+        &self,
+        runner: &mut FieldOverride<String>,
+        local_files: &BTreeMap<String, String>,
+    ) {
+        if let FieldOverride::Value(name) = runner {
+            self.qualify(name, local_files, |n| format!("runners/{n}.yaml"));
+        }
+    }
+
+    fn raw_worker(
+        &self,
+        path: &str,
+        content: &str,
+        local_files: &BTreeMap<String, String>,
+    ) -> DomainResult<Rc<RawWorker>> {
+        parse_once(&self.workers, path, || {
+            let ctx = format!("@{}/{path}", self.alias);
+            let mut raw = parse_raw_worker(content, &ctx, false, Some(&self.alias))?;
+            self.qualify_runner(&mut raw.runner, local_files);
+            for caller in raw.spawnable_by.iter_mut().flatten() {
+                self.qualify_worker(caller, local_files);
+            }
+            Ok(raw)
+        })
+    }
+
+    fn raw_automation(
+        &self,
+        path: &str,
+        content: &str,
+        local_files: &BTreeMap<String, String>,
+    ) -> DomainResult<Rc<RawAutomation>> {
+        parse_once(&self.automations, path, || {
+            let ctx = format!("@{}/{path}", self.alias);
+            let mut raw = parse_raw_automation(content, &ctx, false, Some(&self.alias))?;
+            self.qualify_runner(&mut raw.runner, local_files);
+            if let Some(worker) = &mut raw.worker {
+                self.qualify_worker(worker, local_files);
+            }
+            Ok(raw)
+        })
+    }
+
+    fn raw_scorer(
+        &self,
+        path: &str,
+        content: &str,
+        local_files: &BTreeMap<String, String>,
+    ) -> DomainResult<Rc<RawScorer>> {
+        parse_once(&self.scorers, path, || {
+            let ctx = format!("@{}/{path}", self.alias);
+            let mut raw = parse_raw_scorer(content, &ctx, false, Some(&self.alias))?;
+            self.qualify_runner(&mut raw.runner, local_files);
+            if let Some(ScorerTarget::Workers { workers }) = &mut raw.target {
+                for worker in workers {
+                    self.qualify_worker(worker, local_files);
+                }
+            }
+            Ok(raw)
+        })
+    }
+
     fn has_any_selection_filters(&self, kind: SharedKind) -> bool {
         let has_sel = match kind {
             SharedKind::Blueprints => self.manifest.blueprints.is_some(),
@@ -5837,15 +5992,11 @@ impl LoadedImportSource {
     }
 
     fn check_selected(&self, kind: SharedKind, name: &str, ctx: &str) -> DomainResult<()> {
-        if self.has_any_selection_filters(kind) {
-            let avail = self.discover_kind_names(kind);
-            let selected = self.selected_names(kind, &avail);
-            if !selected.contains(name) {
-                return Err(DomainError::validation(format!(
-                    "{ctx}: shared component '{}/{name}' is not selected by imports/{}",
-                    self.alias, self.alias
-                )));
-            }
+        if self.has_any_selection_filters(kind) && !self.selection(kind).contains(name) {
+            return Err(DomainError::validation(format!(
+                "{ctx}: shared component '{}/{name}' is not selected by imports/{}",
+                self.alias, self.alias
+            )));
         }
         Ok(())
     }
@@ -6101,6 +6252,215 @@ fn scan_direct_references(
     refs
 }
 
+/// The parts of a component that name other components. `None` means inherited.
+struct ComponentReferences {
+    extends: Option<SharedRef>,
+    runner: Option<String>,
+    workers: Option<Vec<String>>,
+}
+
+fn own_value(field: &FieldOverride<String>) -> Option<String> {
+    match field {
+        FieldOverride::Value(value) => Some(value.clone()),
+        FieldOverride::Omitted | FieldOverride::Null => None,
+    }
+}
+
+impl From<&RawWorker> for ComponentReferences {
+    fn from(raw: &RawWorker) -> Self {
+        Self {
+            extends: raw.extends.clone(),
+            runner: own_value(&raw.runner),
+            workers: raw.spawnable_by.clone(),
+        }
+    }
+}
+
+impl From<&RawAutomation> for ComponentReferences {
+    fn from(raw: &RawAutomation) -> Self {
+        let workers = raw.worker.iter().cloned().collect();
+        Self {
+            extends: raw.extends.clone(),
+            runner: own_value(&raw.runner),
+            workers: (raw.worker.is_some() || raw.stage.is_some()).then_some(workers),
+        }
+    }
+}
+
+impl From<&RawScorer> for ComponentReferences {
+    fn from(raw: &RawScorer) -> Self {
+        Self {
+            extends: raw.extends.clone(),
+            runner: own_value(&raw.runner),
+            workers: raw.target.as_ref().map(|target| match target {
+                ScorerTarget::Workers { workers } => workers.clone(),
+                ScorerTarget::Stages { .. } | ScorerTarget::Task => Vec::new(),
+            }),
+        }
+    }
+}
+
+impl LoadedImportSource {
+    fn references(
+        &self,
+        kind: SharedKind,
+        name: &str,
+        local_files: &BTreeMap<String, String>,
+    ) -> Option<ComponentReferences> {
+        let path = component_path(kind, name)?;
+        let content = self.files.get(&path)?;
+        match kind {
+            SharedKind::Workers => self
+                .raw_worker(&path, content, local_files)
+                .ok()
+                .map(|raw| (&*raw).into()),
+            SharedKind::Automations => self
+                .raw_automation(&path, content, local_files)
+                .ok()
+                .map(|raw| (&*raw).into()),
+            SharedKind::Scorers => self
+                .raw_scorer(&path, content, local_files)
+                .ok()
+                .map(|raw| (&*raw).into()),
+            _ => None,
+        }
+    }
+}
+
+fn component_path(kind: SharedKind, name: &str) -> Option<String> {
+    match kind {
+        SharedKind::Workers => Some(format!("workers/{name}/worker.md")),
+        SharedKind::Automations => Some(format!("automations/{name}/automation.md")),
+        SharedKind::Scorers => Some(format!("scorers/{name}/scorer.md")),
+        _ => None,
+    }
+}
+
+fn local_references(kind: SharedKind, path: &str, content: &str) -> Option<ComponentReferences> {
+    let overrides = path.contains("/@");
+    match kind {
+        SharedKind::Workers => parse_raw_worker(content, path, overrides, None)
+            .ok()
+            .map(|raw| (&raw).into()),
+        SharedKind::Automations => parse_raw_automation(content, path, overrides, None)
+            .ok()
+            .map(|raw| (&raw).into()),
+        SharedKind::Scorers => parse_raw_scorer(content, path, overrides, None)
+            .ok()
+            .map(|raw| (&raw).into()),
+        _ => None,
+    }
+}
+
+/// Shared components can name each other. A shared component that a local one extends is only
+/// compiled when something else names it, so these references count too. Follow only names that
+/// stay in effect: a base that a local component replaces may not be valid on its own.
+fn collect_shared_references(
+    bundle: &OpenFactoryBundle,
+    loaded_sources: &BTreeMap<String, LoadedImportSource>,
+    refs: &mut DirectReferenceIndex,
+) {
+    let files = &bundle.files;
+    let find = |kind, key: &str| {
+        let (alias, name) = key.strip_prefix('@')?.split_once('/')?;
+        loaded_sources.get(alias)?.references(kind, name, files)
+    };
+    // Record what one component names, including through its bases, and return those bases.
+    let follow = |kind, first: ComponentReferences, refs: &mut DirectReferenceIndex| {
+        let mut bases = BTreeSet::new();
+        let (mut runner, mut workers) = (None, None);
+        let mut next = Some(first);
+        while let Some(current) = next.take() {
+            runner = runner.or(current.runner);
+            workers = workers.or(current.workers);
+            if let Some(SharedRef::Import { alias, name }) = current.extends {
+                let key = format!("@{alias}/{name}");
+                if bases.insert(key.clone()) {
+                    next = find(kind, &key);
+                }
+            }
+        }
+        let shared = |name: &String| parse_shared_import_ref(name).is_some();
+        refs.runners.extend(
+            runner
+                .iter()
+                .filter(|name| shared(name))
+                .map(|name| canonicalize_component_key(name)),
+        );
+        refs.workers.extend(
+            workers
+                .iter()
+                .flatten()
+                .filter(|name| shared(name))
+                .map(|name| canonicalize_component_key(name)),
+        );
+        bases
+    };
+
+    let mut extended_workers = BTreeSet::new();
+    for kind in [
+        SharedKind::Automations,
+        SharedKind::Scorers,
+        SharedKind::Workers,
+    ] {
+        let mut extended = BTreeSet::new();
+        let mut selected = BTreeSet::new();
+        for src in loaded_sources.values() {
+            let names = src.selection(kind);
+            selected.extend(names.iter().map(|name| format!("@{}/{name}", src.alias)));
+        }
+        for (path, content) in files {
+            let Some(name) = component_name(kind, path) else {
+                continue;
+            };
+            let Some(mut own) = local_references(kind, path, content) else {
+                continue;
+            };
+            if let Some((alias, base)) = name.strip_prefix('@').and_then(|n| n.split_once('/')) {
+                // An override changes the shared component in place.
+                own.extends = Some(SharedRef::Import {
+                    alias: alias.to_owned(),
+                    name: base.to_owned(),
+                });
+                follow(kind, own, refs);
+                selected.remove(name);
+            } else {
+                extended.extend(follow(kind, own, refs));
+            }
+        }
+        for key in selected.difference(&extended) {
+            if let Some(own) = find(kind, key) {
+                follow(kind, own, refs);
+            }
+        }
+        if matches!(kind, SharedKind::Workers) {
+            extended_workers = selected.intersection(&extended).cloned().collect();
+        }
+    }
+    // Compiling a worker because it is named can bring in the workers that it names.
+    while let Some(key) = extended_workers
+        .iter()
+        .find(|key| refs.workers.contains(*key))
+        .cloned()
+    {
+        extended_workers.remove(&key);
+        if let Some(own) = find(SharedKind::Workers, &key) {
+            follow(SharedKind::Workers, own, refs);
+        }
+    }
+}
+
+fn component_name(kind: SharedKind, path: &str) -> Option<&str> {
+    let (prefix, suffix) = match kind {
+        SharedKind::Workers => ("workers/", "/worker.md"),
+        SharedKind::Automations => ("automations/", "/automation.md"),
+        SharedKind::Scorers => ("scorers/", "/scorer.md"),
+        _ => return None,
+    };
+    let name = path.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    (name.starts_with('@') || !name.contains('/')).then_some(name)
+}
+
 // =============================================================================
 // 11. Skills Discovery
 // =============================================================================
@@ -6128,14 +6488,29 @@ fn parse_ofs_skill(path: &str, raw_md: &str, worker_scoped: bool) -> DomainResul
     })
 }
 
+/// Two skills with one name cannot both apply in a scope. Keeping either would drop the other
+/// without a trace.
+fn insert_unique_skill(
+    skills: &mut BTreeMap<String, CompiledSkill>,
+    skill: CompiledSkill,
+) -> DomainResult<()> {
+    if let Some(previous) = skills.get(&skill.name) {
+        return Err(DomainError::validation(format!(
+            "{}: duplicate skill name '{}', already declared by {}",
+            skill.source_path, skill.name, previous.source_path
+        )));
+    }
+    skills.insert(skill.name.clone(), skill);
+    Ok(())
+}
+
 fn discover_factory_skills(
     files: &BTreeMap<String, String>,
 ) -> DomainResult<BTreeMap<String, CompiledSkill>> {
     let mut skills = BTreeMap::new();
     for (path, content) in files {
         if path.starts_with("skills/") && path.ends_with("/SKILL.md") {
-            let skill = parse_ofs_skill(path, content, false)?;
-            skills.insert(skill.name.clone(), skill);
+            insert_unique_skill(&mut skills, parse_ofs_skill(path, content, false)?)?;
         }
     }
     Ok(skills)
@@ -6154,8 +6529,7 @@ fn discover_worker_skills(
                 Some(p) => format!("{p}/{path}"),
                 None => path.clone(),
             };
-            let skill = parse_ofs_skill(&display, content, true)?;
-            skills.insert(skill.name.clone(), skill);
+            insert_unique_skill(&mut skills, parse_ofs_skill(&display, content, true)?)?;
         }
     }
     Ok(skills)
@@ -6334,6 +6708,41 @@ fn validate_repo_ref_in_factory(
 // 13. Full Open Factory Compiler (`compile_open_factory`)
 // =============================================================================
 
+/// Measures each component as it is attached, so an oversized factory is rejected after at most
+/// one component too many.
+#[derive(Default)]
+struct CompiledContentBudget {
+    used: usize,
+}
+
+impl CompiledContentBudget {
+    fn charge(&mut self, component: &impl Serialize, ctx: &str) -> DomainResult<()> {
+        serde_json::to_writer(self, component).map_err(|e| {
+            if e.is_io() {
+                DomainError::validation(format!(
+                    "{ctx}: compiled factory content exceeds maximum of {MAX_OFS_COMPILED_BYTES} bytes (every worker, stage, runner, automation and scorer counts its own copy of shared skills, prompts and defaults)"
+                ))
+            } else {
+                DomainError::internal(format!("{ctx}: failed to measure component: {e}"))
+            }
+        })
+    }
+}
+
+impl std::io::Write for CompiledContentBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.used = self.used.saturating_add(bytes.len());
+        if self.used > MAX_OFS_COMPILED_BYTES {
+            return Err(std::io::ErrorKind::QuotaExceeded.into());
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Compiles, resolves shared components, validates all OFS v0.2.0 schema & cross-file
 /// invariants, and computes a deterministic SHA-256 `effective_hash` for an Open Factory bundle.
 pub fn compile_open_factory(bundle: &OpenFactoryBundle) -> DomainResult<CompiledOpenFactory> {
@@ -6413,6 +6822,11 @@ fn compile_factory(
                         files: sub_files,
                         exports,
                         consumed: inputs.is_some().then(Default::default),
+                        workers: ParsedFiles::default(),
+                        automations: ParsedFiles::default(),
+                        scorers: ParsedFiles::default(),
+                        runners: ParsedFiles::default(),
+                        selections: Default::default(),
                     },
                 );
             }
@@ -6430,48 +6844,34 @@ fn compile_factory(
     let mut effective_worker_defaults = WorkerDefaults::default();
     let mut effective_scorer_defaults = ScorerDefaults::default();
 
-    for settings_ref in &manifest.extends {
+    let mut settings = SettingsChain {
+        imports: &imports,
+        loaded_sources: &loaded_sources,
+        local_files: &bundle.files,
+        visiting: BTreeSet::new(),
+        heights: BTreeMap::new(),
+        blocks: Vec::new(),
+    };
+    for settings_ref in manifest.extends.iter().rev() {
         let Some((alias, sname)) = parse_shared_settings_import_ref(settings_ref) else {
             return Err(DomainError::validation(format!(
                 "factory.yaml.extends: invalid settings ref '{settings_ref}'"
             )));
         };
-        let mut visiting = BTreeSet::new();
-        let resolved_settings =
-            resolve_settings_chain(alias, sname, &imports, &loaded_sources, &mut visiting)?;
-        for mut block in resolved_settings {
-            // As with shared blueprint workers, a local runner takes precedence.
-            // Otherwise a bare name inside shared settings refers to its source.
-            if let Some(source) = loaded_sources.get(alias) {
-                for runner in [
-                    block.worker_defaults.as_mut().map(|d| &mut d.runner),
-                    block.scorer_defaults.as_mut().map(|d| &mut d.runner),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    if let FieldOverride::Value(name) = runner
-                        && !name.contains('/')
-                    {
-                        let path = format!("runners/{name}.yaml");
-                        if !bundle.files.contains_key(&path) && source.files.contains_key(&path) {
-                            *name = format!("{alias}/{name}");
-                        }
-                    }
-                }
-            }
-            apply_settings_block(
-                &block,
-                &mut effective_secrets,
-                &mut effective_mcp_servers,
-                &mut effective_factory_hooks,
-                &mut effective_network_policy,
-                &mut effective_cloud_providers,
-                &mut effective_integrations,
-                &mut effective_worker_defaults,
-                &mut effective_scorer_defaults,
-            );
-        }
+        settings.visit(alias, sname)?;
+    }
+    for block in settings.blocks.iter().rev() {
+        apply_settings_block(
+            block,
+            &mut effective_secrets,
+            &mut effective_mcp_servers,
+            &mut effective_factory_hooks,
+            &mut effective_network_policy,
+            &mut effective_cloud_providers,
+            &mut effective_integrations,
+            &mut effective_worker_defaults,
+            &mut effective_scorer_defaults,
+        );
     }
 
     // Apply `factory.yaml` own fields on top of inherited settings (explicit [] / {} clears!)
@@ -6518,29 +6918,40 @@ fn compile_factory(
     }
 
     // Pre-scan direct references to `<alias>/<name>` across Factory resources (SPEC §4.1)
-    let direct_refs = scan_direct_references(
+    let mut direct_refs = scan_direct_references(
         bundle,
         &effective_worker_defaults,
         &effective_scorer_defaults,
         raw_blueprint.as_ref(),
     );
+    collect_shared_references(bundle, &loaded_sources, &mut direct_refs);
 
     // 4. Discover skills (imported shared skills -> Factory-wide local skills)
+    // A local skill replaces an imported one of the same name.
+    let local_skills = discover_factory_skills(&bundle.files)?;
     let mut factory_skills = BTreeMap::new();
     for src in loaded_sources.values() {
         for skill in src.selected_skills()? {
-            factory_skills.insert(skill.name.clone(), skill);
+            if !local_skills.contains_key(&skill.name) {
+                insert_unique_skill(&mut factory_skills, skill)?;
+            }
         }
     }
-    for (k, v) in discover_factory_skills(&bundle.files)? {
-        factory_skills.insert(k, v);
-    }
+    factory_skills.extend(local_skills);
+
+    let mut content = CompiledContentBudget::default();
 
     // 5. Discover & compile Routers (selected shared + direct-import overrides)
     let routers = compile_all_routers(bundle, &loaded_sources)?;
 
     // 6. Discover & compile Runners (local + direct-import overrides + selected shared)
-    let runners = compile_all_runners(bundle, &imports, &loaded_sources, &direct_refs)?;
+    let runners = compile_all_runners(
+        bundle,
+        &imports,
+        &loaded_sources,
+        &direct_refs,
+        &mut content,
+    )?;
 
     if let FieldOverride::Value(rname) = &effective_worker_defaults.runner {
         let rkey = canonicalize_component_key(rname);
@@ -6575,6 +6986,7 @@ fn compile_factory(
         &imports,
         &loaded_sources,
         &direct_refs,
+        &mut content,
     )?;
 
     for worker in workers.values() {
@@ -6592,6 +7004,7 @@ fn compile_factory(
             &worker_extends_origins,
             &imports,
             &loaded_sources,
+            &mut content,
         )?),
     };
 
@@ -6605,6 +7018,7 @@ fn compile_factory(
         blueprint.as_ref(),
         &imports,
         &loaded_sources,
+        &mut content,
     )?;
 
     // 10. Discover & compile Webhooks
@@ -6628,6 +7042,7 @@ fn compile_factory(
         blueprint.as_ref(),
         &imports,
         &loaded_sources,
+        &mut content,
     )?;
 
     // 12. Discover & compile Benchmarks
@@ -6698,72 +7113,97 @@ impl CompiledOpenFactory {
 // 14. Sub-Compilers
 // =============================================================================
 
-fn resolve_settings_chain(
-    alias: &str,
-    name: &str,
-    imports: &BTreeMap<String, ImportManifest>,
-    loaded_sources: &BTreeMap<String, LoadedImportSource>,
-    visiting: &mut BTreeSet<String>,
-) -> DomainResult<Vec<RawSettingsBlock>> {
-    if !imports.contains_key(alias) {
-        return Err(DomainError::validation(format!(
-            "settings '{alias}/{name}': import alias '{alias}' is not declared under imports/"
-        )));
-    }
-    let src = loaded_sources.get(alias).ok_or_else(|| {
-        DomainError::validation(format!(
-            "settings '{alias}/{name}': imported source '{alias}' is not loaded in bundle.imported_sources"
-        ))
-    })?;
-    let visit_key = format!("{alias}/{name}");
-    if !visiting.insert(visit_key.clone()) {
-        return Err(DomainError::validation(format!(
-            "cyclic settings extends detected involving '{visit_key}'"
-        )));
-    }
-    if visiting.len() > MAX_EXTENDS_DEPTH {
-        visiting.remove(&visit_key);
-        return Err(DomainError::validation(format!(
-            "settings extends chain exceeds maximum depth {MAX_EXTENDS_DEPTH}"
-        )));
-    }
+/// Collects inherited settings from the strongest block to the weakest. Each block replaces
+/// whole fields, so only the strongest occurrence of a shared ancestor can matter. Skipping the
+/// others reads every file once, where following every path of a layered diamond is exponential.
+struct SettingsChain<'a> {
+    imports: &'a BTreeMap<String, ImportManifest>,
+    loaded_sources: &'a BTreeMap<String, LoadedImportSource>,
+    local_files: &'a BTreeMap<String, String>,
+    visiting: BTreeSet<String>,
+    /// Longest chain below each finished block, so a skipped path still meets the depth limit.
+    heights: BTreeMap<String, usize>,
+    blocks: Vec<RawSettingsBlock>,
+}
 
-    src.check_selected(SharedKind::Settings, name, &format!("settings/{name}"))?;
-
-    let path = format!("settings/{name}.yaml");
-    let raw = src.input(&path).ok_or_else(|| {
-        DomainError::validation(format!(
-            "settings '{alias}/{name}': file '{path}' not found in imported source '{alias}'"
-        ))
-    })?;
-    let block = parse_settings_block(raw, &format!("@{alias}/{path}"))?;
-
-    let mut ordered = Vec::new();
-    for parent in &block.extends {
-        match parent {
-            SettingsParent::SameSource(pname) => {
-                let parent_blocks =
-                    resolve_settings_chain(alias, pname, imports, loaded_sources, visiting)?;
-                ordered.extend(parent_blocks);
+impl SettingsChain<'_> {
+    fn visit(&mut self, alias: &str, name: &str) -> DomainResult<usize> {
+        let too_deep = || {
+            DomainError::validation(format!(
+                "settings extends chain exceeds maximum depth {MAX_EXTENDS_DEPTH}"
+            ))
+        };
+        let visit_key = format!("{alias}/{name}");
+        if let Some(height) = self.heights.get(&visit_key) {
+            if self.visiting.len() + height > MAX_EXTENDS_DEPTH {
+                return Err(too_deep());
             }
-            SettingsParent::CrossSource {
-                source,
-                path,
-                name: pname,
-            } => {
-                visiting.remove(&visit_key);
-                return Err(DomainError::validation(format!(
-                    "settings '{alias}/{name}': cross-source parent '{}/{}:{}{pname}' cannot be resolved without matching imported source alias",
-                    source.owner,
-                    source.repo,
-                    path.as_deref().map(|p| format!("{p}/")).unwrap_or_default()
-                )));
+            return Ok(*height);
+        }
+        if !self.imports.contains_key(alias) {
+            return Err(DomainError::validation(format!(
+                "settings '{alias}/{name}': import alias '{alias}' is not declared under imports/"
+            )));
+        }
+        let src = self.loaded_sources.get(alias).ok_or_else(|| {
+            DomainError::validation(format!(
+                "settings '{alias}/{name}': imported source '{alias}' is not loaded in bundle.imported_sources"
+            ))
+        })?;
+        if !self.visiting.insert(visit_key.clone()) {
+            return Err(DomainError::validation(format!(
+                "cyclic settings extends detected involving '{visit_key}'"
+            )));
+        }
+        if self.visiting.len() > MAX_EXTENDS_DEPTH {
+            return Err(too_deep());
+        }
+
+        src.check_selected(SharedKind::Settings, name, &format!("settings/{name}"))?;
+
+        let path = format!("settings/{name}.yaml");
+        let raw = src.input(&path).ok_or_else(|| {
+            DomainError::validation(format!(
+                "settings '{alias}/{name}': file '{path}' not found in imported source '{alias}'"
+            ))
+        })?;
+        let mut block = parse_settings_block(raw, &format!("@{alias}/{path}"))?;
+        for runner in [
+            block.worker_defaults.as_mut().map(|d| &mut d.runner),
+            block.scorer_defaults.as_mut().map(|d| &mut d.runner),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            src.qualify_runner(runner, self.local_files);
+        }
+        let parents = std::mem::take(&mut block.extends);
+        self.blocks.push(block);
+
+        let mut height = 1;
+        for parent in parents.iter().rev() {
+            match parent {
+                SettingsParent::SameSource(pname) => {
+                    height = height.max(1 + self.visit(alias, pname)?);
+                }
+                SettingsParent::CrossSource {
+                    source,
+                    path,
+                    name: pname,
+                } => {
+                    return Err(DomainError::validation(format!(
+                        "settings '{alias}/{name}': cross-source parent '{}/{}:{}{pname}' cannot be resolved without matching imported source alias",
+                        source.owner,
+                        source.repo,
+                        path.as_deref().map(|p| format!("{p}/")).unwrap_or_default()
+                    )));
+                }
             }
         }
+        self.visiting.remove(&visit_key);
+        self.heights.insert(visit_key, height);
+        Ok(height)
     }
-    ordered.push(block);
-    visiting.remove(&visit_key);
-    Ok(ordered)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6835,9 +7275,7 @@ fn compile_all_routers(
     let mut compiled = BTreeMap::new();
     let mut matched_overrides = BTreeSet::new();
     for src in loaded_sources.values() {
-        let avail = src.discover_kind_names(SharedKind::Routers);
-        let selected = src.selected_names(SharedKind::Routers, &avail);
-        for rname in selected {
+        for rname in src.selection(SharedKind::Routers).iter() {
             let key = format!("@{}/{rname}", src.alias);
             let spath = format!("routers/{rname}.yaml");
             let Some(raw_yaml) = src.input(&spath) else {
@@ -6883,6 +7321,7 @@ fn compile_all_runners(
     imports: &BTreeMap<String, ImportManifest>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
     direct_refs: &DirectReferenceIndex,
+    content: &mut CompiledContentBudget,
 ) -> DomainResult<BTreeMap<String, CompiledRunner>> {
     let mut local_raw: BTreeMap<String, RawRunner> = BTreeMap::new();
     let mut direct_overrides: BTreeMap<String, RawRunner> = BTreeMap::new();
@@ -6924,14 +7363,13 @@ fn compile_all_runners(
             &mut transitive_ancestors,
         )?;
         extended_shared.extend(transitive_ancestors);
+        content.charge(&runner, &format!("runners/{name}.yaml"))?;
         compiled.insert(name.clone(), runner);
     }
 
     let mut matched_overrides = BTreeSet::new();
     for src in loaded_sources.values() {
-        let avail = src.discover_kind_names(SharedKind::Runners);
-        let selected = src.selected_names(SharedKind::Runners, &avail);
-        for sname in selected {
+        for sname in src.selection(SharedKind::Runners).iter() {
             let key = format!("@{}/{sname}", src.alias);
             let path = format!("runners/{sname}.yaml");
             let Some(raw_yaml) = src.input(&path) else {
@@ -6939,12 +7377,7 @@ fn compile_all_runners(
             };
             if let Some(override_raw) = direct_overrides.get(&key) {
                 matched_overrides.insert(key.clone());
-                let base_raw = parse_raw_runner(
-                    raw_yaml,
-                    &format!("@{}/{path}", src.alias),
-                    false,
-                    Some(&src.alias),
-                )?;
+                let base_raw = src.raw_runner(&path, raw_yaml)?;
                 let mut visiting = BTreeSet::new();
                 let mut ignored = BTreeSet::new();
                 let base = resolve_runner(
@@ -6957,14 +7390,10 @@ fn compile_all_runners(
                     &mut ignored,
                 )?;
                 let merged = merge_runner_over_base(&key, &base, override_raw, true)?;
+                content.charge(&merged, &format!("runners/{key}.yaml"))?;
                 compiled.insert(key, merged);
             } else if !extended_shared.contains(&key) || direct_refs.runners.contains(&key) {
-                let base_raw = parse_raw_runner(
-                    raw_yaml,
-                    &format!("@{}/{path}", src.alias),
-                    false,
-                    Some(&src.alias),
-                )?;
+                let base_raw = src.raw_runner(&path, raw_yaml)?;
                 let mut visiting = BTreeSet::new();
                 let mut ignored = BTreeSet::new();
                 let runner = resolve_runner(
@@ -6976,6 +7405,7 @@ fn compile_all_runners(
                     &mut visiting,
                     &mut ignored,
                 )?;
+                content.charge(&runner, &format!("runners/{key}.yaml"))?;
                 compiled.insert(key, runner);
             }
         }
@@ -7069,8 +7499,7 @@ fn resolve_runner(
             })?;
             let base_key = format!("@{alias}/{base_name}");
             ancestors.insert(base_key.clone());
-            let base_raw =
-                parse_raw_runner(base_yaml, &format!("@{alias}/{spath}"), false, Some(alias))?;
+            let base_raw = src.raw_runner(&spath, base_yaml)?;
             let base = resolve_runner(
                 &base_key,
                 &base_raw,
@@ -7179,6 +7608,7 @@ fn compile_all_workers(
     imports: &BTreeMap<String, ImportManifest>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
     direct_refs: &DirectReferenceIndex,
+    content: &mut CompiledContentBudget,
 ) -> DomainResult<CompiledWorkersOutput> {
     let mut local_raw: BTreeMap<String, RawWorker> = BTreeMap::new();
     let mut direct_overrides: BTreeMap<String, RawWorker> = BTreeMap::new();
@@ -7234,14 +7664,13 @@ fn compile_all_workers(
         if !origins.is_empty() {
             worker_extends_origins.insert(name.clone(), origins);
         }
+        content.charge(&worker, &format!("workers/{name}/worker.md"))?;
         compiled.insert(name.clone(), worker);
     }
 
     let mut matched_overrides = BTreeSet::new();
     for src in loaded_sources.values() {
-        let avail = src.discover_kind_names(SharedKind::Workers);
-        let selected = src.selected_names(SharedKind::Workers, &avail);
-        for sname in selected {
+        for sname in src.selection(SharedKind::Workers).iter() {
             let key = format!("@{}/{sname}", src.alias);
             let spath = format!("workers/{sname}/worker.md");
             let Some(raw_md) = src.input(&spath) else {
@@ -7249,12 +7678,7 @@ fn compile_all_workers(
             };
             if let Some(override_raw) = direct_overrides.get(&key) {
                 matched_overrides.insert(key.clone());
-                let base_raw = parse_raw_worker(
-                    raw_md,
-                    &format!("@{}/{spath}", src.alias),
-                    false,
-                    Some(&src.alias),
-                )?;
+                let base_raw = src.raw_worker(&spath, raw_md, &bundle.files)?;
                 let mut visiting = BTreeSet::new();
                 let mut ignored_anc = BTreeSet::new();
                 let mut ignored_orig = BTreeSet::new();
@@ -7262,7 +7686,7 @@ fn compile_all_workers(
                     &key,
                     &base_raw,
                     true,
-                    Some((&src.alias, &sname)),
+                    Some((&src.alias, sname)),
                     bundle,
                     manifest,
                     worker_defaults,
@@ -7291,14 +7715,10 @@ fn compile_all_workers(
                     factory_skills,
                     runners,
                 )?;
+                content.charge(&merged, &format!("workers/{key}/worker.md"))?;
                 compiled.insert(key, merged);
             } else if !extended_shared.contains(&key) || direct_refs.workers.contains(&key) {
-                let base_raw = parse_raw_worker(
-                    raw_md,
-                    &format!("@{}/{spath}", src.alias),
-                    false,
-                    Some(&src.alias),
-                )?;
+                let base_raw = src.raw_worker(&spath, raw_md, &bundle.files)?;
                 let mut visiting = BTreeSet::new();
                 let mut ignored_anc = BTreeSet::new();
                 let mut ignored_orig = BTreeSet::new();
@@ -7306,7 +7726,7 @@ fn compile_all_workers(
                     &key,
                     &base_raw,
                     true,
-                    Some((&src.alias, &sname)),
+                    Some((&src.alias, sname)),
                     bundle,
                     manifest,
                     worker_defaults,
@@ -7320,6 +7740,7 @@ fn compile_all_workers(
                     &mut ignored_anc,
                     &mut ignored_orig,
                 )?;
+                content.charge(&worker, &format!("workers/{key}/worker.md"))?;
                 compiled.insert(key, worker);
             }
         }
@@ -7459,7 +7880,8 @@ fn resolve_worker(
             network_policy: factory_network_policy.clone(),
             prompt: String::new(),
             params: BTreeMap::new(),
-            effective_skills: factory_skills.clone(),
+            // The overlay adds factory skills. A copy here would be held at every level of `extends`.
+            effective_skills: BTreeMap::new(),
             materialized_from_import: from_import,
             extensions: BTreeMap::new(),
         }
@@ -7522,8 +7944,7 @@ fn resolve_worker(
             origins.insert(format!("{alias}/{base_name}"));
             origins.insert(base_key.clone());
 
-            let base_raw =
-                parse_raw_worker(base_md, &format!("@{alias}/{spath}"), false, Some(alias))?;
+            let base_raw = src.raw_worker(&spath, base_md, &bundle.files)?;
             let base_compiled = resolve_worker(
                 &base_key,
                 &base_raw,
@@ -7766,6 +8187,15 @@ fn overlay_worker_on_compiled(
     })
 }
 
+/// State shared by every scope of one blueprint while its imports are expanded.
+struct BlueprintExpansion<'a> {
+    content: &'a mut CompiledContentBudget,
+    visiting: BTreeSet<String>,
+    /// Stage names are unique across the whole tree. Checking each one before its scope is
+    /// expanded also means that a shared blueprint is expanded at most once.
+    stage_names: BTreeSet<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_blueprint(
     bp_ordered: &OrderedYaml,
@@ -7775,8 +8205,13 @@ fn compile_blueprint(
     worker_extends_origins: &BTreeMap<String, BTreeSet<String>>,
     imports: &BTreeMap<String, ImportManifest>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
+    content: &mut CompiledContentBudget,
 ) -> DomainResult<CompiledBlueprint> {
-    let mut visiting_blueprints = BTreeSet::new();
+    let mut expansion = BlueprintExpansion {
+        content,
+        visiting: BTreeSet::new(),
+        stage_names: BTreeSet::new(),
+    };
     let root = expand_blueprint_root(
         bp_ordered,
         0,
@@ -7787,11 +8222,10 @@ fn compile_blueprint(
         worker_extends_origins,
         imports,
         loaded_sources,
-        &mut visiting_blueprints,
+        &mut expansion,
         "factory.yaml.blueprint",
     )?;
 
-    let mut all_stage_names = BTreeSet::new();
     let mut max_scope_depth = 0usize;
     let mut containment_edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
@@ -7813,7 +8247,6 @@ fn compile_blueprint(
         &root,
         workers,
         foreman_worker,
-        &mut all_stage_names,
         &mut max_scope_depth,
         &mut containment_edges,
         "factory.yaml.blueprint",
@@ -7823,7 +8256,7 @@ fn compile_blueprint(
 
     let blueprint = CompiledBlueprint {
         root,
-        all_stage_names,
+        all_stage_names: expansion.stage_names,
         max_scope_depth,
     };
     blueprint.validate_gate_predicates()?;
@@ -7833,20 +8266,14 @@ fn compile_blueprint(
 fn qualify_same_source_blueprint_worker(
     raw_worker: &str,
     same_source_alias: Option<&str>,
-    workers: &BTreeMap<String, CompiledWorker>,
+    local_files: &BTreeMap<String, String>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
 ) -> String {
-    if let Some(alias) = same_source_alias
-        && !raw_worker.contains('/')
-        && !workers.contains_key(raw_worker)
-        && let Some(src) = loaded_sources.get(alias)
-        && src
-            .files
-            .contains_key(&format!("workers/{raw_worker}/worker.md"))
-    {
-        return format!("{alias}/{raw_worker}");
+    let mut worker = raw_worker.to_owned();
+    if let Some(src) = same_source_alias.and_then(|alias| loaded_sources.get(alias)) {
+        src.qualify_worker(&mut worker, local_files);
     }
-    raw_worker.to_owned()
+    worker
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7860,7 +8287,7 @@ fn expand_blueprint_root(
     worker_extends_origins: &BTreeMap<String, BTreeSet<String>>,
     imports: &BTreeMap<String, ImportManifest>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
-    visiting_blueprints: &mut BTreeSet<String>,
+    expansion: &mut BlueprintExpansion<'_>,
     ctx: &str,
 ) -> DomainResult<CompiledScope> {
     if depth > MAX_BLUEPRINT_SCOPE_DEPTH {
@@ -7919,7 +8346,7 @@ fn expand_blueprint_root(
             worker_extends_origins,
             imports,
             loaded_sources,
-            visiting_blueprints,
+            expansion,
             ctx,
         )?;
         apply_blueprint_customizations(
@@ -7945,7 +8372,7 @@ fn expand_blueprint_root(
         let worker = qualify_same_source_blueprint_worker(
             raw_worker,
             same_source_alias,
-            workers,
+            &root_bundle.files,
             loaded_sources,
         );
         let start_ordered = bp_ordered.map_get("start").ok_or_else(|| {
@@ -7966,7 +8393,7 @@ fn expand_blueprint_root(
             worker_extends_origins,
             imports,
             loaded_sources,
-            visiting_blueprints,
+            expansion,
             extensions,
             ctx,
         )
@@ -7986,7 +8413,7 @@ fn expand_inline_scope(
     worker_extends_origins: &BTreeMap<String, BTreeSet<String>>,
     imports: &BTreeMap<String, ImportManifest>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
-    visiting_blueprints: &mut BTreeSet<String>,
+    expansion: &mut BlueprintExpansion<'_>,
     extensions: BTreeMap<String, serde_json::Value>,
     ctx: &str,
 ) -> DomainResult<CompiledScope> {
@@ -8028,6 +8455,11 @@ fn expand_inline_scope(
             )));
         }
         let sctx = format!("{ctx}.stages.{stage_name}");
+        if !expansion.stage_names.insert(stage_name.clone()) {
+            return Err(DomainError::validation(format!(
+                "{sctx}: duplicate stage name '{stage_name}' across blueprint"
+            )));
+        }
         let sobj = stage_ordered.to_json_map().ok_or_else(|| {
             DomainError::validation(format!(
                 "{sctx}: expected object, got {}",
@@ -8121,7 +8553,7 @@ fn expand_inline_scope(
                 worker_extends_origins,
                 imports,
                 loaded_sources,
-                visiting_blueprints,
+                expansion,
                 &sctx,
             )?;
             apply_blueprint_customizations(
@@ -8145,7 +8577,7 @@ fn expand_inline_scope(
             let sw = qualify_same_source_blueprint_worker(
                 raw_sw,
                 same_source_alias,
-                workers,
+                &root_bundle.files,
                 loaded_sources,
             );
             let has_prompt = sobj.contains_key("prompt");
@@ -8168,6 +8600,7 @@ fn expand_inline_scope(
                 {
                     src.record_input(path);
                 }
+                expansion.content.charge(&prompt_text, &sctx)?;
                 (
                     sw,
                     CompiledStageBody::Leaf {
@@ -8195,7 +8628,7 @@ fn expand_inline_scope(
                     worker_extends_origins,
                     imports,
                     loaded_sources,
-                    visiting_blueprints,
+                    expansion,
                     BTreeMap::new(),
                     &sctx,
                 )?;
@@ -8278,7 +8711,7 @@ fn resolve_shared_blueprint_scope(
     worker_extends_origins: &BTreeMap<String, BTreeSet<String>>,
     imports: &BTreeMap<String, ImportManifest>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
-    visiting_blueprints: &mut BTreeSet<String>,
+    expansion: &mut BlueprintExpansion<'_>,
     ctx: &str,
 ) -> DomainResult<CompiledScope> {
     match sref {
@@ -8294,19 +8727,19 @@ fn resolve_shared_blueprint_scope(
                 ))
             })?;
             let visit_key = format!("{alias}/{name}");
-            if !visiting_blueprints.insert(visit_key.clone()) {
+            if !expansion.visiting.insert(visit_key.clone()) {
                 return Err(DomainError::validation(format!(
                     "{ctx}: cyclic blueprint extends detected involving '{visit_key}'"
                 )));
             }
-            if visiting_blueprints.len() > MAX_EXTENDS_DEPTH {
-                visiting_blueprints.remove(&visit_key);
+            if expansion.visiting.len() > MAX_EXTENDS_DEPTH {
+                expansion.visiting.remove(&visit_key);
                 return Err(DomainError::validation(format!(
                     "{ctx}: blueprint extends chain exceeds maximum depth {MAX_EXTENDS_DEPTH}"
                 )));
             }
             if let Err(e) = src.check_selected(SharedKind::Blueprints, name, ctx) {
-                visiting_blueprints.remove(&visit_key);
+                expansion.visiting.remove(&visit_key);
                 return Err(e);
             }
             let bp_raw = src
@@ -8329,10 +8762,10 @@ fn resolve_shared_blueprint_scope(
                 worker_extends_origins,
                 imports,
                 loaded_sources,
-                visiting_blueprints,
+                expansion,
                 &format!("@{alias}/blueprints/{name}"),
             );
-            visiting_blueprints.remove(&visit_key);
+            expansion.visiting.remove(&visit_key);
             res
         }
         SharedRef::Warp { reference } => {
@@ -8342,13 +8775,13 @@ fn resolve_shared_blueprint_scope(
                 )));
             };
             let lookup_key = reference.split('@').next().unwrap_or(reference);
-            if !visiting_blueprints.insert(lookup_key.to_owned()) {
+            if !expansion.visiting.insert(lookup_key.to_owned()) {
                 return Err(DomainError::validation(format!(
                     "{ctx}: cyclic blueprint extends detected involving '{lookup_key}'"
                 )));
             }
-            if visiting_blueprints.len() > MAX_EXTENDS_DEPTH {
-                visiting_blueprints.remove(lookup_key);
+            if expansion.visiting.len() > MAX_EXTENDS_DEPTH {
+                expansion.visiting.remove(lookup_key);
                 return Err(DomainError::validation(format!(
                     "{ctx}: blueprint extends chain exceeds maximum depth {MAX_EXTENDS_DEPTH}"
                 )));
@@ -8373,10 +8806,10 @@ fn resolve_shared_blueprint_scope(
                 worker_extends_origins,
                 imports,
                 loaded_sources,
-                visiting_blueprints,
+                expansion,
                 lookup_key,
             );
-            visiting_blueprints.remove(lookup_key);
+            expansion.visiting.remove(lookup_key);
             res
         }
         SharedRef::CrossSource { name, .. } => Err(DomainError::validation(format!(
@@ -8389,7 +8822,6 @@ fn validate_blueprint_scope(
     scope: &CompiledScope,
     workers: &BTreeMap<String, CompiledWorker>,
     foreman_worker: &str,
-    all_stage_names: &mut BTreeSet<String>,
     max_scope_depth: &mut usize,
     containment_edges: &mut BTreeMap<String, BTreeSet<String>>,
     ctx: &str,
@@ -8409,11 +8841,6 @@ fn validate_blueprint_scope(
     }
 
     for (stage_name, stage) in &scope.stages {
-        if !all_stage_names.insert(stage_name.clone()) {
-            return Err(DomainError::validation(format!(
-                "{ctx}.stages.{stage_name}: duplicate stage name '{stage_name}' across blueprint"
-            )));
-        }
         let stage_worker_key = canonicalize_component_key(&stage.worker);
         if !workers.contains_key(&stage_worker_key) {
             return Err(DomainError::validation(format!(
@@ -8444,7 +8871,6 @@ fn validate_blueprint_scope(
                 sub_scope,
                 workers,
                 foreman_worker,
-                all_stage_names,
                 max_scope_depth,
                 containment_edges,
                 &format!("{ctx}.stages.{stage_name}"),
@@ -8564,6 +8990,7 @@ fn compile_all_automations(
     blueprint: Option<&CompiledBlueprint>,
     imports: &BTreeMap<String, ImportManifest>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
+    content: &mut CompiledContentBudget,
 ) -> DomainResult<BTreeMap<String, CompiledAutomation>> {
     let mut local_raw: BTreeMap<String, RawAutomation> = BTreeMap::new();
     let mut direct_overrides: BTreeMap<String, RawAutomation> = BTreeMap::new();
@@ -8607,20 +9034,20 @@ fn compile_all_automations(
             foreman_worker,
             runners,
             blueprint,
+            &bundle.files,
             imports,
             loaded_sources,
             &mut visiting,
             &mut ancestors,
         )?;
         extended_shared.extend(ancestors);
+        content.charge(&auto, &format!("automations/{name}/automation.md"))?;
         compiled.insert(name.clone(), auto);
     }
 
     let mut matched_overrides = BTreeSet::new();
     for src in loaded_sources.values() {
-        let avail = src.discover_kind_names(SharedKind::Automations);
-        let selected = src.selected_names(SharedKind::Automations, &avail);
-        for sname in selected {
+        for sname in src.selection(SharedKind::Automations).iter() {
             let key = format!("@{}/{sname}", src.alias);
             let spath = format!("automations/{sname}/automation.md");
             let Some(raw_md) = src.input(&spath) else {
@@ -8628,12 +9055,7 @@ fn compile_all_automations(
             };
             if let Some(override_raw) = direct_overrides.get(&key) {
                 matched_overrides.insert(key.clone());
-                let base_raw = parse_raw_automation(
-                    raw_md,
-                    &format!("@{}/{spath}", src.alias),
-                    false,
-                    Some(&src.alias),
-                )?;
+                let base_raw = src.raw_automation(&spath, raw_md, &bundle.files)?;
                 let merged_raw = merge_raw_automation(&base_raw, override_raw);
                 let mut visiting = BTreeSet::new();
                 let mut ignored = BTreeSet::new();
@@ -8647,19 +9069,16 @@ fn compile_all_automations(
                     foreman_worker,
                     runners,
                     blueprint,
+                    &bundle.files,
                     imports,
                     loaded_sources,
                     &mut visiting,
                     &mut ignored,
                 )?;
+                content.charge(&auto, &format!("automations/{key}/automation.md"))?;
                 compiled.insert(key, auto);
             } else if !extended_shared.contains(&key) {
-                let base_raw = parse_raw_automation(
-                    raw_md,
-                    &format!("@{}/{spath}", src.alias),
-                    false,
-                    Some(&src.alias),
-                )?;
+                let base_raw = src.raw_automation(&spath, raw_md, &bundle.files)?;
                 let mut visiting = BTreeSet::new();
                 let mut ignored = BTreeSet::new();
                 let auto = resolve_automation(
@@ -8672,11 +9091,13 @@ fn compile_all_automations(
                     foreman_worker,
                     runners,
                     blueprint,
+                    &bundle.files,
                     imports,
                     loaded_sources,
                     &mut visiting,
                     &mut ignored,
                 )?;
+                content.charge(&auto, &format!("automations/{key}/automation.md"))?;
                 compiled.insert(key, auto);
             }
         }
@@ -8766,6 +9187,7 @@ fn resolve_automation(
     foreman_worker: &str,
     runners: &BTreeMap<String, CompiledRunner>,
     blueprint: Option<&CompiledBlueprint>,
+    local_files: &BTreeMap<String, String>,
     imports: &BTreeMap<String, ImportManifest>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
     visiting: &mut BTreeSet<String>,
@@ -8813,10 +9235,9 @@ fn resolve_automation(
             })?;
             let base_key = format!("@{alias}/{base_name}");
             ancestors.insert(base_key.clone());
-            let base_raw =
-                parse_raw_automation(base_md, &format!("@{alias}/{spath}"), false, Some(alias))?;
+            let base_raw = src.raw_automation(&spath, base_md, local_files)?;
             let mut merged = merge_raw_automation(&base_raw, raw);
-            merged.extends = base_raw.extends;
+            merged.extends = base_raw.extends.clone();
             if merged.extends.is_some() {
                 let res = resolve_automation(
                     canonical_name,
@@ -8828,6 +9249,7 @@ fn resolve_automation(
                     foreman_worker,
                     runners,
                     blueprint,
+                    local_files,
                     imports,
                     loaded_sources,
                     visiting,
@@ -8991,6 +9413,7 @@ fn compile_all_scorers(
     blueprint: Option<&CompiledBlueprint>,
     imports: &BTreeMap<String, ImportManifest>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
+    content: &mut CompiledContentBudget,
 ) -> DomainResult<BTreeMap<String, CompiledScorer>> {
     let mut local_raw: BTreeMap<String, RawScorer> = BTreeMap::new();
     let mut direct_overrides: BTreeMap<String, RawScorer> = BTreeMap::new();
@@ -9033,20 +9456,20 @@ fn compile_all_scorers(
             workers,
             runners,
             blueprint,
+            &bundle.files,
             imports,
             loaded_sources,
             &mut visiting,
             &mut ancestors,
         )?;
         extended_shared.extend(ancestors);
+        content.charge(&scorer, &format!("scorers/{slug}/scorer.md"))?;
         compiled.insert(slug.clone(), scorer);
     }
 
     let mut matched_overrides = BTreeSet::new();
     for src in loaded_sources.values() {
-        let avail = src.discover_kind_names(SharedKind::Scorers);
-        let selected = src.selected_names(SharedKind::Scorers, &avail);
-        for sname in selected {
+        for sname in src.selection(SharedKind::Scorers).iter() {
             let key = format!("@{}/{sname}", src.alias);
             let spath = format!("scorers/{sname}/scorer.md");
             let Some(raw_md) = src.input(&spath) else {
@@ -9054,12 +9477,7 @@ fn compile_all_scorers(
             };
             if let Some(override_raw) = direct_overrides.get(&key) {
                 matched_overrides.insert(key.clone());
-                let base_raw = parse_raw_scorer(
-                    raw_md,
-                    &format!("@{}/{spath}", src.alias),
-                    false,
-                    Some(&src.alias),
-                )?;
+                let base_raw = src.raw_scorer(&spath, raw_md, &bundle.files)?;
                 let merged_raw = merge_raw_scorer(&base_raw, override_raw);
                 let mut visiting = BTreeSet::new();
                 let mut ignored = BTreeSet::new();
@@ -9072,19 +9490,16 @@ fn compile_all_scorers(
                     workers,
                     runners,
                     blueprint,
+                    &bundle.files,
                     imports,
                     loaded_sources,
                     &mut visiting,
                     &mut ignored,
                 )?;
+                content.charge(&scorer, &format!("scorers/{key}/scorer.md"))?;
                 compiled.insert(key, scorer);
             } else if !extended_shared.contains(&key) {
-                let base_raw = parse_raw_scorer(
-                    raw_md,
-                    &format!("@{}/{spath}", src.alias),
-                    false,
-                    Some(&src.alias),
-                )?;
+                let base_raw = src.raw_scorer(&spath, raw_md, &bundle.files)?;
                 let mut visiting = BTreeSet::new();
                 let mut ignored = BTreeSet::new();
                 let scorer = resolve_scorer(
@@ -9096,11 +9511,13 @@ fn compile_all_scorers(
                     workers,
                     runners,
                     blueprint,
+                    &bundle.files,
                     imports,
                     loaded_sources,
                     &mut visiting,
                     &mut ignored,
                 )?;
+                content.charge(&scorer, &format!("scorers/{key}/scorer.md"))?;
                 compiled.insert(key, scorer);
             }
         }
@@ -9175,6 +9592,7 @@ fn resolve_scorer(
     workers: &BTreeMap<String, CompiledWorker>,
     runners: &BTreeMap<String, CompiledRunner>,
     blueprint: Option<&CompiledBlueprint>,
+    local_files: &BTreeMap<String, String>,
     imports: &BTreeMap<String, ImportManifest>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
     visiting: &mut BTreeSet<String>,
@@ -9222,10 +9640,9 @@ fn resolve_scorer(
             })?;
             let base_key = format!("@{alias}/{base_name}");
             ancestors.insert(base_key.clone());
-            let base_raw =
-                parse_raw_scorer(base_md, &format!("@{alias}/{spath}"), false, Some(alias))?;
+            let base_raw = src.raw_scorer(&spath, base_md, local_files)?;
             let mut merged = merge_raw_scorer(&base_raw, raw);
-            merged.extends = base_raw.extends;
+            merged.extends = base_raw.extends.clone();
             if merged.extends.is_some() {
                 let res = resolve_scorer(
                     canonical_slug,
@@ -9236,6 +9653,7 @@ fn resolve_scorer(
                     workers,
                     runners,
                     blueprint,
+                    local_files,
                     imports,
                     loaded_sources,
                     visiting,
@@ -9624,6 +10042,458 @@ blueprint:
             local.effective_worker_defaults.runner,
             FieldOverride::Value("ci".to_owned())
         );
+    }
+
+    #[test]
+    fn skill_names_are_unique_within_one_scope() {
+        let skill = |body: &str| format!("---\nname: same\n---\n{body}\n");
+        let rejected = |bundle: &OpenFactoryBundle, paths: [&str; 2]| {
+            let message = compile_open_factory(bundle).unwrap_err().message;
+            assert!(message.contains("duplicate skill name 'same'"), "{message}");
+            assert!(paths.iter().all(|p| message.contains(p)), "{message}");
+        };
+        for scope in ["skills", "workers/foreman/skills"] {
+            let paths = ["a", "b"].map(|dir| format!("{scope}/{dir}/SKILL.md"));
+            let bundle = minimal_bundle()
+                .with_file(&paths[0], skill("First"))
+                .with_file(&paths[1], skill("Second"));
+            rejected(&bundle, [&paths[0], &paths[1]]);
+        }
+
+        let source = |dir: &str| {
+            OpenFactoryBundle::new().with_file(format!("skills/{dir}/SKILL.md"), skill("Shared"))
+        };
+        let import = "source: acme/shared\nskills: {include: [\"*\"]}\n";
+        let one = minimal_bundle().with_file("imports/corp.yaml", import);
+        let within = one.clone().with_imported_source(
+            "corp",
+            source("a").with_file("skills/b/SKILL.md", skill("Again")),
+        );
+        rejected(
+            &within,
+            ["@corp/skills/a/SKILL.md", "@corp/skills/b/SKILL.md"],
+        );
+        let across = one
+            .with_file("imports/other.yaml", import)
+            .with_imported_source("corp", source("a"))
+            .with_imported_source("other", source("b"));
+        rejected(
+            &across,
+            ["@corp/skills/a/SKILL.md", "@other/skills/b/SKILL.md"],
+        );
+
+        // A narrower scope still replaces a wider one, which also settles a clash of imports.
+        let layered = across
+            .with_file("skills/own/SKILL.md", skill("Factory"))
+            .with_file("workers/foreman/skills/own/SKILL.md", skill("Worker"));
+        let compiled = compile_open_factory(&layered).unwrap();
+        assert_eq!(compiled.skills["same"].body, "Factory\n");
+        let worker = &compiled.workers["foreman"];
+        assert_eq!(worker.effective_skills["same"].body, "Worker\n");
+    }
+
+    #[test]
+    fn shared_components_find_bare_names_in_their_own_source() {
+        let runner = "platform: {os: linux, linux: {dockerImage: debian}}\n";
+        let shared = OpenFactoryBundle::new()
+            .with_file("runners/ci.yaml", runner)
+            .with_file(
+                "workers/rev/worker.md",
+                "---\nworkerRole: review\nrunner: ci\nspawnableBy: [helper]\n---\nReview.\n",
+            )
+            .with_file(
+                "workers/helper/worker.md",
+                "---\nworkerRole: custom\n---\nHelp.\n",
+            )
+            .with_file(
+                "automations/nightly/automation.md",
+                "---\nworker: rev\nrunner: ci\ntriggers: [{provider: github, event: push}]\n---\nRun.\n",
+            )
+            .with_file(
+                "scorers/quality/scorer.md",
+                "---\nname: Quality\nworkers: [rev]\nrunner: ci\nlabels: [{value: pass, score: 1.0}, {value: fail, score: 0.0}]\npassingScore: 0.5\n---\nGrade.\n",
+            );
+        let bundle = minimal_bundle()
+            .with_file(
+                "imports/corp.yaml",
+                "source: acme/shared\nworkers: {include: [\"*\"]}\nrunners: {include: [ci]}\nautomations: {include: [nightly]}\nscorers: {include: [quality]}\n",
+            )
+            // Each kind of component also reads its shared file as an inherited base.
+            .with_file("workers/dev/worker.md", "---\nextends: corp/rev\n---\n")
+            .with_file(
+                "automations/own/automation.md",
+                "---\nextends: corp/nightly\n---\n",
+            )
+            .with_file(
+                "scorers/own/scorer.md",
+                "---\nextends: corp/quality\nname: Own\n---\n",
+            )
+            .with_file(
+                "automations/direct/automation.md",
+                "---\nworker: corp/rev\ntriggers: [{provider: github, event: tag}]\n---\nRun.\n",
+            )
+            .with_imported_source("corp", shared);
+
+        let expect = |compiled: &CompiledOpenFactory, runner: &str, worker: &str| {
+            assert_eq!(compiled.workers["dev"].runner.as_deref(), Some(runner));
+            assert_eq!(
+                compiled.workers["@corp/rev"].runner.as_deref(),
+                Some(runner)
+            );
+            assert_eq!(
+                compiled.workers["dev"].spawnable_by,
+                Some(vec!["corp/helper".to_owned()])
+            );
+            let automation = &compiled.automations["own"];
+            assert_eq!(automation.runner.as_deref(), Some(runner));
+            assert_eq!(
+                automation.target,
+                AutomationTarget::Worker {
+                    worker: canonicalize_component_key(worker)
+                }
+            );
+            let scorer = &compiled.scorers["own"];
+            assert_eq!(scorer.runner.as_deref(), Some(runner));
+            assert_eq!(
+                scorer.target,
+                ScorerTarget::Workers {
+                    workers: vec![worker.to_owned()]
+                }
+            );
+        };
+        let (portable, compiled) = bundle.clone().compile_for_execution().unwrap();
+        expect(&compiled, "corp/ci", "corp/rev");
+        assert!(
+            portable.imported_sources["corp"]
+                .files
+                .contains_key("runners/ci.yaml")
+        );
+
+        // Without the local extensions, the shared files themselves are materialized.
+        let mut standalone = bundle.clone();
+        standalone.files.retain(|path, _| {
+            !path.ends_with("own/automation.md") && !path.ends_with("own/scorer.md")
+        });
+        let compiled = compile_open_factory(&standalone).unwrap();
+        assert_eq!(
+            compiled.automations["@corp/nightly"].runner.as_deref(),
+            Some("corp/ci")
+        );
+        assert_eq!(
+            compiled.scorers["@corp/quality"].runner.as_deref(),
+            Some("corp/ci")
+        );
+
+        // As with shared settings and blueprints, a component of the consumer takes precedence.
+        let local = bundle.with_file("runners/ci.yaml", runner).with_file(
+            "workers/rev/worker.md",
+            "---\nworkerRole: review\n---\nMine.\n",
+        );
+        expect(&compile_open_factory(&local).unwrap(), "ci", "rev");
+    }
+
+    #[test]
+    fn extending_a_shared_component_keeps_it_available_to_the_others() {
+        let runner = "platform: {os: linux, linux: {dockerImage: debian}}\n";
+        let shared = OpenFactoryBundle::new()
+            .with_file("runners/ci.yaml", runner)
+            .with_file(
+                "workers/rev/worker.md",
+                "---\nrunner: ci\nspawnableBy: [helper]\n---\nReview.\n",
+            )
+            .with_file("workers/helper/worker.md", "---\n---\nHelp.\n")
+            .with_file(
+                "workers/bare/worker.md",
+                "---\nworkerRole: foreman\n---\nLead.\n",
+            )
+            .with_file(
+                "automations/nightly/automation.md",
+                "---\nworker: rev\ntriggers: [{provider: github, event: push}]\n---\nRun.\n",
+            )
+            .with_file(
+                "automations/lead/automation.md",
+                "---\nworker: bare\ntriggers: [{provider: github, event: tag}]\n---\nRun.\n",
+            );
+        let import = |automations: &str| {
+            minimal_bundle()
+                .with_file(
+                    "imports/corp.yaml",
+                    format!("source: acme/shared\nworkers: {{include: [\"*\"], exclude: [bare]}}\nrunners: {{include: [\"*\"]}}\nautomations: {{include: [{automations}]}}\n"),
+                )
+                .with_imported_source("corp", shared.clone())
+        };
+        let plain = compile_open_factory(&import("nightly")).unwrap();
+        assert!(plain.workers.contains_key("@corp/rev"));
+
+        // Local extensions of the worker, of the worker that may start it, and of its runner.
+        let extended = import("nightly")
+            .with_file("workers/dev/worker.md", "---\nextends: corp/rev\n---\n")
+            .with_file("workers/aid/worker.md", "---\nextends: corp/helper\n---\n")
+            .with_file("runners/own.yaml", "extends: corp/ci\n");
+        let compiled = compile_open_factory(&extended).unwrap();
+        assert_eq!(
+            compiled.automations["@corp/nightly"],
+            plain.automations["@corp/nightly"]
+        );
+        for name in ["@corp/rev", "@corp/helper"] {
+            assert_eq!(compiled.workers[name], plain.workers[name]);
+        }
+        assert!(compiled.runners.contains_key("@corp/ci"));
+
+        // A name that the local component replaces must not bring the base back. Here that
+        // base would be a second foreman.
+        let replaced = import("lead")
+            .with_file(
+                "imports/corp.yaml",
+                "source: acme/shared\nworkers: {include: [bare]}\nautomations: {include: [lead]}\n",
+            )
+            .with_file(
+                "workers/foreman/worker.md",
+                "---\nextends: corp/bare\n---\n",
+            )
+            .with_file(
+                "automations/own/automation.md",
+                "---\nextends: corp/lead\nworker: foreman\n---\n",
+            );
+        let compiled = compile_open_factory(&replaced).unwrap();
+        assert!(!compiled.workers.contains_key("@corp/bare"));
+    }
+
+    #[test]
+    fn layered_settings_diamonds_are_read_once_and_keep_their_precedence() {
+        let factory = |extends: &str| {
+            minimal_bundle()
+                .with_file(
+                    "factory.yaml",
+                    format!("schemaVersion: \"0.2.0\"\nname: Diamond\nrepositories: [{{owner: acme, name: app}}]\nextends: {extends}\nworkerDefaults: {{model: sample}}\n"),
+                )
+                .with_file("imports/corp.yaml", "source: acme/shared\n")
+        };
+        // Every path through the layers would be 3^15 blocks.
+        let mut layers = OpenFactoryBundle::new();
+        for layer in 0..MAX_EXTENDS_DEPTH {
+            for i in 0..3 {
+                let parents = if layer + 1 < MAX_EXTENDS_DEPTH {
+                    let next = layer + 1;
+                    format!("extends: [s{next}-0, s{next}-1, s{next}-2]\n")
+                } else {
+                    String::new()
+                };
+                layers = layers.with_file(
+                    format!("settings/s{layer}-{i}.yaml"),
+                    format!("{parents}secrets: [KEY_{layer}_{i}]\n"),
+                );
+            }
+        }
+        let deepest = factory("corp/s0-0").with_imported_source("corp", layers.clone());
+        let compiled = compile_open_factory(&deepest).unwrap();
+        assert_eq!(compiled.effective_secrets, ["KEY_0_0"]);
+
+        // The limit also holds on a path that reaches an already finished subtree.
+        for extends in ["corp/top", "[corp/s0-0, corp/top]", "[corp/top, corp/s0-0]"] {
+            let deeper = factory(extends).with_imported_source(
+                "corp",
+                layers
+                    .clone()
+                    .with_file("settings/top.yaml", "extends: s0-0\n"),
+            );
+            let message = compile_open_factory(&deeper).unwrap_err().message;
+            assert!(message.contains("exceeds maximum depth 16"), "{message}");
+        }
+
+        // `right` applies `base` again after `left`, so the base value wins there.
+        let diamond = OpenFactoryBundle::new()
+            .with_file("settings/base.yaml", "secrets: [BASE]\nintegrations: []\n")
+            .with_file("settings/left.yaml", "extends: base\nsecrets: [LEFT]\nmcpServers: {docs: {url: \"https://left.example\"}}\n")
+            .with_file("settings/right.yaml", "extends: base\n")
+            .with_file("settings/both.yaml", "extends: [left, right]\n");
+        for (extends, secret) in [
+            ("corp/both", "BASE"),
+            ("[corp/left, corp/right]", "BASE"),
+            ("[corp/right, corp/left]", "LEFT"),
+        ] {
+            let bundle = factory(extends).with_imported_source("corp", diamond.clone());
+            let compiled = compile_open_factory(&bundle).unwrap();
+            assert_eq!(compiled.effective_secrets, [secret], "{extends}");
+            assert!(compiled.effective_mcp_servers.contains_key("docs"));
+        }
+    }
+
+    #[test]
+    fn repeated_shared_stages_are_rejected_before_their_scopes_expand() {
+        // Each level extends the next one eight times. Full expansion would be 8^8 scopes.
+        let levels = |stages: usize, name: &dyn Fn(usize, usize) -> String| {
+            let mut shared = OpenFactoryBundle::new();
+            for level in 0..MAX_BLUEPRINT_SCOPE_DEPTH {
+                let mut blueprint = format!(
+                    "worker: w{level}\nstart: {{to: {}}}\nstages:\n",
+                    name(level, 0)
+                );
+                for i in 0..stages {
+                    let body = if level + 1 < MAX_BLUEPRINT_SCOPE_DEPTH {
+                        format!("extends: b{}", level + 1)
+                    } else {
+                        format!("worker: w{level}, prompt: Work")
+                    };
+                    blueprint.push_str(&format!("  {}: {{{body}, to: end}}\n", name(level, i)));
+                }
+                shared = shared.with_file(format!("blueprints/b{level}.yaml"), blueprint);
+            }
+            let mut bundle = minimal_bundle()
+                .with_file(
+                    "factory.yaml",
+                    format!(
+                        "{}blueprint:\n  worker: foreman\n  start: {{to: top}}\n  stages:\n    top: {{extends: corp/b0, to: end}}\n",
+                        minimal_factory_yaml()
+                    ),
+                )
+                .with_file("imports/corp.yaml", "source: acme/shared\n")
+                .with_imported_source("corp", shared);
+            for level in 0..MAX_BLUEPRINT_SCOPE_DEPTH {
+                bundle = bundle.with_file(
+                    format!("workers/w{level}/worker.md"),
+                    "---\nworkerRole: custom\n---\nWork.\n",
+                );
+            }
+            bundle
+        };
+        let wide = levels(8, &|level, i| format!("s{level}-{i}"));
+        let message = compile_open_factory(&wide).unwrap_err().message;
+        assert!(
+            message.contains("@corp/blueprints/b7.stages.s7-0: duplicate stage name 's7-0'"),
+            "{message}"
+        );
+
+        let nested = levels(1, &|level, _| format!("s{level}"));
+        let blueprint = compile_open_factory(&nested).unwrap().blueprint.unwrap();
+        assert_eq!(blueprint.max_scope_depth, MAX_BLUEPRINT_SCOPE_DEPTH);
+        assert_eq!(
+            blueprint.all_stage_names,
+            BTreeSet::from(
+                ["top", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"].map(String::from)
+            )
+        );
+    }
+
+    #[test]
+    fn copies_of_shared_content_count_toward_the_compiled_size() {
+        const MIB: usize = 1024 * 1024;
+        let big = "x".repeat(MIB);
+        let many = |bundle: OpenFactoryBundle, dir: &str, file: &str, text: &str| {
+            (0..70).fold(bundle, |b, i| {
+                b.with_file(
+                    format!("{dir}/c{i}/{file}"),
+                    text.replace("{i}", &i.to_string()),
+                )
+            })
+        };
+        let worker = "---\nworkerRole: custom\n---\nWork.\n";
+        let push = "triggers: [{provider: github, event: push}]";
+        let with_blueprint = |prompt: &str| {
+            let stages: String = (0..200)
+                .map(|i| {
+                    format!("    s{i}: {{worker: foreman, prompt: {{file: brief.md}}, to: end}}\n")
+                })
+                .collect();
+            minimal_bundle()
+                .with_file(
+                    "factory.yaml",
+                    format!(
+                        "{}blueprint:\n  worker: foreman\n  start: {{to: s0}}\n  stages:\n{stages}",
+                        minimal_factory_yaml()
+                    ),
+                )
+                .with_file("brief.md", prompt)
+        };
+        let shared = |select: &str, path: &str, frontmatter: &str| {
+            minimal_bundle()
+                .with_file(
+                    "imports/corp.yaml",
+                    format!("source: acme/shared\n{select}: {{include: [base]}}\n"),
+                )
+                .with_imported_source(
+                    "corp",
+                    OpenFactoryBundle::new()
+                        .with_file(path, format!("---\n{frontmatter}\n---\n{big}\n")),
+                )
+        };
+        let scorer = "name: Base\nscopeMode: task\nlabels: [{value: pass, score: 1.0}, {value: fail, score: 0.0}]\npassingScore: 0.5";
+        let secret = "K".repeat(MIB);
+        for (ctx, bundle) in [
+            ("factory.yaml.blueprint.stages.s", with_blueprint(&big)),
+            (
+                "workers/c",
+                many(
+                    minimal_bundle().with_file("skills/big/SKILL.md", format!("---\n---\n{big}")),
+                    "workers",
+                    "worker.md",
+                    worker,
+                ),
+            ),
+            (
+                "workers/c",
+                many(
+                    shared("workers", "workers/base/worker.md", "workerRole: custom"),
+                    "workers",
+                    "worker.md",
+                    "---\nextends: corp/base\n---\n",
+                ),
+            ),
+            (
+                "automations/c",
+                many(
+                    shared("automations", "automations/base/automation.md", push),
+                    "automations",
+                    "automation.md",
+                    "---\nextends: corp/base\n---\n",
+                ),
+            ),
+            (
+                "automations/c",
+                many(
+                    minimal_bundle().with_file(
+                        "workers/foreman/worker.md",
+                        format!("---\nworkerRole: foreman\nsecrets: [{secret}]\n---\nLead.\n"),
+                    ),
+                    "automations",
+                    "automation.md",
+                    &format!("---\n{push}\n---\nRun.\n"),
+                ),
+            ),
+            (
+                "scorers/c",
+                many(
+                    shared("scorers", "scorers/base/scorer.md", scorer),
+                    "scorers",
+                    "scorer.md",
+                    "---\nextends: corp/base\nname: S{i}\n---\n",
+                ),
+            ),
+        ] {
+            let message = compile_open_factory(&bundle).unwrap_err().message;
+            assert!(message.starts_with(ctx), "{message}");
+            assert!(
+                message.contains("compiled factory content exceeds maximum of 67108864 bytes"),
+                "{message}"
+            );
+        }
+
+        let small = compile_open_factory(&with_blueprint("Do the work.")).unwrap();
+        assert_eq!(small.blueprint.unwrap().all_stage_names.len(), 200);
+    }
+
+    #[test]
+    fn yaml_aliases_cannot_multiply_long_text() {
+        let document = |len: usize, uses: usize| {
+            let text = "x".repeat(len);
+            format!("a: &a {text}\nb: [{}]\n", vec!["*a"; uses].join(", "))
+        };
+        let message = parse_yaml_mapping_strict(&document(10_000, 200))
+            .unwrap_err()
+            .message;
+        assert!(message.contains("add more than 1048576 bytes"), "{message}");
+        let map = parse_yaml_mapping_strict(&document(10_000, 100)).unwrap();
+        assert_eq!(map["b"].as_array().unwrap().len(), 100);
     }
 
     #[test]
@@ -10806,6 +11676,33 @@ blueprint:
         let compiled = compile_open_factory(&b_direct_ref).unwrap();
         assert!(compiled.workers.contains_key("@corp/allowed"));
         assert!(compiled.skills.contains_key("crash-v1"));
+    }
+
+    #[test]
+    fn many_components_on_one_shared_base_compile_quickly() {
+        let mut shared = OpenFactoryBundle::new();
+        for i in 0..300 {
+            shared = shared.with_file(
+                format!("runners/r{i}.yaml"),
+                "platform: {os: linux, linux: {dockerImage: ubuntu}}\n",
+            );
+        }
+        let patterns = (0..5000).map(|i| format!("  - \"r*x{i}\"\n"));
+        let import = format!(
+            "source: acme/shared\nrunners:\n  include:\n  - r0\n{}",
+            patterns.collect::<String>()
+        );
+        let mut bundle = minimal_bundle()
+            .with_file("imports/corp.yaml", import)
+            .with_imported_source("corp", shared);
+        for i in 0..100 {
+            bundle = bundle.with_file(format!("runners/l{i}.yaml"), "extends: corp/r0\n");
+        }
+        let started = std::time::Instant::now();
+        let compiled = compile_open_factory(&bundle).unwrap();
+        assert!(compiled.runners.contains_key("l99"));
+        // Matching the patterns for each runner takes about half a minute.
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
     }
 
     #[test]

@@ -8,7 +8,7 @@ use cobordum_domain::bearer_token::{
     BearerTokenKind, encode_unbiased_secret_from_entropy, format_bearer_token, hash_token_sha256,
     parse_bearer_token,
 };
-use cobordum_domain::error::{DomainError, DomainResult};
+use cobordum_domain::error::{DomainError, DomainResult, ErrorCode};
 use cobordum_domain::identity::{
     Actor, OrgApiKey, OrgInvitation, OrgMembership, Organization, PersonalAccessToken, Project,
     User, normalize_email, resource_name, validate_password_policy,
@@ -32,7 +32,7 @@ mod deletion;
 mod invitations;
 mod membership;
 mod oauth;
-pub use authentication::OAuthScope;
+pub use authentication::{CredentialRef, OAuthScope};
 pub use creation::OrganizationSetup;
 pub(crate) use membership::current_project_grant;
 pub use membership::{CurrentMembership, MemberAssistant};
@@ -208,21 +208,16 @@ impl AuthOrgService {
             serde_json::to_value(&project).map_err(|e| DomainError::internal(e.to_string()))?;
         rec.updated_at = now;
         tx.replace(&prior, &rec).await?;
-        tx.commit().await?;
-        let _ = self
-            .audit
-            .record(
-                Some(org_id),
-                Some(project_id),
-                Some(ctx.principal_id),
-                AuditCategory::Rbac,
-                "project.renamed",
-                Some(project_id.encode()),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({"name": project.name}),
-            )
-            .await;
+        let entry = self.audit.succeeded(
+            Some(org_id),
+            Some(project_id),
+            Some(ctx.principal_id),
+            AuditCategory::Rbac,
+            "project.renamed",
+            Some(project_id.encode()),
+            serde_json::json!({"name": project.name}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(project)
     }
 
@@ -339,21 +334,16 @@ impl AuthOrgService {
             deleted_at: None,
         })
         .await?;
-        tx.commit().await?;
-        let _ = self
-            .audit
-            .record(
-                Some(org_id),
-                None,
-                Some(ctx.principal_id),
-                AuditCategory::Auth,
-                "auth.org_api_key_created",
-                Some(key_id.encode()),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({"name": key.name, "role": role}),
-            )
-            .await;
+        let entry = self.audit.succeeded(
+            Some(org_id),
+            None,
+            Some(ctx.principal_id),
+            AuditCategory::Auth,
+            "auth.org_api_key_created",
+            Some(key_id.encode()),
+            serde_json::json!({"name": key.name, "role": role}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok((key, raw_token))
     }
 
@@ -411,7 +401,16 @@ impl AuthOrgService {
             serde_json::to_value(&key).map_err(|e| DomainError::internal(e.to_string()))?;
         rec.updated_at = now;
         tx.replace(&prior, &rec).await?;
-        tx.commit().await?;
+        let entry = self.audit.succeeded(
+            Some(org_id),
+            None,
+            Some(ctx.principal_id),
+            AuditCategory::Auth,
+            "auth.org_api_key_updated",
+            Some(key_id.encode()),
+            serde_json::json!({"name": key.name, "role": key.role}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(key)
     }
 
@@ -474,21 +473,16 @@ impl AuthOrgService {
             tx.remove(&mirror, now).await?;
         }
         tx.remove(&rec, now).await?;
-        tx.commit().await?;
-        let _ = self
-            .audit
-            .record(
-                Some(org_id),
-                None,
-                Some(ctx.principal_id),
-                AuditCategory::Auth,
-                "auth.org_api_key_revoked",
-                Some(key_id.encode()),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({}),
-            )
-            .await;
+        let entry = self.audit.succeeded(
+            Some(org_id),
+            None,
+            Some(ctx.principal_id),
+            AuditCategory::Auth,
+            "auth.org_api_key_revoked",
+            Some(key_id.encode()),
+            serde_json::json!({}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(key)
     }
 
@@ -563,16 +557,15 @@ pub(crate) async fn stage_actor(
     metadata: Option<serde_json::Value>,
 ) -> DomainResult<Actor> {
     let existing = if let Some(ext) = &external_id {
-        let filter = ResourceFilter {
-            org_id: Some(&org_id.encode()),
-            project_id: Some(&project_id.encode()),
-            ..Default::default()
-        };
-        tx.list(KIND_ACTOR, filter).await?.into_iter().find(|row| {
-            row.payload["kind"] == kind
-                && row.payload["provider_tenant_id"].as_str() == tenant_id.as_deref()
-                && row.payload["external_id"].as_str() == Some(ext.as_str())
-        })
+        // The index only narrows the candidates. Compare the full identity.
+        tx.actors_by_external_id(org_id, project_id, ext)
+            .await?
+            .into_iter()
+            .find(|row| {
+                row.payload["kind"] == kind
+                    && row.payload["provider_tenant_id"].as_str() == tenant_id.as_deref()
+                    && row.payload["external_id"].as_str() == Some(ext.as_str())
+            })
     } else {
         None
     };

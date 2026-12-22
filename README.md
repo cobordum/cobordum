@@ -107,7 +107,7 @@ tools:
 - **Multiple isolated installations**: Run independent local (SQLite), staging (Docker Compose), and production (Kubernetes) servers and switch CLI targets with environment variables or flags.
 - **Multi-tenant projects**: Separate teams, secrets, model grants, and budgets inside one server using Organizations, Projects, RBAC roles, and scoped Org API Keys.
 - **Multiple concurrent agent instances**: Fan out parallel work using `subagents` with `max_instances` and `max_depth` (see [`examples/agent-multi-instance-triage.yaml`](examples/agent-multi-instance-triage.yaml)).
-- **Remote hosts & sandbox pools**: Connect remote hosts over outbound WebSocket with `cobordum-daemon` (zero inbound ports) or provision ephemeral sandboxes across 14 cloud/container providers (`docker`, `e2b`, `daytona`, `modal`, `unikraft`, `freestyle`, `blaxel`, and more).
+- **Remote hosts & sandbox pools**: Connect remote hosts over outbound WebSocket with `cobordum-daemon` (zero inbound ports) or provision ephemeral sandboxes from Docker or a cloud provider (`docker`, `e2b`, `daytona`, `unikraft`, `blaxel`, and more).
 
 ```sh
 # Target a remote staging or production installation from the CLI

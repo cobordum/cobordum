@@ -163,7 +163,7 @@ SUITE_ID=$(curl -sS -X POST \
         "assertions": [
           {"kind": "tool_invoked", "tool_name": "get_current_time"},
           {"kind": "tool_not_invoked", "tool_name": "run_command"},
-          {"kind": "max_tokens", "max_total_tokens": 4096}
+          {"kind": "max_tokens", "max_total_tokens": 16384}
         ]
       }
     ]
@@ -209,7 +209,7 @@ A learning cycle tests candidate instructions against the same suite as the base
      5. Changes the model binding, MCP server details or any other capability
    - **Candidate Eval**: Runs the exact same `EvalSuite` against the candidate config.
    - **Eval-Gate Promotion Decision**: Compares `candidate_score_pct` against `base_score_pct` and verifies zero contract violations before promoting, rolling back, or converging. In both sandbox modes, a denied tool call disqualifies a candidate even if its answer meets every assertion.
-   - **Lesson Distillation to Memory**: If promoted (`promoted` or `converged_target_reached`) and `policy.lesson_memory_store` is set to an existing memory store in the project, writes the verified rules to `lessons/<cycle_id>/gen-<N>.md` inside that store. The service checks that the store exists before running the baseline and reports write failures.
+   - **Lesson Distillation to Memory**: If promoted (`promoted` or `converged_target_reached`) and `policy.lesson_memory_store` is set to an existing memory store in the project, writes the verified rules to `lessons/<cycle_id>/gen-<N>.md` inside that store. The service checks that the store exists before running the baseline and reports write failures. If an evaluated agent read untrusted content, its lessons could repeat that content. They then stay in the cycle record with `untrusted_lessons: true` and are not written to the store, because agents trust its files. The candidate is still promoted within the cycle. Review its instructions before you use the promoted configuration.
    - **Audit Logging**: Records `learning.generation_completed` in the tamper-evident audit chain.
 
 ### What a completed cycle publishes

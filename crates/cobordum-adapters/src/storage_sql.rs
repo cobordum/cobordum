@@ -18,6 +18,74 @@ macro_rules! pg_json {
     };
 }
 
+// Neither an effective price nor a provider quote, both of which are stored
+// as strings, including an explicit zero. The query and its partial index
+// must use the same expression for the planner to match them. The index has
+// the constant columns (kind, deleted_at) as its key: SQLite would otherwise
+// consider the general index on usage time equally good.
+macro_rules! unpriced_usage {
+    (sqlite) => {
+        "kind='model_usage_record' AND deleted_at IS NULL
+         AND json_type(payload,'$.effective_usd') IS NOT 'text'
+         AND json_type(payload,'$.provider_reported_usd') IS NOT 'text'"
+    };
+    (postgres) => {
+        concat!(
+            "kind='model_usage_record' AND deleted_at IS NULL AND json_typeof(",
+            pg_json!("->'effective_usd'"),
+            ") IS DISTINCT FROM 'string' AND json_typeof(",
+            pg_json!("->'provider_reported_usd'"),
+            ") IS DISTINCT FROM 'string'"
+        )
+    };
+}
+
+// Two subqueries can each use their own partial index and still read one
+// snapshot. A single aggregate would parse every record.
+macro_rules! usage_counts {
+    ($dialect:ident) => {
+        concat!(
+            "SELECT (SELECT COUNT(*) FROM resources
+                WHERE kind='model_usage_record' AND deleted_at IS NULL AND created_at >= $1),
+             (SELECT COUNT(*) FROM resources WHERE ",
+            unpriced_usage!($dialect),
+            ")"
+        )
+    };
+}
+
+// Matches idx_actor_external. Unary plus keeps SQLite from preferring an index
+// on the whole project or on the sort order. The PostgreSQL value must first go through
+// `projected_text`, and equality here never proves that two IDs are equal.
+macro_rules! actor_lookup {
+    (sqlite) => {
+        "SELECT * FROM resources WHERE kind='actor' AND deleted_at IS NULL
+         AND +org_id=$1 AND project_id=$2 AND json_extract(payload, '$.external_id')=$3
+         ORDER BY +id"
+    };
+    (postgres) => {
+        concat!(
+            "SELECT * FROM resources WHERE kind='actor' AND deleted_at IS NULL
+             AND org_id=$1 AND project_id=$2 AND left(",
+            pg_json!("->>'external_id'"),
+            ", 128)=left($3, 128) ORDER BY id"
+        )
+    };
+}
+
+// Unary plus keeps SQLite on idx_resources_live_name instead of an index over
+// every row in that state.
+macro_rules! list_by_name {
+    (sqlite) => {
+        "SELECT * FROM resources WHERE kind=$1 AND name=$2 AND +state=$3
+         AND deleted_at IS NULL ORDER BY created_at, id"
+    };
+    (postgres) => {
+        "SELECT * FROM resources WHERE kind=$1 AND name=$2 AND state=$3
+         AND deleted_at IS NULL ORDER BY created_at, id"
+    };
+}
+
 mod access;
 mod audit;
 mod backlog;
@@ -26,6 +94,8 @@ mod catalog;
 mod factory_runs;
 mod memory;
 mod owned;
+mod retention;
+mod selection;
 mod timeline;
 mod transactions;
 
@@ -41,15 +111,21 @@ use cobordum_domain::memory::content_digest;
 use cobordum_domain::public_id::PublicId;
 use cobordum_ports::storage::{
     AgentEventStorePort, BlobStorePort, ClusterHealthPort, ModelUsageCounts, PendingInputs,
-    ResourceCursor, ResourceStorePort, ResourceWritePort, RuntimeLeaseStatus, StoredResource,
+    ResourceCursor, ResourceFilter, ResourceStorePort, ResourceWritePort, RuntimeLeaseStatus,
+    StoredResource,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::{PgPool, Row, SqlitePool};
+use sqlx::{AssertSqlSafe, PgPool, Row, SqlitePool};
 use std::str::FromStr;
 use std::time::Duration as StdDuration;
 use tokio::sync::Mutex;
 use uuid::Uuid;
+
+// Every stored timestamp has the same width and sorts after ''.
+const USAGE_SINCE: &str = "SELECT * FROM resources
+    WHERE kind='model_usage_record' AND org_id=$1 AND deleted_at IS NULL
+      AND created_at >= $2 ORDER BY created_at, id";
 
 #[derive(Debug, Clone)]
 pub enum SqlBackend {
@@ -103,6 +179,13 @@ fn normalize_sqlite_url(database_url: &str) -> String {
     } else {
         database_url.to_owned()
     }
+}
+
+/// The name in a `CREATE ... IF NOT EXISTS name` statement of the schema.
+fn created_object(sql: &str) -> DomainResult<&str> {
+    sql.split_once(" IF NOT EXISTS ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .ok_or_else(|| DomainError::internal("schema statement without a name"))
 }
 
 impl UnifiedSqlStore {
@@ -191,6 +274,36 @@ impl UnifiedSqlStore {
         }
     }
 
+    async fn read_selection(
+        &self,
+        kind: &str,
+        filter: ResourceFilter<'_>,
+        include_deleted: bool,
+        order: &'static str,
+    ) -> DomainResult<Vec<StoredResource>> {
+        let dialect = (&self.backend).into();
+        let (sql, values) = selection::select(dialect, kind, filter, include_deleted, order);
+        macro_rules! read {
+            ($pool:expr) => {{
+                let mut query = sqlx::query(AssertSqlSafe(sql));
+                for value in values {
+                    query = query.bind(value);
+                }
+                query
+                    .fetch_all($pool)
+                    .await
+                    .map_err(db_error)?
+                    .iter()
+                    .map(row_to_resource)
+                    .collect()
+            }};
+        }
+        match &self.backend {
+            SqlBackend::Sqlite(p) => read!(p),
+            SqlBackend::Postgres(p) => read!(p),
+        }
+    }
+
     /// Explicit upgrades check every event for missing stream positions.
     pub async fn migrate(&self) -> DomainResult<()> {
         self.migrate_schema(true).await
@@ -223,6 +336,11 @@ impl UnifiedSqlStore {
                 "CREATE INDEX IF NOT EXISTS idx_agent_input_order
                     ON resources(parent_id, CAST(json_extract(payload, '$.backlog_order') AS INTEGER))
                     WHERE kind='agent_input' AND deleted_at IS NULL",
+                "CREATE INDEX IF NOT EXISTS idx_actor_external
+                    ON resources(project_id, json_extract(payload, '$.external_id'))
+                    WHERE kind='actor' AND deleted_at IS NULL",
+                concat!("CREATE INDEX IF NOT EXISTS idx_usage_unpriced
+                    ON resources(kind, deleted_at) WHERE ", unpriced_usage!(sqlite)),
                 "CREATE INDEX IF NOT EXISTS idx_resources_name ON resources(kind, org_id, project_id, name)",
                 "CREATE TABLE IF NOT EXISTS agent_events (
                     agent_id TEXT NOT NULL,
@@ -311,6 +429,13 @@ impl UnifiedSqlStore {
                 concat!("CREATE INDEX IF NOT EXISTS idx_agent_input_order
                     ON resources(parent_id, ((", pg_json!("->>'backlog_order'"), ")::bigint))
                     WHERE kind='agent_input' AND deleted_at IS NULL"),
+                // A btree entry has a size limit. New IDs are shorter than
+                // the prefix, but a legacy one must not block the upgrade.
+                concat!("CREATE INDEX IF NOT EXISTS idx_actor_external
+                    ON resources(project_id, left(", pg_json!("->>'external_id'"), ", 128))
+                    WHERE kind='actor' AND deleted_at IS NULL"),
+                concat!("CREATE INDEX IF NOT EXISTS idx_usage_unpriced
+                    ON resources(kind, deleted_at) WHERE ", unpriced_usage!(postgres)),
                 "CREATE INDEX IF NOT EXISTS idx_resources_name ON resources(kind, org_id, project_id, name)",
                 "CREATE TABLE IF NOT EXISTS agent_events (
                     agent_id TEXT NOT NULL,
@@ -395,6 +520,17 @@ impl UnifiedSqlStore {
         const FACTORY_PAGE_INDEX: &str = "CREATE INDEX IF NOT EXISTS idx_factory_run_page
             ON resources(org_id, project_id, created_at, id)
             WHERE kind = 'open_factory_run' AND deleted_at IS NULL";
+        const LIVE_NAME_INDEX: &str = "CREATE INDEX IF NOT EXISTS idx_resources_live_name
+            ON resources(kind, name) WHERE deleted_at IS NULL";
+        const USAGE_ORG_INDEX: &str = "CREATE INDEX IF NOT EXISTS idx_usage_org_time
+            ON resources(org_id, created_at, id)
+            WHERE kind='model_usage_record' AND deleted_at IS NULL";
+        // SQLite only considers the installation-wide range with kind first.
+        const USAGE_TIME_INDEX: &str = "CREATE INDEX IF NOT EXISTS idx_usage_time
+            ON resources(kind, created_at)
+            WHERE kind='model_usage_record' AND deleted_at IS NULL";
+        const CHECKPOINT_INDEX: &str = "CREATE INDEX IF NOT EXISTS idx_agent_context_checkpoint
+            ON agent_events(agent_id, sequence) WHERE event_kind='context_checkpoint'";
         const STREAM_TABLE: &str = "CREATE TABLE IF NOT EXISTS agent_event_stream (
             root_agent_id TEXT NOT NULL,
             tree_position BIGINT NOT NULL,
@@ -417,6 +553,10 @@ impl UnifiedSqlStore {
             PENDING_INPUT_INDEX,
             EXPIRED_INPUT_INDEX,
             FACTORY_PAGE_INDEX,
+            LIVE_NAME_INDEX,
+            USAGE_ORG_INDEX,
+            USAGE_TIME_INDEX,
+            CHECKPOINT_INDEX,
             STREAM_TABLE,
         ]) {
             match &mut tx {
@@ -424,7 +564,21 @@ impl UnifiedSqlStore {
                     sqlx::query(sql).execute(&mut **t).await.map_err(db_error)?;
                 }
                 WriteTx::Postgres(t) => {
-                    sqlx::query(sql).execute(&mut **t).await.map_err(db_error)?;
+                    // Even for an existing index, IF NOT EXISTS locks out all
+                    // writers of the table. A starting replica could then
+                    // deadlock with a running turn.
+                    let exists: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_class c
+                            JOIN pg_namespace n ON n.oid = c.relnamespace
+                            WHERE c.relname = $1 AND n.nspname = current_schema())",
+                    )
+                    .bind(created_object(sql)?)
+                    .fetch_one(&mut **t)
+                    .await
+                    .map_err(db_error)?;
+                    if !exists {
+                        sqlx::query(sql).execute(&mut **t).await.map_err(db_error)?;
+                    }
                 }
             }
         }
@@ -445,6 +599,14 @@ fn parse_dt_strict(s: &str, field: &str) -> DomainResult<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .map(|d| d.with_timezone(&Utc))
         .map_err(|e| DomainError::internal(format!("corrupt {field} timestamp '{s}': {e}")))
+}
+
+/// The string `pg_json!` yields for a stored value. The replacement also hits
+/// an ordinary backslash followed by `u0000`, so apply it to the encoded form.
+fn projected_text(value: &str) -> DomainResult<String> {
+    serde_json::to_string(value)
+        .and_then(|json| serde_json::from_str(&json.replace("\\u0000", "\\ufffd")))
+        .map_err(|e| DomainError::internal(e.to_string()))
 }
 
 /// A malformed timestamp is not a new update. Substituting wall time
@@ -556,7 +718,7 @@ impl ResourceStorePort for UnifiedSqlStore {
                 .bind(&deleted)
                 .execute(p)
                 .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
+                .map_err(db_error)?;
             }
             SqlBackend::Postgres(p) => {
                 sqlx::query(
@@ -585,7 +747,7 @@ impl ResourceStorePort for UnifiedSqlStore {
                 .bind(&deleted)
                 .execute(p)
                 .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
+                .map_err(db_error)?;
             }
         }
         Ok(())
@@ -694,7 +856,7 @@ impl ResourceStorePort for UnifiedSqlStore {
                 .bind(id)
                 .fetch_optional(p)
                 .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
+                .map_err(db_error)?;
                 row.as_ref().map(row_to_resource).transpose()
             }
             SqlBackend::Postgres(p) => {
@@ -706,7 +868,7 @@ impl ResourceStorePort for UnifiedSqlStore {
                 .bind(id)
                 .fetch_optional(p)
                 .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
+                .map_err(db_error)?;
                 row.as_ref().map(row_to_resource).transpose()
             }
         }
@@ -736,35 +898,19 @@ impl ResourceStorePort for UnifiedSqlStore {
     }
 
     async fn model_usage_counts(&self, since: DateTime<Utc>) -> DomainResult<ModelUsageCounts> {
-        // Keep decimal values as strings, including explicit zero. This uses
-        // the same provider fallback as the application's usage ledger.
         let since = fmt_ts(since);
         let (recent, unpriced): (i64, i64) = match &self.backend {
             SqlBackend::Sqlite(p) => {
-                sqlx::query_as(
-                    "SELECT COUNT(*) FILTER (WHERE created_at >= $1),
-                        COUNT(*) FILTER (WHERE json_type(payload,'$.effective_usd') IS NOT 'text'
-                           AND json_type(payload,'$.provider_reported_usd') IS NOT 'text')
-                 FROM resources WHERE kind='model_usage_record' AND deleted_at IS NULL",
-                )
-                .bind(since)
-                .fetch_one(p)
-                .await
+                sqlx::query_as(usage_counts!(sqlite))
+                    .bind(since)
+                    .fetch_one(p)
+                    .await
             }
             SqlBackend::Postgres(p) => {
-                sqlx::query_as(concat!(
-                    "SELECT COUNT(*) FILTER (WHERE created_at >= $1),
-                        COUNT(*) FILTER (WHERE json_typeof(",
-                    pg_json!("->'effective_usd'"),
-                    ") IS DISTINCT FROM 'string'
-                           AND json_typeof(",
-                    pg_json!("->'provider_reported_usd'"),
-                    ") IS DISTINCT FROM 'string')
-                 FROM resources WHERE kind='model_usage_record' AND deleted_at IS NULL",
-                ))
-                .bind(since)
-                .fetch_one(p)
-                .await
+                sqlx::query_as(usage_counts!(postgres))
+                    .bind(since)
+                    .fetch_one(p)
+                    .await
             }
         }
         .map_err(db_error)?;
@@ -782,51 +928,50 @@ impl ResourceStorePort for UnifiedSqlStore {
         parent_id: Option<&str>,
         include_deleted: bool,
     ) -> DomainResult<Vec<StoredResource>> {
-        // Push all tenant/scope filters directly into SQL WHERE clauses (zero cross-tenant full table scans!)
-        match &self.backend {
-            SqlBackend::Sqlite(p) => {
-                let rows = sqlx::query(
-                    "SELECT kind, id, org_id, project_id, parent_id, name, state, payload, created_at, updated_at, deleted_at
-                     FROM resources
-                     WHERE kind = ?1
-                       AND (?2 IS NULL OR org_id = ?2)
-                       AND (?3 IS NULL OR project_id = ?3)
-                       AND (?4 IS NULL OR parent_id = ?4)
-                       AND (?5 = 1 OR deleted_at IS NULL)
-                     ORDER BY created_at ASC",
-                )
-                .bind(kind)
-                .bind(org_id)
-                .bind(project_id)
-                .bind(parent_id)
-                .bind(i32::from(include_deleted))
-                .fetch_all(p)
-                .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
-                rows.iter().map(row_to_resource).collect()
-            }
-            SqlBackend::Postgres(p) => {
-                let rows = sqlx::query(
-                    "SELECT kind, id, org_id, project_id, parent_id, name, state, payload, created_at, updated_at, deleted_at
-                     FROM resources
-                     WHERE kind = $1
-                       AND ($2::TEXT IS NULL OR org_id = $2)
-                       AND ($3::TEXT IS NULL OR project_id = $3)
-                       AND ($4::TEXT IS NULL OR parent_id = $4)
-                       AND ($5 OR deleted_at IS NULL)
-                     ORDER BY created_at ASC",
-                )
-                .bind(kind)
-                .bind(org_id)
-                .bind(project_id)
-                .bind(parent_id)
-                .bind(include_deleted)
-                .fetch_all(p)
-                .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
-                rows.iter().map(row_to_resource).collect()
-            }
+        let filter = ResourceFilter {
+            org_id,
+            project_id,
+            parent_id,
+            ..Default::default()
+        };
+        self.read_selection(kind, filter, include_deleted, "created_at")
+            .await
+    }
+
+    async fn usage_since(
+        &self,
+        org: PublicId,
+        since: Option<DateTime<Utc>>,
+    ) -> DomainResult<Vec<StoredResource>> {
+        macro_rules! read {
+            ($pool:expr) => {
+                sqlx::query(USAGE_SINCE)
+                    .bind(org.encode())
+                    .bind(since.map(fmt_ts).unwrap_or_default())
+                    .fetch_all($pool)
+                    .await
+                    .map_err(db_error)?
+                    .iter()
+                    .map(row_to_resource)
+                    .collect()
+            };
         }
+        match &self.backend {
+            SqlBackend::Sqlite(p) => read!(p),
+            SqlBackend::Postgres(p) => read!(p),
+        }
+    }
+
+    async fn purge_execution_handoffs(
+        &self,
+        cutoff: DateTime<Utc>,
+        limit: u32,
+    ) -> DomainResult<u64> {
+        retention::execution_handoffs(&self.backend, cutoff, limit).await
+    }
+
+    async fn purge_process_reports(&self, cutoff: DateTime<Utc>, limit: u32) -> DomainResult<u64> {
+        retention::process_reports(&self.backend, cutoff, limit).await
     }
 
     async fn pending_controls(
@@ -931,7 +1076,7 @@ impl ResourceStorePort for UnifiedSqlStore {
             .bind(id)
             .execute(p)
             .await
-            .map_err(|e| DomainError::internal(e.to_string()))?
+            .map_err(db_error)?
             .rows_affected(),
             SqlBackend::Postgres(p) => sqlx::query(
                 "UPDATE resources SET deleted_at = $1, updated_at = $1 WHERE kind = $2 AND id = $3 AND deleted_at IS NULL",
@@ -941,7 +1086,7 @@ impl ResourceStorePort for UnifiedSqlStore {
             .bind(id)
             .execute(p)
             .await
-            .map_err(|e| DomainError::internal(e.to_string()))?
+            .map_err(db_error)?
             .rows_affected(),
         };
         Ok(affected > 0)
@@ -969,7 +1114,7 @@ impl ResourceStorePort for UnifiedSqlStore {
                     .bind(id)
                     .execute(p)
                     .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?
+                    .map_err(db_error)?
                     .rows_affected()
             }
             SqlBackend::Postgres(p) => {
@@ -978,7 +1123,7 @@ impl ResourceStorePort for UnifiedSqlStore {
                     .bind(id)
                     .execute(p)
                     .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?
+                    .map_err(db_error)?
                     .rows_affected()
             }
         };
@@ -992,49 +1137,41 @@ impl ResourceStorePort for UnifiedSqlStore {
         project_id: Option<&str>,
         name: &str,
     ) -> DomainResult<Option<StoredResource>> {
+        let filter = ResourceFilter {
+            org_id,
+            project_id,
+            name: Some(name),
+            ..Default::default()
+        };
+        let rows = self
+            .read_selection(kind, filter, false, "created_at LIMIT 1")
+            .await?;
+        Ok(rows.into_iter().next())
+    }
+
+    async fn list_by_name(
+        &self,
+        kind: &str,
+        name: &str,
+        state: &str,
+    ) -> DomainResult<Vec<StoredResource>> {
+        macro_rules! read {
+            ($pool:expr, $sql:expr) => {
+                sqlx::query($sql)
+                    .bind(kind)
+                    .bind(name)
+                    .bind(state)
+                    .fetch_all($pool)
+                    .await
+                    .map_err(db_error)?
+                    .iter()
+                    .map(row_to_resource)
+                    .collect()
+            };
+        }
         match &self.backend {
-            SqlBackend::Sqlite(p) => {
-                let row = sqlx::query(
-                    "SELECT kind, id, org_id, project_id, parent_id, name, state, payload, created_at, updated_at, deleted_at
-                     FROM resources
-                     WHERE kind = ?1
-                       AND (?2 IS NULL OR org_id = ?2)
-                       AND (?3 IS NULL OR project_id = ?3)
-                       AND name = ?4
-                       AND deleted_at IS NULL
-                     ORDER BY created_at ASC
-                     LIMIT 1",
-                )
-                .bind(kind)
-                .bind(org_id)
-                .bind(project_id)
-                .bind(name)
-                .fetch_optional(p)
-                .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
-                row.as_ref().map(row_to_resource).transpose()
-            }
-            SqlBackend::Postgres(p) => {
-                let row = sqlx::query(
-                    "SELECT kind, id, org_id, project_id, parent_id, name, state, payload, created_at, updated_at, deleted_at
-                     FROM resources
-                     WHERE kind = $1
-                       AND ($2::TEXT IS NULL OR org_id = $2)
-                       AND ($3::TEXT IS NULL OR project_id = $3)
-                       AND name = $4
-                       AND deleted_at IS NULL
-                     ORDER BY created_at ASC
-                     LIMIT 1",
-                )
-                .bind(kind)
-                .bind(org_id)
-                .bind(project_id)
-                .bind(name)
-                .fetch_optional(p)
-                .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
-                row.as_ref().map(row_to_resource).transpose()
-            }
+            SqlBackend::Sqlite(p) => read!(p, list_by_name!(sqlite)),
+            SqlBackend::Postgres(p) => read!(p, list_by_name!(postgres)),
         }
     }
 
@@ -1210,6 +1347,10 @@ impl AgentEventStorePort for UnifiedSqlStore {
         timeline::events(&self.backend, agent, turn, window).await
     }
 
+    async fn latest_context_checkpoint(&self, agent: PublicId) -> DomainResult<Option<AgentEvent>> {
+        timeline::latest_checkpoint(&self.backend, agent).await
+    }
+
     async fn page_turns(&self, agent: PublicId, window: TurnWindow) -> DomainResult<TurnPage> {
         timeline::turns(&self.backend, agent, window).await
     }
@@ -1230,7 +1371,7 @@ impl AgentEventStorePort for UnifiedSqlStore {
                 .bind(&tid)
                 .fetch_all(p)
                 .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
+                .map_err(db_error)?;
                 rows.into_iter().map(|r| r.get("payload")).collect()
             }
             SqlBackend::Postgres(p) => {
@@ -1241,7 +1382,7 @@ impl AgentEventStorePort for UnifiedSqlStore {
                 .bind(&tid)
                 .fetch_all(p)
                 .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
+                .map_err(db_error)?;
                 rows.into_iter().map(|r| r.get("payload")).collect()
             }
         };
@@ -1262,14 +1403,14 @@ impl AgentEventStorePort for UnifiedSqlStore {
                     .bind(&aid)
                     .fetch_one(p)
                     .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?
+                    .map_err(db_error)?
             }
             SqlBackend::Postgres(p) => {
                 sqlx::query_scalar("SELECT MAX(sequence) FROM agent_events WHERE agent_id = $1")
                     .bind(&aid)
                     .fetch_one(p)
                     .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?
+                    .map_err(db_error)?
             }
         };
         cobordum_domain::events::next_agent_sequence(max_seq.unwrap_or(0))
@@ -1305,7 +1446,7 @@ impl AgentEventStorePort for UnifiedSqlStore {
             .bind(&now_s)
             .execute(p)
             .await
-            .map_err(|e| DomainError::internal(e.to_string()))?
+            .map_err(db_error)?
             .rows_affected(),
             SqlBackend::Postgres(p) => sqlx::query(
                 "INSERT INTO agent_runtime_locks (agent_id, lock_id, worker_id, lease_expires_at, cancel_requested_at)
@@ -1324,7 +1465,7 @@ impl AgentEventStorePort for UnifiedSqlStore {
             .bind(&now_s)
             .execute(p)
             .await
-            .map_err(|e| DomainError::internal(e.to_string()))?
+            .map_err(db_error)?
             .rows_affected(),
         };
         Ok((affected > 0).then_some(lock_id))
@@ -1351,7 +1492,7 @@ impl AgentEventStorePort for UnifiedSqlStore {
             .bind(&now_s)
             .execute(p)
             .await
-            .map_err(|e| DomainError::internal(e.to_string()))?
+            .map_err(db_error)?
             .rows_affected(),
             SqlBackend::Postgres(p) => sqlx::query(
                 "UPDATE agent_runtime_locks SET lease_expires_at = $1 WHERE agent_id = $2 AND lock_id = $3 AND cancel_requested_at IS NULL AND lease_expires_at >= $4",
@@ -1362,7 +1503,7 @@ impl AgentEventStorePort for UnifiedSqlStore {
             .bind(&now_s)
             .execute(p)
             .await
-            .map_err(|e| DomainError::internal(e.to_string()))?
+            .map_err(db_error)?
             .rows_affected(),
         };
         Ok(affected > 0)
@@ -1378,7 +1519,7 @@ impl AgentEventStorePort for UnifiedSqlStore {
                     .bind(&lid)
                     .execute(p)
                     .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?;
+                    .map_err(db_error)?;
             }
             SqlBackend::Postgres(p) => {
                 sqlx::query("DELETE FROM agent_runtime_locks WHERE agent_id = $1 AND lock_id = $2")
@@ -1386,7 +1527,7 @@ impl AgentEventStorePort for UnifiedSqlStore {
                     .bind(&lid)
                     .execute(p)
                     .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?;
+                    .map_err(db_error)?;
             }
         }
         Ok(())
@@ -1400,7 +1541,7 @@ impl AgentEventStorePort for UnifiedSqlStore {
                     .bind(&now)
                     .execute(p)
                     .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?
+                    .map_err(db_error)?
                     .rows_affected()
             }
             SqlBackend::Postgres(p) => {
@@ -1408,7 +1549,7 @@ impl AgentEventStorePort for UnifiedSqlStore {
                     .bind(&now)
                     .execute(p)
                     .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?
+                    .map_err(db_error)?
                     .rows_affected()
             }
         };
@@ -1516,7 +1657,7 @@ impl BlobStorePort for UnifiedSqlStore {
                 .bind(&now)
                 .execute(p)
                 .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
+                .map_err(db_error)?;
             }
             SqlBackend::Postgres(p) => {
                 sqlx::query(
@@ -1529,7 +1670,7 @@ impl BlobStorePort for UnifiedSqlStore {
                 .bind(&now)
                 .execute(p)
                 .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
+                .map_err(db_error)?;
             }
         }
         Ok(digest)
@@ -1542,7 +1683,7 @@ impl BlobStorePort for UnifiedSqlStore {
                     .bind(key)
                     .fetch_optional(p)
                     .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?;
+                    .map_err(db_error)?;
                 Ok(row.map(|r| {
                     let bytes: Vec<u8> = r.get("content");
                     let digest: String = r.get("digest");
@@ -1554,7 +1695,7 @@ impl BlobStorePort for UnifiedSqlStore {
                     .bind(key)
                     .fetch_optional(p)
                     .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?;
+                    .map_err(db_error)?;
                 Ok(row.map(|r| {
                     let bytes: Vec<u8> = r.get("content");
                     let digest: String = r.get("digest");
@@ -1571,14 +1712,14 @@ impl BlobStorePort for UnifiedSqlStore {
                     .bind(key)
                     .execute(p)
                     .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?;
+                    .map_err(db_error)?;
             }
             SqlBackend::Postgres(p) => {
                 sqlx::query("DELETE FROM blobs WHERE key = $1")
                     .bind(key)
                     .execute(p)
                     .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?;
+                    .map_err(db_error)?;
             }
         }
         Ok(())
@@ -1624,7 +1765,7 @@ impl ClusterHealthPort for UnifiedSqlStore {
                 .bind(&now_s)
                 .execute(p)
                 .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
+                .map_err(db_error)?;
                 Ok(res.rows_affected() > 0)
             }
             SqlBackend::Postgres(p) => {
@@ -1641,7 +1782,7 @@ impl ClusterHealthPort for UnifiedSqlStore {
                 .bind(&now_s)
                 .execute(p)
                 .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
+                .map_err(db_error)?;
                 Ok(res.rows_affected() > 0)
             }
         }
@@ -1867,5 +2008,199 @@ mod tests {
             "sqlite:///tmp/sub/cobordum.db?mode=rwc"
         );
         assert_eq!(normalize_sqlite_url("sqlite::memory:"), "sqlite::memory:");
+    }
+
+    /// Both planners must reach the new indexes with the statements in use.
+    async fn assert_plans(store: &UnifiedSqlStore) {
+        let filter = |org_id, project_id, parent_id, name| ResourceFilter {
+            org_id,
+            project_id,
+            parent_id,
+            name,
+            ..Default::default()
+        };
+        let sqlite = matches!(store.backend, SqlBackend::Sqlite(_));
+        let dialect = (&store.backend).into();
+        let (org, project, some) = (Some("org_1"), Some("proj_1"), Some("x7"));
+        let selected = |filter, order| {
+            let (sql, values) = selection::select(dialect, "actor", filter, false, order);
+            (sql, values.into_iter().map(str::to_owned).collect())
+        };
+        let owned = |values: &[&str]| values.iter().map(|v| (*v).to_owned()).collect();
+        let (counts, actors, named) = if sqlite {
+            (
+                usage_counts!(sqlite),
+                actor_lookup!(sqlite),
+                list_by_name!(sqlite),
+            )
+        } else {
+            (
+                usage_counts!(postgres),
+                actor_lookup!(postgres),
+                list_by_name!(postgres),
+            )
+        };
+        let late = "2099-01-01T00:00:00.000000000Z";
+        type Case = ((String, Vec<String>), &'static [&'static str]);
+        let cases: [Case; 10] = [
+            (
+                selected(filter(None, None, some, None), "created_at"),
+                &["idx_resources_parent (kind=? AND parent_id=?)"],
+            ),
+            (
+                selected(filter(org, project, some, None), "created_at"),
+                &["idx_resources_parent (kind=? AND parent_id=?)"],
+            ),
+            (
+                selected(filter(org, project, some, None), "id"),
+                &["idx_resources_parent (kind=? AND parent_id=?)"],
+            ),
+            (
+                selected(filter(None, None, None, some), "id"),
+                &["idx_resources_live_name (kind=? AND name=?)"],
+            ),
+            (
+                selected(filter(None, None, None, some), "created_at LIMIT 1"),
+                &["idx_resources_live_name (kind=? AND name=?)"],
+            ),
+            (
+                (named.to_owned(), owned(&["actor", "x7", "active"])),
+                &["idx_resources_live_name (kind=? AND name=?)"],
+            ),
+            (
+                (USAGE_SINCE.to_owned(), owned(&["org_1", late])),
+                &["idx_usage_org_time (org_id=? AND created_at>?)"],
+            ),
+            (
+                (counts.to_owned(), owned(&[late])),
+                &[
+                    "idx_usage_time (kind=? AND created_at>?)",
+                    "idx_usage_unpriced (kind=? AND deleted_at=?)",
+                ],
+            ),
+            (
+                (actors.to_owned(), owned(&["org_1", "proj_1", "x7"])),
+                &["idx_actor_external (project_id=? AND <expr>=?)"],
+            ),
+            (
+                (timeline::LATEST_CHECKPOINT.to_owned(), owned(&["agent"])),
+                &["idx_agent_context_checkpoint (agent_id=?)"],
+            ),
+        ];
+        for ((sql, values), expected) in cases {
+            let plan: Vec<String> = match &store.backend {
+                SqlBackend::Sqlite(p) => {
+                    let explain = format!("EXPLAIN QUERY PLAN {sql}");
+                    let mut query = sqlx::query(AssertSqlSafe(explain));
+                    for value in values {
+                        query = query.bind(value);
+                    }
+                    let rows = query.fetch_all(p).await.unwrap();
+                    rows.iter().map(|row| row.get("detail")).collect()
+                }
+                SqlBackend::Postgres(p) => {
+                    let mut tx = p.begin().await.unwrap();
+                    sqlx::query("SET LOCAL enable_seqscan = off")
+                        .execute(&mut *tx)
+                        .await
+                        .unwrap();
+                    let mut query = sqlx::query_scalar(AssertSqlSafe(format!("EXPLAIN {sql}")));
+                    for value in values {
+                        query = query.bind(value);
+                    }
+                    query.fetch_all(&mut *tx).await.unwrap()
+                }
+            };
+            let plan = plan.join("\n");
+            for index in expected {
+                // PostgreSQL does not print the matched columns after the name.
+                let index = if sqlite {
+                    index
+                } else {
+                    index.split(' ').next().unwrap()
+                };
+                assert!(plan.contains(index), "{index} not used by {sql}\n{plan}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_reads_use_their_indexes() {
+        let store = UnifiedSqlStore::connect("sqlite::memory:").await.unwrap();
+        assert_plans(&store).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires COBORDUM_TEST_POSTGRES_URL"]
+    async fn postgres_scoped_reads_use_their_indexes_across_pools() {
+        let base = std::env::var("COBORDUM_TEST_POSTGRES_URL").unwrap();
+        let admin = PgPool::connect(&base).await.unwrap();
+        let schema = format!("plan_test_{}", Uuid::new_v4().simple());
+        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let mut url = url::Url::parse(&base).unwrap();
+        url.query_pairs_mut()
+            .append_pair("options[search_path]", &schema);
+        let store = UnifiedSqlStore::connect(url.as_str()).await.unwrap();
+        let pool = store.pg_pool().unwrap();
+        // Enough rows for the planner to prefer the most selective index.
+        for sql in [
+            "INSERT INTO resources (kind,id,org_id,project_id,parent_id,name,state,payload,created_at,updated_at)
+             SELECT k, k||n, 'org_'||n%5, 'proj_'||n%5, 'x'||n, 'x'||n, 'active',
+                '{\"external_id\":\"x'||n||'\",\"effective_usd\":\"0\"}',
+                '2026-01-01T00:00:00.'||lpad(n::text,9,'0')||'Z', '2026-01-01T00:00:00.000000000Z'
+             FROM generate_series(1,5000) n, unnest(ARRAY['actor','model_usage_record']) k",
+            "INSERT INTO agent_events SELECT 'agent', n, 'turn', 'model_output', '{}', '' FROM generate_series(1,5000) n",
+            "ANALYZE resources",
+            "ANALYZE agent_events",
+        ] {
+            sqlx::query(sql).execute(pool).await.unwrap();
+        }
+        assert_plans(&store).await;
+        // A replica that starts must not wait for a running write, or both
+        // could block each other.
+        let mut writer = pool.begin().await.unwrap();
+        for sql in [
+            "UPDATE resources SET name = name WHERE id = 'actor1'",
+            "INSERT INTO agent_events VALUES ('agent', 5001, 'turn', 'model_output', '{}', '')",
+        ] {
+            sqlx::query(sql).execute(&mut *writer).await.unwrap();
+        }
+        // An event without a stream position makes only `migrate` lock writers out.
+        sqlx::query("INSERT INTO agent_event_stream VALUES ('agent', 1, 'agent', 1)")
+            .execute(pool)
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            StdDuration::from_secs(5),
+            UnifiedSqlStore::connect(url.as_str()),
+        )
+        .await
+        .expect("start waits for a writer")
+        .unwrap();
+        writer.rollback().await.unwrap();
+        // Tables of another schema in the search path belong to someone else.
+        let second = format!("\"{schema}.Second\"");
+        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {second}")))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let mut url = url::Url::parse(&base).unwrap();
+        url.query_pairs_mut()
+            .append_pair("options[search_path]", &format!("{second},{schema}"));
+        let store = UnifiedSqlStore::connect(url.as_str()).await.unwrap();
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM resources")
+            .fetch_one(store.pg_pool().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+        sqlx::query(AssertSqlSafe(format!(
+            "DROP SCHEMA {second}, {schema} CASCADE"
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
     }
 }

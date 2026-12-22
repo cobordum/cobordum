@@ -5,7 +5,70 @@
 use super::*;
 use cobordum_ports::storage::ResourceWritePort;
 
+/// The end of a pause: the input that resumes the agent, and the paused turn,
+/// whose trace is complete now that its tools have results.
+pub(super) struct Continuation {
+    input: AgentInputRecord,
+    paused_turn: PublicId,
+}
+
 impl AgentRuntimeService {
+    /// Call this once the transaction that staged the continuation commits.
+    pub(super) async fn resume(&self, continuation: Continuation) {
+        let Continuation { input, paused_turn } = continuation;
+        let (org, project, agent) = (input.org_id, input.project_id, input.agent_id);
+        self.dispatch_async(input).await;
+        self.export_ended_turn(org, project, agent, paused_turn)
+            .await;
+    }
+
+    /// An export is optional. It has its own transaction, so that its failure
+    /// cannot undo an answer or a cancellation.
+    pub(super) async fn export_ended_turn(
+        &self,
+        org: PublicId,
+        project: PublicId,
+        agent: PublicId,
+        turn: PublicId,
+    ) {
+        let staged = async {
+            let mut tx = self.deps.resources.begin_resource_write().await?;
+            let jobs = self
+                .stage_trace_exports(&mut *tx, org, project, agent, turn)
+                .await?;
+            tx.commit().await?;
+            DomainResult::Ok(jobs)
+        };
+        match staged.await {
+            Ok(jobs) => {
+                for job in jobs {
+                    self.try_start_delivery(job);
+                }
+            }
+            Err(_) => tracing::warn!(turn_id = %turn, "could not stage trace export"),
+        }
+    }
+
+    /// A turn that failed, was canceled or lost its worker has no outcome to
+    /// publish, but its model calls and tools belong in the telemetry too.
+    pub(super) async fn export_unfinished_turn(&self, agent: &AgentRecord) {
+        // An input that was never admitted left no event of this sequence.
+        let opening = self
+            .reverse_event_search(agent.id, |event| {
+                (event.is_opening_event || event.turn_sequence < agent.turn_counter)
+                    .then_some((event.turn_sequence, event.turn_id))
+            })
+            .await;
+        match opening {
+            Ok(Some((sequence, turn))) if sequence == agent.turn_counter => {
+                self.export_ended_turn(agent.org_id, agent.project_id, agent.id, turn)
+                    .await;
+            }
+            Ok(_) => {}
+            Err(_) => tracing::warn!(agent_id = %agent.id, "could not find the failed turn"),
+        }
+    }
+
     /// A steering submission or promotion can close the final pending
     /// control. Pin the response to that exact cancellation, even if the
     /// agent finished publishing its pause after we read the queue.
@@ -13,7 +76,7 @@ impl AgentRuntimeService {
         &self,
         tx: &mut dyn ResourceWritePort,
         events: &[AgentEvent],
-    ) -> DomainResult<Option<AgentInputRecord>> {
+    ) -> DomainResult<Option<Continuation>> {
         let Some(last) = events.last() else {
             return Ok(None);
         };
@@ -44,7 +107,7 @@ impl AgentRuntimeService {
         agent: &AgentRecord,
         turn_id: PublicId,
         completing_tool: Option<PublicId>,
-    ) -> DomainResult<Option<AgentInputRecord>> {
+    ) -> DomainResult<Option<Continuation>> {
         if agent.state != AgentState::Active
             || agent.activity_state != AgentActivityState::WaitingOnInteraction
         {
@@ -117,6 +180,9 @@ impl AgentRuntimeService {
         if saved.id != input.id.encode() {
             return Ok(None);
         }
-        configuration::decode(&saved).map(Some)
+        Ok(Some(Continuation {
+            input: configuration::decode(&saved)?,
+            paused_turn: turn_id,
+        }))
     }
 }

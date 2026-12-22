@@ -945,6 +945,283 @@ async fn runtime_protection_needs_an_inactive_daemon_and_an_observed_running_res
 }
 
 #[tokio::test]
+async fn a_machine_is_recorded_even_if_the_caller_disconnects_during_its_creation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (f, _) = fixture(SandboxIsolationMode::Direct, tmp.path()).await;
+    let provider = MockServer::start().await;
+    let (pool, _) = pool_fixture(&f, &provider, SandboxProviderKind::E2b).await;
+    let delay = Duration::from_millis(500);
+    Mock::given(method("POST"))
+        .and(path("/sandboxes"))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .set_delay(delay)
+                .set_body_json(json!({"sandboxID":"kept"})),
+        )
+        .expect(1)
+        .mount(&provider)
+        .await;
+    let runtime = &f.app.agent_runtime;
+    let (org, project) = (f.agent.org_id, f.agent.project_id);
+    let config = runtime
+        .create_agent_config(
+            &f.ctx,
+            org,
+            project,
+            "instruction: fixture\nmodel: {provider_config: local-ollama, name: mock}\nmachine_sources: [{machine_pool_name: sandbox, initial_num_machines: 1}]",
+            ConfigSourceFormat::Yaml,
+        )
+        .await
+        .unwrap();
+    let launch = runtime.launch_agent(
+        &f.ctx, org, project, config.id, None, None, None, None, false,
+    );
+    let created = async {
+        while !provider
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|request| request.url.path() == "/sandboxes" && request.method == "POST")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        _ = launch => panic!("the launch did not wait for the provider"),
+        () = created => {}
+    }
+    // Shutdown waits for the machine, too.
+    tokio::time::timeout(delay * 10, runtime.wait_for_detached())
+        .await
+        .unwrap();
+    let store = &f.app.deps.resources;
+    let machines = store
+        .list(KIND_MACHINE, None, None, Some(&pool.encode()), false)
+        .await
+        .unwrap();
+    assert_eq!(machines.len(), 1);
+    assert_eq!(machines[0].state.as_deref(), Some("offline"));
+    assert_eq!(machines[0].payload["provider_resource_id"], "kept");
+}
+
+#[tokio::test]
+async fn one_hanging_request_postpones_all_machines_of_its_pool() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (f, _) = fixture(SandboxIsolationMode::Direct, tmp.path()).await;
+    let provider = MockServer::start().await;
+    let (pool, _) = pool_fixture(&f, &provider, SandboxProviderKind::E2b).await;
+    Mock::given(method("POST"))
+        .and(path("/sandboxes"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"sandboxID":"slow"})))
+        .mount(&provider)
+        .await;
+    f.call("create_machine", json!({})).await;
+    provider.reset().await;
+    let store = &f.app.deps.resources;
+    let machine = store
+        .list(KIND_MACHINE, None, None, Some(&pool.encode()), false)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let old = f.app.deps.clock.now() - chrono::Duration::hours(48);
+    for state in ["deleting", "deleting", "offline", "online"] {
+        let mut row = machine.clone();
+        row.id = PublicId::new(IdKind::Machine).encode();
+        row.state = Some(state.to_owned());
+        row.payload["id"] = json!(row.id);
+        row.payload["status"] = json!(state);
+        row.payload["lifecycle"]["ready_at"] = json!(old);
+        row.payload["allocation"]["delete_after_idle_minutes"] = json!(5);
+        store.upsert(row).await.unwrap();
+    }
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(500).set_delay(Duration::from_secs(6)))
+        .expect(1)
+        .mount(&provider)
+        .await;
+    let report = f.app.platform.run_maintenance_cycle().await.unwrap();
+    assert_eq!(report["leader"], true, "{report}");
+    provider.verify().await;
+}
+
+/// A slow but valid status answer, or one machine that cannot be deleted, says
+/// nothing about the rest of its pool.
+#[tokio::test]
+async fn one_bad_machine_does_not_stop_the_cleanup_of_its_pool() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (f, _) = fixture(SandboxIsolationMode::Direct, tmp.path()).await;
+    let provider = MockServer::start().await;
+    let (pool, _) = pool_fixture(&f, &provider, SandboxProviderKind::E2b).await;
+    let protect = json!({"runtime_protection_enabled":true});
+    f.app
+        .platform
+        .write_pool(&f.ctx, f.agent.org_id, Some(pool), &protect)
+        .await
+        .unwrap();
+    Mock::given(method("POST"))
+        .and(path("/sandboxes"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"sandboxID":"first"})))
+        .mount(&provider)
+        .await;
+    f.call("create_machine", json!({})).await;
+    provider.reset().await;
+    let store = &f.app.deps.resources;
+    let pool = pool.encode();
+    let machines = || store.list(KIND_MACHINE, None, None, Some(&pool), false);
+    let machine = machines().await.unwrap().pop().unwrap();
+    let old = f.app.deps.clock.now() - chrono::Duration::hours(1);
+    for (age, name, state) in [
+        (4, "silent", "offline"),
+        (3, "stuck", "deleting"),
+        (2, "stopped", "offline"),
+        (1, "removable", "denied"),
+        (1, "forgotten", "offline"),
+        (0, "retried", "deleting"),
+    ] {
+        let mut row = machine.clone();
+        row.id = PublicId::new(IdKind::Machine).encode();
+        row.created_at = old - chrono::Duration::hours(age);
+        row.updated_at = old;
+        row.state = Some(state.to_owned());
+        row.payload["id"] = json!(row.id);
+        row.payload["status"] = json!(if state == "denied" { "deleting" } else { state });
+        row.payload["provider_resource_id"] = json!(name);
+        row.payload["last_observed_at"] = json!(old);
+        row.payload["updated_at"] = json!(old - chrono::Duration::minutes(age));
+        row.payload["lifecycle"]["delete_failed"] = json!(state == "deleting");
+        store.upsert(row).await.unwrap();
+    }
+    let slow = Duration::from_secs(6);
+    Mock::given(path("/sandboxes/silent"))
+        .respond_with(ResponseTemplate::new(500).set_delay(slow))
+        .mount(&provider)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sandboxes/forgotten"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"state":"running"})))
+        .mount(&provider)
+        .await;
+    Mock::given(path("/sandboxes/stuck"))
+        .respond_with(ResponseTemplate::new(500).set_delay(slow))
+        .expect(1..=2)
+        .mount(&provider)
+        .await;
+    Mock::given(path("/sandboxes/stopped"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(slow)
+                .set_body_json(json!({"state":"paused"})),
+        )
+        .mount(&provider)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(204))
+        .with_priority(10)
+        .mount(&provider)
+        .await;
+    let left = async || {
+        let rows = machines().await.unwrap();
+        let ids = rows
+            .iter()
+            .map(|r| r.payload["provider_resource_id"].clone());
+        ids.map(|id| id.as_str().unwrap().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let cycle = || f.app.platform.run_maintenance_cycle();
+    cycle().await.unwrap();
+    // The stuck machine had the oldest attempt, so the retry waits once.
+    let known = |names: &[&str]| names.iter().map(|&n| n.to_owned()).collect();
+    assert_eq!(
+        left().await,
+        known(&[
+            "first",
+            "forgotten",
+            "retried",
+            "silent",
+            "stopped",
+            "stuck"
+        ])
+    );
+    provider.verify().await;
+    cycle().await.unwrap();
+    // The silent machine blocked the other status checks only once.
+    assert_eq!(
+        left().await,
+        known(&["first", "silent", "stopped", "stuck"])
+    );
+}
+
+#[tokio::test]
+async fn a_hanging_machine_provider_does_not_delay_due_work() {
+    use cobordum_app::agent_runtime_service::KIND_AGENT_INPUT;
+    let tmp = tempfile::tempdir().unwrap();
+    let (f, _) = fixture(SandboxIsolationMode::Direct, tmp.path()).await;
+    let provider = MockServer::start().await;
+    let (pool, _) = pool_fixture(&f, &provider, SandboxProviderKind::E2b).await;
+    Mock::given(method("POST"))
+        .and(path("/sandboxes"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"sandboxID":"slow"})))
+        .mount(&provider)
+        .await;
+    f.call("create_machine", json!({})).await;
+    provider.reset().await;
+    let store = &f.app.deps.resources;
+    let mut machine = store
+        .list(KIND_MACHINE, None, None, Some(&pool.encode()), false)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    machine.state = Some("online".to_owned());
+    machine.payload["status"] = json!("online");
+    let mut sibling = machine.clone();
+    sibling.id = PublicId::new(IdKind::Machine).encode();
+    sibling.payload["id"] = json!(sibling.id);
+    store.upsert(machine.clone()).await.unwrap();
+    store.upsert(sibling).await.unwrap();
+    // After a slow failure, the pool's other machine waits for the next cycle.
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500).set_delay(Duration::from_secs(9)))
+        .expect(1)
+        .mount(&provider)
+        .await;
+    let now = f.app.deps.clock.now();
+    let id = PublicId::new(IdKind::AgentInput).encode();
+    machine.kind = KIND_AGENT_INPUT.to_owned();
+    machine.id.clone_from(&id);
+    machine.name = None;
+    machine.parent_id = Some(PublicId::new(IdKind::Agent).encode());
+    machine.state = Some("scheduled".to_owned());
+    machine.payload = json!({
+        "id": id, "org_id": f.agent.org_id, "project_id": f.agent.project_id,
+        "agent_id": machine.parent_id, "state": "scheduled", "content_blocks": [],
+        "input_kind": "content", "delivery_mode": "queued", "initial_taint": "trusted",
+        "scheduled_for": now + chrono::Duration::seconds(2), "backlog_order": 1,
+        "created_at": now,
+    });
+    store.upsert(machine).await.unwrap();
+    let served = async {
+        loop {
+            let input = store.get(KIND_AGENT_INPUT, &id).await.unwrap().unwrap();
+            if input.state.as_deref() != Some("scheduled") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let cycle = f.app.platform.run_maintenance_cycle();
+    tokio::pin!(cycle);
+    tokio::select! {
+        report = &mut cycle => panic!("the input waited for the provider: {report:?}"),
+        () = served => {}
+    }
+    assert_eq!(cycle.await.unwrap()["fired_scheduled_inputs"], 0);
+    provider.verify().await;
+}
+
+#[tokio::test]
 async fn launch_requests_respect_shared_quota_resume_pending_once_and_do_not_replenish() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let tmp = tempfile::tempdir().unwrap();
@@ -1111,6 +1388,114 @@ async fn launch_provider_failure_is_recorded_and_never_automatically_replayed() 
             .unwrap()
             .is_empty()
     );
+}
+
+/// A worker that stops during the provider call looks the same to maintenance
+/// as one that is only very late. Neither may publish after the reclaim.
+#[tokio::test]
+async fn interrupted_allocation_is_reclaimed_by_name_and_a_late_response_publishes_nothing() {
+    use axum::{Json, Router, http::StatusCode, routing::post};
+    use std::sync::atomic::Ordering::SeqCst;
+    use tokio::sync::Notify;
+    for kind in [SandboxProviderKind::Docker, SandboxProviderKind::E2b] {
+        let docker = kind == SandboxProviderKind::Docker;
+        let tmp = tempfile::tempdir().unwrap();
+        let (f, _) = fixture(SandboxIsolationMode::Direct, tmp.path()).await;
+        let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (arrive, go, log) = (started.clone(), release.clone(), deleted.clone());
+        let create = move || async move {
+            arrive.notify_one();
+            go.notified().await;
+            Json(json!({"Id":"late-id","sandboxID":"late-id"}))
+        };
+        let endpoint = Router::new()
+            .route("/containers/create", post(create.clone()))
+            .route("/sandboxes", post(create).get(|| async { "ok" }))
+            .fallback(move |request: axum::extract::Request| async move {
+                if request.method() == axum::http::Method::DELETE {
+                    log.lock().unwrap().push(request.uri().path().to_owned());
+                }
+                StatusCode::NO_CONTENT
+            });
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(socket, endpoint).await.unwrap() });
+        let (org, project) = (f.agent.org_id, f.agent.project_id);
+        let pool = f
+            .app
+            .platform
+            .create_machine_pool(
+                &f.ctx,
+                org,
+                "sandbox",
+                kind,
+                json!({"api_base_url":url}),
+                None,
+            )
+            .await
+            .unwrap();
+        f.app
+            .platform
+            .create_grant(&f.ctx, org, project, KIND_POOL_GRANT, pool.id, json!({}))
+            .await
+            .unwrap();
+        let config=f.app.agent_runtime.create_agent_config(&f.ctx,org,project,
+            "instruction: fixture\nmodel: {provider_config: local-ollama, name: mock}\nmachine_sources: [{machine_pool_name: sandbox, initial_num_machines: 1}]",
+            ConfigSourceFormat::Yaml).await.unwrap();
+        let store = &f.app.deps.resources;
+        let launch = f.app.agent_runtime.launch_agent(
+            &f.ctx, org, project, config.id, None, None, None, None, false,
+        );
+        let maintain = async {
+            started.notified().await;
+            f.script.1.store(14, SeqCst);
+            f.app.platform.run_maintenance_cycle().await.unwrap();
+            let pool = pool.id.encode();
+            let rows = || store.list(KIND_MACHINE, None, None, Some(&pool), false);
+            let row = rows().await.unwrap().pop().unwrap();
+            assert_eq!(row.state.as_deref(), Some("provisioning"));
+            f.script.1.store(16, SeqCst);
+            f.app.platform.run_maintenance_cycle().await.unwrap();
+            let left = rows().await.unwrap();
+            if docker {
+                assert!(left.is_empty());
+                let removed = format!("/containers/{}", row.name.clone().unwrap());
+                assert_eq!(*deleted.lock().unwrap(), [removed]);
+            } else {
+                // The ID is unknown: keep the record and its quota.
+                assert_eq!(left, std::slice::from_ref(&row));
+                assert!(deleted.lock().unwrap().is_empty());
+            }
+            release.notify_one();
+            row
+        };
+        let (launched, row) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(launch, maintain)
+        })
+        .await
+        .unwrap();
+        let (agent, _) = launched.unwrap();
+        let jobs = store
+            .list(
+                "initial_machines",
+                None,
+                None,
+                Some(&agent.id.encode()),
+                false,
+            )
+            .await
+            .unwrap();
+        let expected = if docker { "failed" } else { "completed" };
+        assert_eq!(jobs[0].state.as_deref(), Some(expected));
+        for credential in [KIND_DAEMON_TOKEN, KIND_MACHINE_GRANT] {
+            let issued = store
+                .list(credential, None, None, Some(&row.id), false)
+                .await
+                .unwrap();
+            assert_eq!(issued.is_empty(), docker, "{credential}");
+        }
+    }
 }
 
 #[tokio::test]

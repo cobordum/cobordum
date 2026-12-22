@@ -27,10 +27,14 @@ pub(super) fn reject_provider_error(value: &Value, label: &str) -> DomainResult<
             .and_then(|e| e["message"].as_str().or_else(|| e.as_str()))
             .or_else(|| value["message"].as_str())
             .unwrap_or("provider request failed");
-        return Err(upstream(format!(
+        let mut rejected = upstream(format!(
             "{label} error: {}",
             &detail[..detail.floor_char_boundary(MAX_ERROR_BODY_BYTES)]
-        )));
+        ));
+        // Anthropic reports HTTP 529 this way once a stream is open. Nothing
+        // of the response is published before its terminal event.
+        rejected.transient = error.is_some_and(|e| e["type"] == "overloaded_error");
+        return Err(rejected);
     }
     Ok(())
 }
@@ -125,6 +129,14 @@ impl PendingCall {
             fragments,
         ))
     }
+}
+
+/// The provider charges for a completed response even if it is unusable.
+pub(super) fn billed(mut error: DomainError, usage: ModelUsage) -> DomainError {
+    if usage.input_tokens_total + usage.output_tokens_total > 0 {
+        error.billed_usage = Some(Box::new(usage));
+    }
+    error
 }
 
 fn parse_arguments(input: &str) -> DomainResult<Value> {
@@ -234,6 +246,15 @@ impl Draft {
     }
 
     pub(super) fn finish(
+        self,
+        req: &ModelInvokeRequest,
+        reason: ModelOutputStopReason,
+    ) -> DomainResult<ModelInvokeResponse> {
+        let usage = self.usage.clone();
+        self.assemble(req, reason).map_err(|e| billed(e, usage))
+    }
+
+    fn assemble(
         mut self,
         req: &ModelInvokeRequest,
         reason: ModelOutputStopReason,
@@ -388,8 +409,7 @@ impl Draft {
         if raw["done"] != true {
             return Err(upstream("ollama response missing done=true"));
         }
-        self.usage.input_tokens_total = raw["prompt_eval_count"].as_u64().unwrap_or_default();
-        self.usage.output_tokens_total = raw["eval_count"].as_u64().unwrap_or_default();
+        self.usage = ollama_usage(raw);
         match raw.get("done_reason").map(|v| v.as_str()) {
             Some(Some("length")) => Ok(ModelOutputStopReason::MaxTokens),
             Some(Some("content_filter")) => Ok(ModelOutputStopReason::ContentFilter),
@@ -424,6 +444,10 @@ pub(super) fn parse_ollama_json(
     raw: &Value,
     req: &ModelInvokeRequest,
 ) -> DomainResult<ModelInvokeResponse> {
+    read_ollama_json(raw, req).map_err(|e| billed(e, ollama_usage(raw)))
+}
+
+fn read_ollama_json(raw: &Value, req: &ModelInvokeRequest) -> DomainResult<ModelInvokeResponse> {
     let mut draft = Draft::default();
     draft.observe(raw);
     draft.ollama_message(&raw["message"])?;
@@ -465,6 +489,14 @@ pub(super) fn parse_openai_chat_json(
     raw: &Value,
     req: &ModelInvokeRequest,
 ) -> DomainResult<ModelInvokeResponse> {
+    read_openai_chat_json(raw, req)
+        .map_err(|e| billed(e, parse_openai_chat_usage(raw.get("usage"))))
+}
+
+fn read_openai_chat_json(
+    raw: &Value,
+    req: &ModelInvokeRequest,
+) -> DomainResult<ModelInvokeResponse> {
     let choice = chat_choice(raw)?.ok_or_else(|| upstream("empty chat choices"))?;
     let msg = &choice["message"];
     let reason = chat_reason(choice["finish_reason"].as_str())?;
@@ -484,7 +516,9 @@ pub(super) fn parse_openai_chat_json(
 
 pub(super) fn messages_reason(stop: Option<&str>) -> DomainResult<ModelOutputStopReason> {
     match stop {
-        Some("max_tokens") => Ok(ModelOutputStopReason::MaxTokens),
+        Some("max_tokens" | "model_context_window_exceeded") => {
+            Ok(ModelOutputStopReason::MaxTokens)
+        }
         Some("tool_use") => Ok(ModelOutputStopReason::ToolUse),
         Some("refusal") => Ok(ModelOutputStopReason::Refusal),
         Some("end_turn" | "stop_sequence") => Ok(ModelOutputStopReason::EndTurn),
@@ -496,10 +530,14 @@ pub(super) fn parse_anthropic_json(
     raw: &Value,
     req: &ModelInvokeRequest,
 ) -> DomainResult<ModelInvokeResponse> {
+    read_anthropic_json(raw, req).map_err(|e| billed(e, messages_usage(raw)))
+}
+
+fn read_anthropic_json(raw: &Value, req: &ModelInvokeRequest) -> DomainResult<ModelInvokeResponse> {
     let reason = messages_reason(raw["stop_reason"].as_str())?;
     let mut draft = Draft::default();
     draft.observe(raw);
-    apply_messages_usage(&mut draft.usage, &raw["usage"]);
+    draft.usage = messages_usage(raw);
     let blocks = raw["content"]
         .as_array()
         .ok_or_else(|| upstream("messages response missing content"))?;
@@ -516,6 +554,31 @@ pub(super) fn parse_anthropic_json(
     draft.finish(req, reason)
 }
 
+pub(super) fn ollama_usage(raw: &Value) -> ModelUsage {
+    ModelUsage {
+        input_tokens_total: raw["prompt_eval_count"].as_u64().unwrap_or_default(),
+        output_tokens_total: raw["eval_count"].as_u64().unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
+fn messages_usage(raw: &Value) -> ModelUsage {
+    let mut usage = ModelUsage::default();
+    apply_messages_usage(&mut usage, &raw["usage"]);
+    usage
+}
+
+pub(super) fn responses_usage(raw: &Value) -> ModelUsage {
+    let u = &raw["usage"];
+    ModelUsage {
+        input_tokens_total: u["input_tokens"].as_u64().unwrap_or_default(),
+        output_tokens_total: u["output_tokens"].as_u64().unwrap_or_default(),
+        reasoning_output_tokens: u["output_tokens_details"]["reasoning_tokens"].as_u64(),
+        cache_read_input_tokens: u["input_tokens_details"]["cached_tokens"].as_u64(),
+        ..Default::default()
+    }
+}
+
 pub(super) fn responses_snapshot(raw: &Value) -> DomainResult<(Draft, ModelOutputStopReason)> {
     reject_provider_error(raw, "openai-responses")?;
     let mut draft = Draft::default();
@@ -524,14 +587,7 @@ pub(super) fn responses_snapshot(raw: &Value) -> DomainResult<(Draft, ModelOutpu
     if !matches!(status, Some("completed" | "incomplete")) {
         return Err(upstream("missing or unsuccessful Responses status"));
     }
-    let u = &raw["usage"];
-    draft.usage = ModelUsage {
-        input_tokens_total: u["input_tokens"].as_u64().unwrap_or_default(),
-        output_tokens_total: u["output_tokens"].as_u64().unwrap_or_default(),
-        reasoning_output_tokens: u["output_tokens_details"]["reasoning_tokens"].as_u64(),
-        cache_read_input_tokens: u["input_tokens_details"]["cached_tokens"].as_u64(),
-        ..Default::default()
-    };
+    draft.usage = responses_usage(raw);
     draft.text(&raw["output_text"]);
     let has_text = draft.has_text();
     if let Some(output) = raw.get("output") {
@@ -584,6 +640,13 @@ pub(super) fn responses_snapshot(raw: &Value) -> DomainResult<(Draft, ModelOutpu
 }
 
 pub(super) fn parse_openai_responses_json(
+    raw: &Value,
+    req: &ModelInvokeRequest,
+) -> DomainResult<ModelInvokeResponse> {
+    read_openai_responses_json(raw, req).map_err(|e| billed(e, responses_usage(raw)))
+}
+
+fn read_openai_responses_json(
     raw: &Value,
     req: &ModelInvokeRequest,
 ) -> DomainResult<ModelInvokeResponse> {

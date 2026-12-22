@@ -1,6 +1,7 @@
 """Replay HTTP contract checks on an isolated local server and scripted model."""
 
 import argparse
+import base64
 import contextlib
 import http.client
 import json
@@ -40,12 +41,13 @@ HOST = "127.0.0.1"
 
 
 # Every other operation needs a successful scripted response. These fixtures
-# require a live process, signed archive, wake-capable provider, or a setup
-# exchange which the public API currently reports as unavailable.
+# require a live process, a wake-capable provider, or a setup exchange which the
+# public API currently reports as unavailable. The daemon Rust tests compare the
+# successful file and sleep responses with the OpenAPI document.
 ERROR_ONLY = {
     "createIntegrationOAuthSetup", "inspectIntegrationGitHubInstallations",
     "getDaemonGitCredentials", "uploadDaemonFile", "downloadDaemonFile",
-    "getDaemonSkillArchive", "sleepMachineDaemonRuntime",
+    "sleepMachineDaemonRuntime",
 }
 
 
@@ -128,10 +130,11 @@ class Provider(BaseHTTPRequestHandler):
 
 
 class Client:
-    def __init__(self, port, spec):
+    def __init__(self, port, spec, host=HOST):
+        self.host = host
         self.port = port
         self.spec = spec
-        self.headers = {"Content-Type": "application/json", "Origin": f"http://{HOST}:{port}"}
+        self.headers = {"Content-Type": "application/json", "Origin": f"http://{host}:{port}"}
         self.paths = {}
         self.checked = set()
         self.rejections = set()
@@ -143,7 +146,7 @@ class Client:
                     self.paths[name] = (method.upper(), path, operation)
 
     def send(self, method, url, data=None, *, headers=None, binary=False):
-        with contextlib.closing(http.client.HTTPConnection(HOST, self.port, timeout=30)) as conn:
+        with contextlib.closing(http.client.HTTPConnection(self.host, self.port, timeout=30)) as conn:
             headers = {**self.headers, **(headers or {})}
             if isinstance(data, Upload):
                 headers["Content-Type"] = data.content_type
@@ -307,8 +310,10 @@ def local_test(binary, spec, *, postgres=False):
             "--public-url", f"http://{HOST}:{port}", "--log-json", "serve",
         ]
         mock = f"http://{HOST}:{provider.server_port}"
+        skill_key = secrets.token_bytes(32)
         env = {"PATH": os.environ.get("PATH", ""), "HOME": work,
-               "COBORDUM_LOG_EMAIL_BODIES": "1", "OLLAMA_BASE_URL": mock}
+               "COBORDUM_LOG_EMAIL_BODIES": "1", "OLLAMA_BASE_URL": mock,
+               "COBORDUM_SKILL_DOWNLOAD_SIGNING_KEY": base64.b64encode(skill_key).decode()}
         if postgres:
             url = os.environ.get("COBORDUM_TEST_POSTGRES_URL", "")
             check(url.startswith(("postgres://", "postgresql://")), "use a fresh disposable COBORDUM_TEST_POSTGRES_URL")
@@ -319,6 +324,7 @@ def local_test(binary, spec, *, postgres=False):
             server = subprocess.Popen(args, cwd=work, stdout=file, stderr=file, env=env)
         try:
             client = Client(port, spec)
+            client.skill_key = skill_key
             client.database = None if postgres else Path(work) / "test.db"
             for _ in range(200):
                 check(server.poll() is None, "local test server exited before startup")

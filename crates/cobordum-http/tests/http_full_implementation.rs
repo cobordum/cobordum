@@ -69,6 +69,15 @@ async fn spawn_server_with_bus(
     store: Arc<UnifiedSqlStore>,
     event_bus: Arc<dyn cobordum_ports::event_bus::EventBusPort>,
 ) -> (SocketAddr, Application) {
+    spawn_server_with(allow_insecure, store, |deps| deps.event_bus = event_bus).await
+}
+
+/// Replace individual ports before the server starts.
+async fn spawn_server_with(
+    allow_insecure: bool,
+    store: Arc<UnifiedSqlStore>,
+    adjust: impl FnOnce(&mut AppDeps),
+) -> (SocketAddr, Application) {
     let ssrf = SsrfPolicy {
         allowlist: Vec::new(),
         allow_loopback: true,
@@ -80,7 +89,7 @@ async fn spawn_server_with_bus(
         ssrf_policy: ssrf.clone(),
         ..AppConfig::default()
     };
-    let deps = Arc::new(AppDeps {
+    let mut deps = AppDeps {
         config,
         clock: Arc::new(SystemClock),
         ids: Arc::new(SystemIdGenerator),
@@ -90,7 +99,7 @@ async fn spawn_server_with_bus(
         memory_files: Arc::clone(&store) as _,
         audit_log: Arc::clone(&store) as _,
         health: store as _,
-        event_bus,
+        event_bus: Arc::new(InMemoryEventBus::new()),
         rate_limiter: Arc::new(InMemoryGcraRateLimiter::new()),
         pqc_signer: Arc::new(HybridPqcSigner::generate("http-test-pqc").unwrap()),
         pqc_kem: Arc::new(HybridPqcKem::generate().unwrap()),
@@ -106,8 +115,9 @@ async fn spawn_server_with_bus(
         email: Arc::new(ConsoleEmailAdapter),
         webhook_delivery: Arc::clone(&outbound) as _,
         otel_delivery: outbound as _,
-    });
-    let app = Application::new(deps);
+    };
+    adjust(&mut deps);
+    let app = Application::new(Arc::new(deps));
     let router = cobordum_http::build_router(app.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1963,6 +1973,14 @@ async fn round1_security_regressions_c2_c4_h1_h4_h5_m1_m4_m5_l2() {
     assert_eq!(up["path"], format!("/artifacts/{art_id}"));
     assert_eq!(up["size_bytes"], payload.len());
     assert_eq!(up["digest"], digest);
+    let stored = app
+        .deps
+        .resources
+        .get(cobordum_app::agent_runtime_service::KIND_ARTIFACT, art_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.payload["taint"], "untrusted");
     let dl = client
         .get(format!(
             "{base}/api/v1/daemon/processes/{}/file",
@@ -2173,6 +2191,9 @@ mod storage_consistency;
 
 #[path = "http_full_implementation/access.rs"]
 mod access;
+
+#[path = "http_full_implementation/audit_atomicity.rs"]
+mod audit_atomicity;
 
 #[path = "http_full_implementation/rejections.rs"]
 mod rejections;

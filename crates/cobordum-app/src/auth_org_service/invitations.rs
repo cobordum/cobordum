@@ -19,28 +19,27 @@ impl AuthOrgService {
         ctx: &AuthContext,
         org: Option<PublicId>,
     ) -> DomainResult<Vec<OrgInvitation>> {
-        let email = match org {
+        let resources = &self.deps.resources;
+        let rows = match org {
             Some(oid) => {
                 ctx.require_org(oid, Action::OrgManage)?;
-                None
+                resources
+                    .list(KIND_INVITATION, Some(&oid.encode()), None, None, false)
+                    .await?
             }
-            None => Some(self.get_me(ctx).await?.email),
+            // The recipient belongs to no common scope. Select by the exact
+            // normalized address, never by reading other tenants' rows.
+            None => {
+                let email = self.get_me(ctx).await?.email;
+                resources
+                    .list_by_name(KIND_INVITATION, &email, "pending")
+                    .await?
+            }
         };
-        let rows = self
-            .deps
-            .resources
-            .list(
-                KIND_INVITATION,
-                org.map(PublicId::encode).as_deref(),
-                None,
-                None,
-                false,
-            )
-            .await?;
         let now = self.deps.clock.now();
         let mut pending = Vec::new();
         for row in rows {
-            if row.state.as_deref() != Some("pending") || email.is_some() && row.name != email {
+            if row.state.as_deref() != Some("pending") {
                 continue;
             }
             let mut inv = invitation(&row)?;
@@ -73,7 +72,16 @@ impl AuthOrgService {
             })
             .ok_or_else(|| DomainError::not_found("invitation not found"))?;
         tx.remove(&row, self.deps.clock.now()).await?;
-        tx.commit().await
+        let entry = self.audit.succeeded(
+            Some(org),
+            None,
+            Some(ctx.principal_id),
+            AuditCategory::Rbac,
+            "rbac.invitation_deleted",
+            Some(id.encode()),
+            serde_json::json!({}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await
     }
 
     pub async fn respond_invitation(
@@ -152,7 +160,20 @@ impl AuthOrgService {
         updated.payload = serialize(&inv)?;
         updated.updated_at = now;
         tx.replace(&initial, &updated).await?;
-        tx.commit().await?;
+        let entry = self.audit.succeeded(
+            Some(inv.org_id),
+            None,
+            Some(ctx.principal_id),
+            AuditCategory::Rbac,
+            if accept {
+                "rbac.invitation_accepted"
+            } else {
+                "rbac.invitation_declined"
+            },
+            Some(id),
+            serde_json::json!({"role": inv.role}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(inv)
     }
 
@@ -192,7 +213,7 @@ impl AuthOrgService {
             .await?
             .name
             .ok_or_else(|| DomainError::internal("missing organization name"))?;
-        let inv = OrgInvitation {
+        let mut inv = OrgInvitation {
             org_name,
             id: PublicId::new(IdKind::OrgInvitation),
             org_id,
@@ -202,6 +223,7 @@ impl AuthOrgService {
             status: "pending".to_owned(),
             created_at: now,
             expires_at: now + Duration::days(7),
+            email_failed: false,
         };
         tx.insert(&StoredResource {
             id: inv.id.encode(),
@@ -217,34 +239,36 @@ impl AuthOrgService {
             deleted_at: None,
         })
         .await?;
-        tx.commit().await?;
+        let entry = self.audit.succeeded(
+            Some(org_id),
+            None,
+            Some(ctx.principal_id),
+            AuditCategory::Rbac,
+            "rbac.invitation_created",
+            Some(inv.id.encode()),
+            serde_json::json!({"email": norm, "role": role}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         let invite_link = format!(
             "{}/invitations/{}",
             self.deps.config.public_url,
             inv.id.encode()
         );
-        self.deps
+        // The invitation exists now. An error here would hide its ID, and a
+        // retry would only report a conflict.
+        let sent = self
+            .deps
             .email
             .send_email(
                 &norm,
                 "You have been invited to a Cobordum organization",
                 &invite_link,
             )
-            .await?;
-        let _ = self
-            .audit
-            .record(
-                Some(org_id),
-                None,
-                Some(ctx.principal_id),
-                AuditCategory::Rbac,
-                "rbac.invitation_created",
-                Some(inv.id.encode()),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({"email": norm, "role": role}),
-            )
             .await;
+        if let Err(error) = sent {
+            tracing::warn!(invitation_id = %inv.id, code = ?error.code, "invitation email failed");
+            inv.email_failed = true;
+        }
         Ok(inv)
     }
 }

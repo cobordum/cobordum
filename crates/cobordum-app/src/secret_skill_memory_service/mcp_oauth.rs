@@ -88,8 +88,7 @@ impl SecretSkillMemoryService {
         completed.payload["secret_id"] = json!(secret.meta.id);
         completed.payload["completed_at"] = json!(completed.updated_at.to_rfc3339());
         tx.replace(claim, &completed).await?;
-        tx.commit().await?;
-        self.audit_created_secret(ctx, &secret.meta).await;
+        self.commit_created_secret(ctx, tx, Some(&secret)).await?;
         Ok(secret.meta)
     }
 }

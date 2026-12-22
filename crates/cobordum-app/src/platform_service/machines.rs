@@ -354,10 +354,11 @@ impl PlatformService {
         } else {
             None
         };
-        tx.commit().await?;
-        if let Some((tid, _, _)) = &token {
-            self.record_token_minted(ctx, org, id, *tid).await;
-        }
+        let minted = token
+            .iter()
+            .map(|(tid, _, _)| self.token_minted(ctx, org, id, *tid))
+            .collect();
+        self.audit.commit_with_audit(tx, minted).await?;
         Ok(MachineRegistration {
             machine,
             created: true,
@@ -475,8 +476,8 @@ impl PlatformService {
         let (tid, raw, mut record) = new_daemon_token(&self.deps, &machine, &label)?;
         record.payload["metadata"] = json!(request.metadata);
         tx.insert(&record).await?;
-        tx.commit().await?;
-        self.record_token_minted(ctx, org, id, tid).await;
+        let minted = self.token_minted(ctx, org, id, tid);
+        self.audit.commit_with_audit(tx, vec![minted]).await?;
         Ok((raw, record.payload))
     }
 }

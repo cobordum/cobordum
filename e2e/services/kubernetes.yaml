@@ -1,0 +1,147 @@
+# Third-party services for the end-to-end cases, with the addresses that
+# e2e/compose.yaml uses. All credentials are public fixtures.
+apiVersion: v1
+kind: Namespace
+metadata: {name: cobordum-e2e}
+---
+# The shipped policy allows only HTTPS and the installation's own pods. Private
+# services on other ports need an explicit rule, as in any real installation.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: e2e-services, namespace: cobordum}
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: cobordum.io/zone, operator: In, values: [control-plane, worker, maintenance]}
+  policyTypes: [Egress]
+  egress:
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: cobordum-e2e}}}]
+---
+# The reasoning zone reaches its model provider and nothing else here.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: e2e-model, namespace: cobordum}
+spec:
+  podSelector: {matchLabels: {cobordum.io/zone: llm-sandbox}}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: cobordum-e2e}}
+          podSelector: {matchLabels: {app: driver}}
+      ports: [{port: 9000}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: rauthy, namespace: cobordum-e2e}
+spec:
+  clusterIP: 172.30.77.10
+  selector: {app: rauthy}
+  ports: [{port: 8080}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: rauthy, namespace: cobordum-e2e}
+spec:
+  selector: {matchLabels: {app: rauthy}}
+  template:
+    metadata: {labels: {app: rauthy}}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+        - name: rauthy
+          image: ghcr.io/sebadob/rauthy:0.38.4@sha256:59681c630b6665947a28561fd25267741c6163663eb5ec7acd048bb2846fe51c
+          volumeMounts:
+            - {name: config, mountPath: /app/config.toml, subPath: config.toml}
+            - {name: config, mountPath: /app/bootstrap/users.json, subPath: users.json}
+      volumes: [{name: config, configMap: {name: rauthy}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: openobserve, namespace: cobordum-e2e}
+spec:
+  clusterIP: 172.30.77.12
+  selector: {app: openobserve}
+  ports: [{port: 5080}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: openobserve, namespace: cobordum-e2e}
+spec:
+  selector: {matchLabels: {app: openobserve}}
+  template:
+    metadata: {labels: {app: openobserve}}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+        - name: openobserve
+          image: public.ecr.aws/zinclabs/openobserve:v1.2.0@sha256:896361d533cac56ef346d940b1ddd6664e04d5f9606bd80b4a2e28069a33020e
+          env:
+            - {name: ZO_ROOT_USER_EMAIL, value: e2e@example.test}
+            - {name: ZO_ROOT_USER_PASSWORD, value: E2e-local-only-1}
+            - {name: ZO_TELEMETRY, value: "false"}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: forgejo, namespace: cobordum-e2e}
+spec:
+  clusterIP: 172.30.77.11
+  selector: {app: forgejo}
+  ports: [{port: 3000}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: forgejo, namespace: cobordum-e2e}
+spec:
+  selector: {matchLabels: {app: forgejo}}
+  template:
+    metadata: {labels: {app: forgejo}}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+        - name: forgejo
+          image: codeberg.org/forgejo/forgejo:15.0.14-rootless@sha256:76676e68161612c8e55fea0e85a6e7977ffd8896b997702e48b523f7a0eb4c51
+          env:
+            - {name: FORGEJO__security__INSTALL_LOCK, value: "true"}
+            - {name: FORGEJO__database__DB_TYPE, value: "sqlite3"}
+            - {name: FORGEJO__server__ROOT_URL, value: "http://172.30.77.11:3000/"}
+            - {name: FORGEJO__server__OFFLINE_MODE, value: "true"}
+            - {name: FORGEJO__service__DISABLE_REGISTRATION, value: "true"}
+            - {name: FORGEJO__webhook__ALLOWED_HOST_LIST, value: "172.30.77.2"}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: engine, namespace: cobordum-e2e}
+spec:
+  clusterIP: 172.30.77.13
+  selector: {app: engine}
+  ports: [{port: 2375}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: engine, namespace: cobordum-e2e}
+spec:
+  selector: {matchLabels: {app: engine}}
+  template:
+    metadata: {labels: {app: engine}}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+        - name: engine
+          image: docker:29-dind@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c
+          args: ["dockerd", "--host=unix:///var/run/docker.sock", "--host=tcp://0.0.0.0:2375", "--tls=false"]
+          env: [{name: DOCKER_TLS_CERTDIR, value: ""}]
+          securityContext: {privileged: true}
+          volumeMounts: [{name: data, mountPath: /var/lib/docker}]
+      volumes: [{name: data, emptyDir: {}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: driver, namespace: cobordum-e2e}
+spec:
+  clusterIP: 172.30.77.20
+  selector: {app: driver}
+  ports: [{port: 9000}]

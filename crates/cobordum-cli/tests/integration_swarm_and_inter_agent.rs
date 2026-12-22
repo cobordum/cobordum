@@ -4263,6 +4263,10 @@ subagents:
 mod event_barrier;
 use event_barrier::EventBarrier;
 
+#[path = "integration_swarm_and_inter_agent/observed_store.rs"]
+mod observed_store;
+use observed_store::{ObservedEvents, ObservedResources};
+
 #[path = "integration_swarm_and_inter_agent/runtime_lifecycle.rs"]
 mod runtime_lifecycle;
 

@@ -16,6 +16,13 @@ patches:
   - patch: |-
       $patch: delete
       apiVersion: monitoring.coreos.com/v1
+      kind: PodMonitor
+      metadata:
+        name: cobordum-workers
+        namespace: cobordum
+  - patch: |-
+      $patch: delete
+      apiVersion: monitoring.coreos.com/v1
       kind: PrometheusRule
       metadata:
         name: cobordum-alerts

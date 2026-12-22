@@ -4,9 +4,7 @@
 //! All external files and environment secret values are resolved by driving adapters
 //! (CLI or HTTP) before calling `SwarmService::run_swarm`.
 
-use crate::agent_runtime_service::{
-    AgentRuntimeService, KIND_MODEL_PROVIDER, KIND_USAGE_RECORD, SwarmAgentLimits,
-};
+use crate::agent_runtime_service::{AgentRuntimeService, KIND_MODEL_PROVIDER, SwarmAgentLimits};
 use crate::audit_service::AuditService;
 use crate::context::AppDeps;
 use crate::platform_service::{PlatformService, ProviderCredential};
@@ -127,6 +125,7 @@ impl SwarmService {
         sandbox_mode_override: Option<SandboxIsolationMode>,
     ) -> DomainResult<SwarmRunReport> {
         let swarm_start = Instant::now();
+        let run_started_at = self.deps.clock.now();
         let swarm_run_id = self.deps.ids.next_uuid();
         let swarm_limits = SwarmAgentLimits {
             swarm_run_id,
@@ -495,16 +494,11 @@ impl SwarmService {
         spawned_subagents.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.name.cmp(&b.name)));
 
         // M3: Aggregate exact token usage across ALL root + peer + spawned subagent usage records.
+        // Its agents are new, so no call of theirs started before the run.
         let usage_rows = self
             .deps
             .resources
-            .list(
-                KIND_USAGE_RECORD,
-                Some(&org_id.encode()),
-                Some(&project_id.encode()),
-                None,
-                false,
-            )
+            .usage_since(org_id, Some(run_started_at))
             .await?;
         let mut tokens_by_agent: BTreeMap<String, (u64, u64)> = BTreeMap::new();
         let mut total_input_tokens = 0u64;

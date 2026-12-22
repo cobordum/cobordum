@@ -16,8 +16,8 @@ use cobordum_domain::error::{DomainError, DomainResult};
 use cobordum_domain::guardrails::evaluate_tool_execution_guardrails;
 use cobordum_domain::permission::ToolPermissionMode;
 use cobordum_domain::sandbox_contract::{
-    ContractVerdict, ExecutionGrant, ExecutionIntent, ExecutionResultReceipt, SandboxContract,
-    evaluate_contract, redact_exec_secrets,
+    ContractVerdict, ExecSecretRedactor, ExecutionGrant, ExecutionIntent, ExecutionResultReceipt,
+    SandboxContract, evaluate_contract,
 };
 use cobordum_ports::sandbox_zone::{BrokerDecision, ContractBrokerPort};
 use std::sync::Arc;
@@ -306,10 +306,10 @@ impl ContractBrokerService {
         raw_output: &str,
         structured_data: Option<serde_json::Value>,
     ) -> (String, Option<serde_json::Value>, usize) {
-        let (redacted, mut removed) =
-            redact_exec_secrets(raw_output, &contract.exec_only_secret_redactions);
+        let redactor = ExecSecretRedactor::new(&contract.exec_only_secret_redactions);
+        let (redacted, mut removed) = redactor.redact(raw_output);
         let structured = structured_data.map(|value| {
-            let (value, n) = redact_json_secrets(value, &contract.exec_only_secret_redactions);
+            let (value, n) = redact_json_secrets(value, &redactor);
             removed += n;
             value
         });
@@ -364,13 +364,13 @@ impl ContractBrokerService {
 }
 
 /// Recursively redacts all `exec_only_secret_redactions` from every string value inside structured JSON tool results.
-fn redact_json_secrets(value: serde_json::Value, secrets: &[String]) -> (serde_json::Value, usize) {
-    if secrets.is_empty() {
-        return (value, 0);
-    }
+fn redact_json_secrets(
+    value: serde_json::Value,
+    redactor: &ExecSecretRedactor,
+) -> (serde_json::Value, usize) {
     match value {
         serde_json::Value::String(s) => {
-            let (redacted, cnt) = redact_exec_secrets(&s, secrets);
+            let (redacted, cnt) = redactor.redact(&s);
             (serde_json::Value::String(redacted), cnt)
         }
         serde_json::Value::Array(items) => {
@@ -378,7 +378,7 @@ fn redact_json_secrets(value: serde_json::Value, secrets: &[String]) -> (serde_j
             let out = items
                 .into_iter()
                 .map(|item| {
-                    let (v, c) = redact_json_secrets(item, secrets);
+                    let (v, c) = redact_json_secrets(item, redactor);
                     total += c;
                     v
                 })
@@ -390,7 +390,7 @@ fn redact_json_secrets(value: serde_json::Value, secrets: &[String]) -> (serde_j
             let out = map
                 .into_iter()
                 .map(|(k, v)| {
-                    let (rv, c) = redact_json_secrets(v, secrets);
+                    let (rv, c) = redact_json_secrets(v, redactor);
                     total += c;
                     (k, rv)
                 })
@@ -449,5 +449,22 @@ impl ContractBrokerPort for ContractBrokerService {
             .pqc_signer
             .verify_hybrid(&payload, &receipt.hybrid_signature_b64)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacting_many_short_strings_takes_little_time() {
+        // One forged reply of a tool server can hold a million strings.
+        let secrets = ["x\"y\n".repeat(700)];
+        let redactor = ExecSecretRedactor::new(&secrets);
+        let value = serde_json::Value::from(vec!["a"; 200_000]);
+        let started = std::time::Instant::now();
+        let (redacted, count) = redact_json_secrets(value.clone(), &redactor);
+        assert_eq!((redacted, count), (value, 0));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }

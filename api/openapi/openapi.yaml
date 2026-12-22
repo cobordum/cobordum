@@ -6399,6 +6399,9 @@ paths:
       operationId: streamEvents
       tags: [Events]
       summary: Stream events
+      description: >-
+        Rechecks the caller's credential and project access every 10 seconds,
+        and closes the stream when either is withdrawn.
       parameters:
         - name: after_sequence
           in: query
@@ -6446,8 +6449,9 @@ paths:
             On a direct subagent stream the `id` is that agent's sequence.
             The JSON `sequence` always belongs to the event's owning agent.
             Reconnect with the last SSE `id` in `Last-Event-ID`.
-            Best-effort tool lifecycle updates use `tool_call_update` and
-            cover this agent and every subagent beneath it, model previews
+            Best-effort tool lifecycle updates use `tool_call_update`. A root
+            agent's stream covers its whole tree and a direct subagent stream
+            covers only that agent. Model previews
             use `model_output_delta`, and stream-closing errors use `error`;
             none carries an SSE `id`, so reconnects resume from the last
             durable event. The response closes after every `error` frame.
@@ -6702,7 +6706,8 @@ paths:
       description: >-
         Answers an open permission prompt or question so the paused agent resumes, and returns the
         resolved interaction. Send one answer per question with zero-based option_indices;
-        permission prompts use 0 for Allow and 1 for Deny.
+        permission prompts use 0 for Allow and 1 for Deny. An approved platform tool finishes even if
+        the client disconnects.
       security:
         - bearerAuth: []
         - browserSessionCookie: []
@@ -6827,7 +6832,7 @@ paths:
       operationId: cancelQueuedBacklogInput
       tags: [Agents]
       summary: Cancel queued backlog input
-      description: Cancels a waiting queued input, or a scheduled input that has not been released yet.
+      description: Cancels a waiting content input, or a scheduled one that has not been released yet. Answers to a paused turn return 409; cancel the agent instead.
       security:
         - bearerAuth: []
         - browserSessionCookie: []
@@ -10550,7 +10555,8 @@ paths:
       operationId: triggerOpenFactory
       tags: [Open Factory]
       summary: Run matching event automations
-      description: Requires AgentOperate and ProjectManage.
+      description: Requires AgentOperate and ProjectManage. One failing automation does not stop the others. The request
+        returns an error only if every matched automation failed.
       security:
         - bearerAuth: []
         - browserSessionCookie: []
@@ -11117,7 +11123,8 @@ paths:
       tags: [Audit]
       summary: Verify the deployment audit log
       description: Requires OrgManage. Checks a fixed prefix of the shared log, including other organizations. Only the aggregate
-        verification result and checkpoint are returned.
+        verification result and checkpoint are returned. Limited to 6 requests per minute for each organization. Returns
+        429 with Retry-After above that rate.
       security:
         - bearerAuth: []
         - browserSessionCookie: []
@@ -12129,9 +12136,25 @@ components:
         webhook_verified:
           type: boolean
         matched_automations:
+          description: Every match. One that is in neither runs nor failures was not started.
           type: array
           items:
             type: string
+        failures:
+          description: Matched automations that ended without a report. Omitted when there are none.
+          type: array
+          minItems: 1
+          items:
+            type: object
+            additionalProperties: false
+            required: [automation_name, error_code, message]
+            properties:
+              automation_name:
+                type: string
+              error_code:
+                $ref: '#/components/schemas/ErrorCode'
+              message:
+                type: string
         runs:
           type: array
           items:
@@ -12266,6 +12289,8 @@ components:
         name:
           type: string
           minLength: 1
+          maxLength: 2048
+          description: At most 2,048 UTF-8 bytes, without a NUL character.
         description:
           type: string
         target_agent_config_id:
@@ -12535,6 +12560,9 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/DistilledLesson'
+        untrusted_lessons:
+          type: boolean
+          description: Present and true if the lessons can repeat untrusted content that an evaluated agent read. They are then not saved to lesson_memory_store. Review them before using the promoted config.
         outcome:
           type: string
           enum: [promoted, rolled_back, converged_target_reached, converged_no_marginal_gain]
@@ -14036,6 +14064,8 @@ components:
         name:
           type: string
           minLength: 1
+          maxLength: 2048
+          description: At most 2,048 UTF-8 bytes, without a NUL character.
         endpoint:
           type: string
           minLength: 1
@@ -14076,6 +14106,8 @@ components:
         name:
           type: string
           minLength: 1
+          maxLength: 2048
+          description: At most 2,048 UTF-8 bytes, without a NUL character.
         endpoint:
           type: string
           minLength: 1
@@ -18563,7 +18595,7 @@ components:
         sync:
           type: boolean
           default: false
-          description: Return a turn summary if this submission can run immediately.
+          description: Return a turn summary if this submission can run immediately. If the agent is busy, the saved input stays queued and the response has no summary.
         content_blocks:
           type: array
           minItems: 1
@@ -18743,10 +18775,11 @@ components:
     ToolCallUpdate:
       description: >-
         A notification that a tool call entered a lifecycle state.
-        On the event stream, this is ephemeral and sent for the streamed agent and every subagent beneath it, so
-        questions, permission requests, and custom tool calls anywhere in the
-        tree surface here; query the list endpoints with `include_subagents`
-        for the current rows.
+        On the event stream, this is ephemeral. The stream of a root agent
+        carries it for the whole tree, so questions, permission requests, and
+        custom tool calls of every subagent surface there. The stream of a
+        subagent carries it only for that agent. Query the list endpoints with
+        `include_subagents` for the current rows.
       type: object
       additionalProperties: false
       required: [org_id, project_id, agent_id, agent_profile_id, parent_agent_id, root_agent_id, tool_call_id, state]
@@ -18784,7 +18817,7 @@ components:
           type: string
           description: The tool name. Present when a custom tool call becomes ready.
         input:
-          description: The tool arguments when the JSON-encoded input is at most 64 KiB and guardrails permit sharing it unchanged. Otherwise fetch the tool call and check input_redacted before executing.
+          description: The tool arguments when the JSON-encoded input is at most 64 KiB and guardrails permit sharing it unchanged. The event stream can also omit an input over about 7 KB. When it is absent, fetch the tool call and check input_redacted before executing.
           $ref: '#/components/schemas/ToolInput'
         interaction_update:
           description: Only present when this transition opens, resolves, or cancels an interaction.
@@ -20495,6 +20528,9 @@ components:
           type: string
         expires_at:
           $ref: '#/components/schemas/Timestamp'
+        email_failed:
+          type: boolean
+          description: Present and true in the response that creates the invitation if its email could not be sent. The invitation is valid. Send the link yourself, or delete the invitation and create it again.
     OrgInvitation:
       allOf:
         - $ref: '#/components/schemas/OrgInvitationFields'
@@ -20719,6 +20755,10 @@ components:
         size_bytes:
           type: integer
           format: int64
+        taint:
+          description: Reading the artifact with a storage tool passes this level on to the reading agent.
+          allOf:
+            - $ref: '#/components/schemas/TaintLevel'
         created_at:
           $ref: '#/components/schemas/Timestamp'
     CreateMachinePoolRequest:

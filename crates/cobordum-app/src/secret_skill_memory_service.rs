@@ -19,7 +19,7 @@ use crate::auth_org_service::AuthOrgService;
 use crate::context::AppDeps;
 use bytes::Bytes;
 use cobordum_domain::agent_config::MemoryStoreAccess;
-use cobordum_domain::audit::{AuditCategory, AuditOutcome};
+use cobordum_domain::audit::{AuditCategory, AuditOutcome, AuditRecordInput};
 use cobordum_domain::error::{DomainError, DomainResult, ErrorCode};
 use cobordum_domain::memory::{
     MemoryFileEntry, MemoryStore, validate_memory_path, validate_memory_store_name,

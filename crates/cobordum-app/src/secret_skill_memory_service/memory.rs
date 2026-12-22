@@ -410,21 +410,16 @@ impl SecretSkillMemoryService {
             .await?;
         let rec = lock_memory_store(&mut *tx, org_id, project_id, store_id).await?;
         let purged = tx.remove_memory_store(&rec, self.deps.clock.now()).await?;
-        tx.commit().await?;
-        let _ = self
-            .audit
-            .record(
-                Some(org_id),
-                Some(project_id),
-                Some(ctx.principal_id),
-                AuditCategory::System,
-                "memory_store.deleted",
-                Some(store_id.encode()),
-                AuditOutcome::Succeeded,
-                Some("api"),
-                serde_json::json!({"purged_files": purged}),
-            )
-            .await;
+        let entry = self.audit.succeeded(
+            Some(org_id),
+            Some(project_id),
+            Some(ctx.principal_id),
+            AuditCategory::System,
+            "memory_store.deleted",
+            Some(store_id.encode()),
+            serde_json::json!({"purged_files": purged}),
+        );
+        self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(purged)
     }
 
@@ -458,6 +453,7 @@ impl SecretSkillMemoryService {
             .collect())
     }
 
+    #[deprecated(note = "use delete_project_file, which checks the caller")]
     pub async fn delete_memory_file_cas(
         &self,
         store_id: PublicId,
@@ -471,12 +467,15 @@ impl SecretSkillMemoryService {
             .await
     }
 
+    /// `within` limits the search to one file or directory.
     /// In-process Rust regex search over virtual memory store (eliminates `rg` + `chroot-sandbox` + RWX PVC!).
     pub async fn search_memory_store(
         &self,
         store_id: PublicId,
+        within: Option<&str>,
         pattern: &str,
         case_insensitive: bool,
+        first_line: usize,
         limit: usize,
     ) -> DomainResult<Vec<serde_json::Value>> {
         let re_str = if case_insensitive {
@@ -486,13 +485,19 @@ impl SecretSkillMemoryService {
         };
         let re = Regex::new(&re_str)
             .map_err(|e| DomainError::validation(format!("invalid search regex: {e}")))?;
-        let files = self.deps.memory_files.list_files(store_id, None).await?;
+        let files = self.deps.memory_files.list_files(store_id, within).await?;
         let mut matches = Vec::new();
         for (path, _, _, _) in files {
+            // The listing matches a prefix, which can end inside a name.
+            if let Some(rest) = within.and_then(|within| path.strip_prefix(within))
+                && !(rest.is_empty() || rest.starts_with('/'))
+            {
+                continue;
+            }
             if let Some((bytes, _)) = self.deps.memory_files.read_file(store_id, &path).await? {
                 let text = String::from_utf8_lossy(&bytes);
                 for (line_idx, line) in text.lines().enumerate() {
-                    if re.is_match(line) {
+                    if line_idx + 1 >= first_line && re.is_match(line) {
                         matches.push(serde_json::json!({
                             "path": path,
                             "line": line_idx + 1,

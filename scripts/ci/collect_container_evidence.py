@@ -17,6 +17,7 @@ from typing import Any, Dict, List
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from container_runtime import platform_manifests, runtime_sha256  # noqa: E402
 from evidence_lib import (  # noqa: E402
+    CONTAINER_PLATFORMS,
     build_suite_envelope,
     container_spdx_identity,
     detect_git_metadata,
@@ -105,11 +106,12 @@ def main() -> int:
     parser.add_argument("--platforms", default="linux/amd64", help="Comma-separated platforms (e.g. linux/amd64,linux/arm64)")
     parser.add_argument("--postgres-image", default=DEFAULT_POSTGRES_IMAGE)
     parser.add_argument("--expected-oci-source", default="https://github.com/cobordum/cobordum")
-    parser.add_argument("--spdx-json", type=Path, help="Syft SPDX file for the published image")
+    parser.add_argument("--spdx-json", action="append", default=[], metavar="PLATFORM=PATH",
+                        help="Syft SPDX file for one published platform manifest. Repeat for each platform")
     parser.add_argument("--trivy-json", default=None, help="Optional Trivy JSON report path")
     parser.add_argument("--ghcr-image", default=None, help="Registry image name (e.g. ghcr.io/cobordum/cobordum)")
     parser.add_argument("--ghcr-digest", default=None, help="Published OCI index digest (sha256:...)")
-    parser.add_argument("--ghcr-tags", default="", help="Comma-separated published tags")
+    parser.add_argument("--ghcr-tags", default="", help="Comma-separated release tags planned for the published image")
     parser.add_argument("--pushed", action="store_true", help="Whether image was pushed to GHCR")
     parser.add_argument("--skip-runtime", action="store_true", help="Only verify Trivy + GHCR multi-arch manifest (when per-arch runtime already passed)")
     parser.add_argument("--git-sha", default=None)
@@ -601,14 +603,15 @@ def main() -> int:
 
         t0 = time.perf_counter()
         try:
-            if args.spdx_json is None:
-                raise ValueError("published image requires --spdx-json")
-            metrics["spdx_sha256"], metrics["spdx_subject_digest"] = container_spdx_identity(args.spdx_json, metrics)
+            pairs = [entry.partition("=")[::2] for entry in args.spdx_json]
+            if sorted(name for name, _ in pairs) != sorted(CONTAINER_PLATFORMS):
+                raise ValueError("published image requires one --spdx-json for each platform")
+            metrics["spdx"] = {name: container_spdx_identity(Path(path), metrics, name) for name, path in pairs}
         except (OSError, ValueError, TypeError, KeyError) as exc:
             errors.append(f"Invalid container SPDX: {exc}")
         checks.append({
             "id": "container_spdx",
-            "status": "PASS" if "spdx_sha256" in metrics else "FAIL",
+            "status": "PASS" if "spdx" in metrics else "FAIL",
             "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "details": {"image": args.image},
         })
