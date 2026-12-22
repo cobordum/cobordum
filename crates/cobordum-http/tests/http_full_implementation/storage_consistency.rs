@@ -1,9 +1,14 @@
 use super::*;
 use chrono::{DateTime, Utc};
-use cobordum_domain::audit::{AuditCategory, AuditCheckpoint, AuditOutcome};
+use cobordum_domain::audit::{
+    AuditCategory, AuditCheckpoint, AuditEntry, AuditOutcome, AuditRecordInput,
+};
+use cobordum_domain::error::DomainResult;
 use cobordum_domain::rbac::AuthContext;
 use cobordum_domain::sandbox_contract::TaintLevel;
+use cobordum_ports::storage::AuditLogPort;
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 #[tokio::test]
@@ -801,6 +806,182 @@ async fn verification_carries_a_signed_anchor_across_a_page_boundary() {
     let (unchanged, reused) = app.audit.verify_and_checkpoint(true).await.unwrap();
     assert_eq!(unchanged, check);
     assert_eq!(reused.unwrap(), checkpoint);
+}
+
+/// The real chain, with a clock and optionally one rewritten stored entry.
+struct AuditedStore {
+    inner: Arc<UnifiedSqlStore>,
+    now: std::sync::Mutex<DateTime<Utc>>,
+    rewritten: AtomicU64,
+    entries_read: AtomicU64,
+}
+
+impl cobordum_ports::clock::ClockPort for AuditedStore {
+    fn now(&self) -> DateTime<Utc> {
+        *self.now.lock().unwrap()
+    }
+}
+
+#[async_trait::async_trait]
+impl AuditLogPort for AuditedStore {
+    async fn append(&self, input: AuditRecordInput) -> DomainResult<AuditEntry> {
+        self.inner.append(input).await
+    }
+    async fn audit_tip(&self) -> DomainResult<(u64, String)> {
+        self.inner.audit_tip().await
+    }
+    async fn list(
+        &self,
+        org: Option<PublicId>,
+        after: u64,
+        limit: usize,
+    ) -> DomainResult<Vec<AuditEntry>> {
+        let mut page = AuditLogPort::list(&*self.inner, org, after, limit).await?;
+        self.entries_read
+            .fetch_add(page.len() as u64, Ordering::SeqCst);
+        for entry in &mut page {
+            if entry.sequence == self.rewritten.load(Ordering::SeqCst) {
+                entry.action = "rewritten".into();
+            }
+        }
+        Ok(page)
+    }
+    async fn save_checkpoint(&self, cp: AuditCheckpoint) -> DomainResult<()> {
+        self.inner.save_checkpoint(cp).await
+    }
+    async fn latest_checkpoint(&self) -> DomainResult<Option<AuditCheckpoint>> {
+        self.inner.latest_checkpoint().await
+    }
+    async fn checkpoint_at(&self, sequence: u64) -> DomainResult<Option<AuditCheckpoint>> {
+        self.inner.checkpoint_at(sequence).await
+    }
+}
+
+async fn audited_app() -> (Arc<AuditedStore>, Application) {
+    let inner = Arc::new(UnifiedSqlStore::connect("sqlite::memory:").await.unwrap());
+    let audited = Arc::new(AuditedStore {
+        inner: inner.clone(),
+        now: std::sync::Mutex::new(Utc::now()),
+        rewritten: AtomicU64::new(0),
+        entries_read: AtomicU64::new(0),
+    });
+    let (_, app) = spawn_server_configured(true, inner, |deps| {
+        deps.clock = audited.clone();
+        deps.audit_log = audited.clone();
+    })
+    .await;
+    (audited, app)
+}
+
+#[tokio::test]
+async fn incremental_verification_reads_only_the_checkpoint_and_newer_entries() {
+    let (store, app) = audited_app().await;
+    for _ in 0..1001 {
+        record_audit(&app).await;
+    }
+    // Without a signed anchor there is nothing to start from.
+    let (first, _) = app.audit.verify_since_checkpoint().await.unwrap();
+    assert_eq!((first.valid, first.entries_checked), (true, 1001));
+    for _ in 0..2 {
+        record_audit(&app).await;
+    }
+    store.entries_read.store(0, Ordering::SeqCst);
+    let (check, signed) = app.audit.verify_since_checkpoint().await.unwrap();
+    assert!(check.valid);
+    assert_eq!((check.entries_checked, check.tip_sequence), (2, 1003));
+    assert_eq!(store.entries_read.load(Ordering::SeqCst), 3);
+    let signed = signed.unwrap();
+    assert_eq!((signed.sequence, &signed.tip_hash), (1003, &check.tip_hash));
+    record_audit(&app).await;
+
+    for (rewritten, incremental) in [(1003, false), (1004, false), (500, true)] {
+        store.rewritten.store(rewritten, Ordering::SeqCst);
+        let (partial, _) = app.audit.verify_since_checkpoint().await.unwrap();
+        assert_eq!(partial.valid, incremental, "{rewritten}");
+        assert_eq!(partial.failure_reason.is_none(), incremental);
+        let (full, _) = app.audit.verify_and_checkpoint(false).await.unwrap();
+        assert!(!full.valid, "{rewritten}");
+    }
+}
+
+#[tokio::test]
+async fn maintenance_alternates_incremental_and_full_audit_verification() {
+    let (store, app) = audited_app().await;
+    for _ in 0..5 {
+        record_audit(&app).await;
+    }
+    let start = Utc::now();
+    // (minutes since start, rewritten entry, scope, valid)
+    for (minutes, rewritten, scope, valid) in [
+        (0, 0, "full", true),
+        (1, 0, "since_checkpoint", true),
+        // An older rewrite waits for the next full pass, as documented.
+        (59, 2, "since_checkpoint", true),
+        (60, 2, "full", false),
+        // Never fall back to the partial check after a failure.
+        (61, 2, "full", false),
+        (62, 0, "full", true),
+        (63, 5, "since_checkpoint", false),
+        (64, 0, "full", true),
+        (65, 0, "since_checkpoint", true),
+    ] {
+        *store.now.lock().unwrap() = start + chrono::Duration::minutes(minutes);
+        store.rewritten.store(rewritten, Ordering::SeqCst);
+        store.entries_read.store(0, Ordering::SeqCst);
+        let report = app.platform.run_maintenance_cycle().await.unwrap();
+        assert_eq!(report["audit_verification_scope"], scope, "{minutes}");
+        assert_eq!(report["audit_chain_valid"], valid, "{minutes}");
+        assert_eq!(report["audit_fully_verified_at"].is_null(), !valid);
+        if scope == "since_checkpoint" {
+            assert_eq!(store.entries_read.load(Ordering::SeqCst), 1);
+            assert_eq!(report["audit_entries_checked"], 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn due_inputs_are_released_before_a_failing_audit_pass() {
+    struct Unreadable(Arc<UnifiedSqlStore>);
+    #[async_trait::async_trait]
+    impl AuditLogPort for Unreadable {
+        async fn append(&self, input: AuditRecordInput) -> DomainResult<AuditEntry> {
+            self.0.append(input).await
+        }
+        async fn audit_tip(&self) -> DomainResult<(u64, String)> {
+            Err(cobordum_domain::error::DomainError::internal("unavailable"))
+        }
+        async fn list(
+            &self,
+            _: Option<PublicId>,
+            _: u64,
+            _: usize,
+        ) -> DomainResult<Vec<AuditEntry>> {
+            unreachable!("the tip is read first")
+        }
+        async fn save_checkpoint(&self, _: AuditCheckpoint) -> DomainResult<()> {
+            unreachable!("nothing was verified")
+        }
+        async fn latest_checkpoint(&self) -> DomainResult<Option<AuditCheckpoint>> {
+            Ok(None)
+        }
+        async fn checkpoint_at(&self, _: u64) -> DomainResult<Option<AuditCheckpoint>> {
+            Ok(None)
+        }
+    }
+    let store = Arc::new(UnifiedSqlStore::connect("sqlite::memory:").await.unwrap());
+    let (addr, app) = spawn_server_configured(true, store.clone(), |deps| {
+        deps.audit_log = Arc::new(Unreadable(store));
+    })
+    .await;
+    let f = Fixture::at((addr, app)).await;
+    f.hold_turn().await;
+    let due = Utc::now() + chrono::Duration::milliseconds(300);
+    let input = f.create("soon", Some(due), 201).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(f.app.platform.run_maintenance_cycle().await.is_err());
+    let id = input["id"].as_str().unwrap();
+    let row = f.app.deps.resources.get("agent_input", id).await.unwrap();
+    assert_eq!(row.unwrap().state.as_deref(), Some("received"));
 }
 
 #[tokio::test]

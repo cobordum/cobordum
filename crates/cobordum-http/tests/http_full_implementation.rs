@@ -69,6 +69,14 @@ async fn spawn_server_with_bus(
     store: Arc<UnifiedSqlStore>,
     event_bus: Arc<dyn cobordum_ports::event_bus::EventBusPort>,
 ) -> (SocketAddr, Application) {
+    spawn_server_configured(allow_insecure, store, |deps| deps.event_bus = event_bus).await
+}
+
+async fn spawn_server_configured(
+    allow_insecure: bool,
+    store: Arc<UnifiedSqlStore>,
+    configure: impl FnOnce(&mut AppDeps),
+) -> (SocketAddr, Application) {
     let ssrf = SsrfPolicy {
         allowlist: Vec::new(),
         allow_loopback: true,
@@ -80,7 +88,7 @@ async fn spawn_server_with_bus(
         ssrf_policy: ssrf.clone(),
         ..AppConfig::default()
     };
-    let deps = Arc::new(AppDeps {
+    let mut deps = AppDeps {
         config,
         clock: Arc::new(SystemClock),
         ids: Arc::new(SystemIdGenerator),
@@ -90,7 +98,7 @@ async fn spawn_server_with_bus(
         memory_files: Arc::clone(&store) as _,
         audit_log: Arc::clone(&store) as _,
         health: store as _,
-        event_bus,
+        event_bus: Arc::new(InMemoryEventBus::new()),
         rate_limiter: Arc::new(InMemoryGcraRateLimiter::new()),
         pqc_signer: Arc::new(HybridPqcSigner::generate("http-test-pqc").unwrap()),
         pqc_kem: Arc::new(HybridPqcKem::generate().unwrap()),
@@ -106,8 +114,9 @@ async fn spawn_server_with_bus(
         email: Arc::new(ConsoleEmailAdapter),
         webhook_delivery: Arc::clone(&outbound) as _,
         otel_delivery: outbound as _,
-    });
-    let app = Application::new(deps);
+    };
+    configure(&mut deps);
+    let app = Application::new(Arc::new(deps));
     let router = cobordum_http::build_router(app.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

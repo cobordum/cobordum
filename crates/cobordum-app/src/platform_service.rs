@@ -55,7 +55,7 @@ use crate::secret_skill_memory_service::{
 };
 use chrono::{DateTime, Utc};
 use cobordum_domain::agent_config::ConfigSourceFormat;
-use cobordum_domain::audit::{AuditCategory, AuditOutcome};
+use cobordum_domain::audit::{AuditCategory, AuditChainVerification, AuditOutcome};
 use cobordum_domain::bearer_token::{
     BearerTokenKind, encode_unbiased_secret_from_entropy, format_bearer_token, hash_token_sha256,
 };
@@ -243,7 +243,8 @@ pub struct PlatformService {
     runtime: AgentRuntimeService,
     secret_skill_memory: SecretSkillMemoryService,
     auth_org: AuthOrgService,
-    maintenance_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Also holds the time of the last successful full audit verification.
+    maintenance_lock: Arc<tokio::sync::Mutex<Option<DateTime<Utc>>>>,
 }
 
 impl std::fmt::Debug for PlatformService {
@@ -292,7 +293,7 @@ impl PlatformService {
             runtime,
             secret_skill_memory,
             auth_org,
-            maintenance_lock: Arc::new(tokio::sync::Mutex::new(())),
+            maintenance_lock: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -597,13 +598,13 @@ impl PlatformService {
         const LEADER: &str = "cobordum_maintenance_leader";
         // The database lease belongs to this instance. Avoid re-entering it
         // locally, and renew during long scans without a detached renewer.
-        let Ok(_guard) = self.maintenance_lock.try_lock() else {
+        let Ok(mut fully_verified) = self.maintenance_lock.try_lock() else {
             return Ok(serde_json::json!({"leader": false}));
         };
         if !self.deps.health.try_advisory_leader_lock(LEADER).await? {
             return Ok(serde_json::json!({"leader": false}));
         }
-        let work = self.run_maintenance_as_leader();
+        let work = self.run_maintenance_as_leader(&mut fully_verified);
         tokio::pin!(work);
         loop {
             tokio::select! {
@@ -618,7 +619,10 @@ impl PlatformService {
         }
     }
 
-    async fn run_maintenance_as_leader(&self) -> DomainResult<serde_json::Value> {
+    async fn run_maintenance_as_leader(
+        &self,
+        fully_verified: &mut Option<DateTime<Utc>>,
+    ) -> DomainResult<serde_json::Value> {
         let now = self.deps.clock.now();
         let reaped_locks = self.deps.events.reap_expired_runtime_locks().await?;
         let expired_daemons = self.maint_expire_daemon_runtimes(now).await?;
@@ -665,11 +669,17 @@ impl PlatformService {
         let recovered_model_usage = self.maint_recover_model_usage().await?;
         let observed_models = resources.count_live(KIND_CONFIGURED_MODEL, None).await?;
 
-        // Additional scheduled/cron/audit duties
-        let (verification, _) = self.audit.verify_and_checkpoint(true).await?;
-        self.maint_service_deliveries(CRON_DELIVERY, now).await?;
-        let fired_crons = self.maint_fire_due_cron_triggers(now).await?;
-        let fired_scheduled_inputs = self.maint_fire_due_scheduled_inputs(now).await?;
+        // Additional scheduled/cron/audit duties. A long audit pass must not
+        // delay due work, and a failing trigger must not prevent the audit.
+        let fired = async {
+            self.maint_service_deliveries(CRON_DELIVERY, now).await?;
+            let crons = self.maint_fire_due_cron_triggers(now).await?;
+            let inputs = self.maint_fire_due_scheduled_inputs(now).await?;
+            Ok::<_, DomainError>((crons, inputs))
+        }
+        .await;
+        let (verification, audit_scope) = self.maint_verify_audit(now, fully_verified).await?;
+        let (fired_crons, fired_scheduled_inputs) = fired?;
 
         let jobs = serde_json::json!({
             "reap_runtime_locks": reaped_locks,
@@ -715,6 +725,9 @@ impl PlatformService {
             "closed_abandoned_turns": closed_abandoned_turns,
             "audit_chain_valid": verification.valid,
             "audit_tip_sequence": verification.tip_sequence,
+            "audit_verification_scope": audit_scope,
+            "audit_entries_checked": verification.entries_checked,
+            "audit_fully_verified_at": *fully_verified,
             "fired_cron_triggers": fired_crons,
             "fired_scheduled_inputs": fired_scheduled_inputs,
             "cleaned_auth_records": cleaned_auth_records,
@@ -1112,5 +1125,30 @@ impl PlatformService {
             }
         }
         Ok(recovered)
+    }
+
+    /// Read the whole log at process start and once per hour, and only the
+    /// entries after the signed checkpoint in between. A failure of either
+    /// kind forces full verification until the chain is valid again.
+    async fn maint_verify_audit(
+        &self,
+        now: DateTime<Utc>,
+        fully_verified: &mut Option<DateTime<Utc>>,
+    ) -> DomainResult<(AuditChainVerification, &'static str)> {
+        let recent = fully_verified.is_some_and(|at| (now - at).abs() < chrono::Duration::hours(1));
+        let (verification, scope) = if recent {
+            (
+                self.audit.verify_since_checkpoint().await?.0,
+                "since_checkpoint",
+            )
+        } else {
+            (self.audit.verify_and_checkpoint(true).await?.0, "full")
+        };
+        if !verification.valid {
+            *fully_verified = None;
+        } else if !recent {
+            *fully_verified = Some(now);
+        }
+        Ok((verification, scope))
     }
 }
