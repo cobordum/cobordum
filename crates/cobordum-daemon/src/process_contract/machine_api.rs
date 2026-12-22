@@ -945,6 +945,74 @@ async fn runtime_protection_needs_an_inactive_daemon_and_an_observed_running_res
 }
 
 #[tokio::test]
+async fn a_hanging_machine_provider_does_not_delay_due_work() {
+    use cobordum_app::agent_runtime_service::KIND_AGENT_INPUT;
+    let tmp = tempfile::tempdir().unwrap();
+    let (f, _) = fixture(SandboxIsolationMode::Direct, tmp.path()).await;
+    let provider = MockServer::start().await;
+    let (pool, _) = pool_fixture(&f, &provider, SandboxProviderKind::E2b).await;
+    Mock::given(method("POST"))
+        .and(path("/sandboxes"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"sandboxID":"slow"})))
+        .mount(&provider)
+        .await;
+    f.call("create_machine", json!({})).await;
+    provider.reset().await;
+    let store = &f.app.deps.resources;
+    let mut machine = store
+        .list(KIND_MACHINE, None, None, Some(&pool.encode()), false)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    machine.state = Some("online".to_owned());
+    machine.payload["status"] = json!("online");
+    let mut sibling = machine.clone();
+    sibling.id = PublicId::new(IdKind::Machine).encode();
+    sibling.payload["id"] = json!(sibling.id);
+    store.upsert(machine.clone()).await.unwrap();
+    store.upsert(sibling).await.unwrap();
+    // After a slow failure, the pool's other machine waits for the next cycle.
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500).set_delay(Duration::from_secs(9)))
+        .expect(1)
+        .mount(&provider)
+        .await;
+    let now = f.app.deps.clock.now();
+    let id = PublicId::new(IdKind::AgentInput).encode();
+    machine.kind = KIND_AGENT_INPUT.to_owned();
+    machine.id.clone_from(&id);
+    machine.name = None;
+    machine.parent_id = Some(PublicId::new(IdKind::Agent).encode());
+    machine.state = Some("scheduled".to_owned());
+    machine.payload = json!({
+        "id": id, "org_id": f.agent.org_id, "project_id": f.agent.project_id,
+        "agent_id": machine.parent_id, "state": "scheduled", "content_blocks": [],
+        "input_kind": "content", "delivery_mode": "queued", "initial_taint": "trusted",
+        "scheduled_for": now + chrono::Duration::seconds(2), "backlog_order": 1,
+        "created_at": now,
+    });
+    store.upsert(machine).await.unwrap();
+    let served = async {
+        loop {
+            let input = store.get(KIND_AGENT_INPUT, &id).await.unwrap().unwrap();
+            if input.state.as_deref() != Some("scheduled") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let cycle = f.app.platform.run_maintenance_cycle();
+    tokio::pin!(cycle);
+    tokio::select! {
+        report = &mut cycle => panic!("the input waited for the provider: {report:?}"),
+        () = served => {}
+    }
+    assert_eq!(cycle.await.unwrap()["fired_scheduled_inputs"], 0);
+    provider.verify().await;
+}
+
+#[tokio::test]
 async fn launch_requests_respect_shared_quota_resume_pending_once_and_do_not_replenish() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let tmp = tempfile::tempdir().unwrap();

@@ -1,6 +1,7 @@
 //! Retain a pool machine's provider identity until deletion succeeds. A
 //! failed request or an interrupted cycle leaves a durable retry record.
 use super::*;
+use std::collections::HashSet;
 mod idle;
 use cobordum_ports::machine_provider::ProviderRuntimeState;
 
@@ -9,6 +10,8 @@ use cobordum_ports::storage::{ResourceFilter, ResourceWritePort};
 
 /// Well above the time limits of create, start and rollback together.
 const INTERRUPTED_ALLOCATION_MINUTES: i64 = 15;
+/// A failed status request that took longer counts as a hanging provider.
+const SLOW_PROVIDER: std::time::Duration = std::time::Duration::from_secs(5);
 /// A create request can still be running after its client gave up.
 const UNCONFIRMED_ALLOCATION_GRACE_MINUTES: i64 = 5;
 
@@ -49,6 +52,8 @@ impl PlatformService {
     ) -> DomainResult<usize> {
         let mut rows = StateRows::new(self.deps.resources.as_ref(), KIND_MACHINE, "online");
         let mut confirmed = 0usize;
+        // Its other machines would wait for the same endpoint.
+        let mut hanging_pools = HashSet::new();
         while let Some(row) = rows.next().await? {
             let Some(machine) = scoped_machine(&row) else {
                 continue;
@@ -59,11 +64,15 @@ impl PlatformService {
             let Some(id) = machine.provider_resource_id.as_deref() else {
                 continue;
             };
+            if hanging_pools.contains(&machine.machine_pool_id) {
+                continue;
+            }
             let Ok((pool, credentials)) =
                 maintenance_pool(&self.deps, &self.secret_skill_memory, &machine).await
             else {
                 continue;
             };
+            let started = std::time::Instant::now();
             let Ok(state) = self
                 .deps
                 .machine_provider
@@ -75,6 +84,9 @@ impl PlatformService {
                 )
                 .await
             else {
+                if started.elapsed() > SLOW_PROVIDER {
+                    hanging_pools.insert(machine.machine_pool_id);
+                }
                 continue;
             };
             confirmed += 1;

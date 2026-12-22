@@ -115,6 +115,50 @@ pub use mcp::{COBORDUM_MCP_SERVER_TOOLS, McpRequest};
 
 /// These registered jobs currently collect candidate counts. Keep their
 /// observations visible without reporting that the named work ran.
+/// How often due work repeats while machine providers are being contacted.
+const DUE_WORK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Default)]
+struct DueWork {
+    reaped_locks: usize,
+    expired_daemons: usize,
+    expired_processes: usize,
+    reaped_program_calls: usize,
+    closed_abandoned_turns: usize,
+    expired_custom_tools: usize,
+    deleted_webhook_deliveries: usize,
+    deleted_otel_deliveries: usize,
+    fired_crons: usize,
+    fired_scheduled_inputs: usize,
+    /// Reported at the end of the cycle.
+    trigger_error: Option<DomainError>,
+}
+
+impl DueWork {
+    fn add(&mut self, more: Self) {
+        self.reaped_locks += more.reaped_locks;
+        self.expired_daemons += more.expired_daemons;
+        self.expired_processes += more.expired_processes;
+        self.reaped_program_calls += more.reaped_program_calls;
+        self.closed_abandoned_turns += more.closed_abandoned_turns;
+        self.expired_custom_tools += more.expired_custom_tools;
+        self.deleted_webhook_deliveries += more.deleted_webhook_deliveries;
+        self.deleted_otel_deliveries += more.deleted_otel_deliveries;
+        self.fired_crons += more.fired_crons;
+        self.fired_scheduled_inputs += more.fired_scheduled_inputs;
+        self.trigger_error = more.trigger_error.or(self.trigger_error.take());
+    }
+}
+
+struct MachineWork {
+    provisioned: usize,
+    cleaned: usize,
+    deleted_idle: usize,
+    protected: usize,
+    deleted_denied: usize,
+    confirmed: usize,
+}
+
 const OBSERVED_ONLY_MAINTENANCE_JOBS: &[&str] = &[
     "update_assistants",
     "discover_provider_runtimes",
@@ -615,35 +659,20 @@ impl PlatformService {
         &self,
         fully_verified: &mut Option<DateTime<Utc>>,
     ) -> DomainResult<serde_json::Value> {
+        let mut due = self.maint_due_work().await?;
         let now = self.deps.clock.now();
-        let reaped_locks = self.deps.events.reap_expired_runtime_locks().await?;
-        let expired_daemons = self.maint_expire_daemon_runtimes(now).await?;
-        let expired_processes = self.maint_expire_process_tools(now).await?;
-        let reaped_program_calls = self.maint_reap_program_tool_calls(now).await?;
-        let closed_abandoned_turns = self.maint_close_abandoned_turns().await?;
-        let expired_custom_tools = self.maint_expire_custom_tools(now).await?;
         let resources = &*self.deps.resources;
         let observed_profiles = resources.count_live(KIND_AGENT_PROFILE, None).await?;
-        let deleted_webhook_deliveries = self
-            .maint_service_deliveries("webhook_delivery", now)
-            .await?;
-        let deleted_otel_deliveries = self
-            .maint_service_deliveries("otel_export_delivery", now)
-            .await?;
         let cleaned_auth_records = self.maint_cleanup_auth_state(now).await?;
         let cleaned_integration_states = self.maint_cleanup_integration_states(now).await?;
         let (cleaned_completed_inbox, cleaned_deleted_inbox) =
             self.maint_cleanup_inbox(now).await?;
         let purged_memory_files = self.deps.memory_files.purge_deleted_stores().await?;
-        let provisioned_machines = self.maint_provision_pool_machines().await?;
-        self.maint_reclaim_interrupted_allocations(now).await?;
-        let cleaned_pool_machines = self.maint_remove_pool_machines("deleting", now).await?;
-        let (deleted_idle_machines, protected_machines) =
-            self.maint_delete_idle_pool_machines(now).await?;
-        let deleted_denied_machines = self.maint_remove_pool_machines("denied", now).await?;
+        let machines = self
+            .maint_machines_while_due_work_runs(now, &mut due)
+            .await?;
         let archived_idle_agents = self.maint_archive_idle_agents(now).await?;
         let observed_pools = resources.count_live(KIND_MACHINE_POOL, None).await?;
-        let confirmed_runtimes = self.maint_confirm_provider_runtimes(now).await?;
         // A queue page is a work limit, never a bound on the reported backlog.
         let sampled_heads = resources.count_live(KIND_AGENT, Some("active")).await?;
         let (sampled_discord_demand, observed_github_integrations) =
@@ -661,41 +690,35 @@ impl PlatformService {
         let recovered_model_usage = self.maint_recover_model_usage().await?;
         let observed_models = resources.count_live(KIND_CONFIGURED_MODEL, None).await?;
 
-        // Additional scheduled/cron/audit duties. A long audit pass must not
-        // delay due work, and a failing trigger must not prevent the audit.
-        let fired = async {
-            self.maint_service_deliveries(CRON_DELIVERY, now).await?;
-            let crons = self.maint_fire_due_cron_triggers(now).await?;
-            let inputs = self.maint_fire_due_scheduled_inputs(now).await?;
-            Ok::<_, DomainError>((crons, inputs))
-        }
-        .await;
+        // A failing trigger must not prevent the audit.
         let purged_receipts = self.maint_purge_receipts(now).await;
         let (verification, audit_scope) = self.maint_verify_audit(now, fully_verified).await?;
-        let (fired_crons, fired_scheduled_inputs) = fired?;
+        if let Some(error) = due.trigger_error {
+            return Err(error);
+        }
         let purged_receipts = purged_receipts?;
 
         let jobs = serde_json::json!({
-            "reap_runtime_locks": reaped_locks,
-            "expire_daemon_runtimes": expired_daemons,
-            "expire_process_tools": expired_processes,
-            "reap_program_tool_calls": reaped_program_calls,
-            "expire_custom_tools": expired_custom_tools,
+            "reap_runtime_locks": due.reaped_locks,
+            "expire_daemon_runtimes": due.expired_daemons,
+            "expire_process_tools": due.expired_processes,
+            "reap_program_tool_calls": due.reaped_program_calls,
+            "expire_custom_tools": due.expired_custom_tools,
             "update_assistants": observed_profiles,
-            "delete_expired_webhook_deliveries": deleted_webhook_deliveries,
-            "delete_expired_otel_export_deliveries": deleted_otel_deliveries,
+            "delete_expired_webhook_deliveries": due.deleted_webhook_deliveries,
+            "delete_expired_otel_export_deliveries": due.deleted_otel_deliveries,
             "cleanup_auth_state": cleaned_auth_records,
             "cleanup_integration_states": cleaned_integration_states,
             "cleanup_completed_inbox": cleaned_completed_inbox,
             "cleanup_deleted_inbox": cleaned_deleted_inbox,
             "cleanup_memory_files": purged_memory_files,
-            "provision_pool_machines": provisioned_machines,
-            "cleanup_pool_machines": cleaned_pool_machines,
-            "delete_idle_pool_machines": deleted_idle_machines,
-            "delete_denied_pool_machines": deleted_denied_machines,
+            "provision_pool_machines": machines.provisioned,
+            "cleanup_pool_machines": machines.cleaned,
+            "delete_idle_pool_machines": machines.deleted_idle,
+            "delete_denied_pool_machines": machines.deleted_denied,
             "archive_idle_agents": archived_idle_agents,
             "discover_provider_runtimes": observed_pools,
-            "confirm_provider_runtimes": confirmed_runtimes,
+            "confirm_provider_runtimes": machines.confirmed,
             "sample_execution_heads": sampled_heads,
             "sample_discord_demand": sampled_discord_demand,
             "sample_event_webhook_backlog": sampled_webhook_backlog,
@@ -714,28 +737,102 @@ impl PlatformService {
             "jobs_executed": MAINTENANCE_JOB_NAMES.len() - OBSERVED_ONLY_MAINTENANCE_JOBS.len(),
             "jobs_observed_only": OBSERVED_ONLY_MAINTENANCE_JOBS,
             "jobs": jobs,
-            "runtime_protection_deletions": protected_machines,
-            "reaped_runtime_locks": reaped_locks,
-            "closed_abandoned_turns": closed_abandoned_turns,
+            "runtime_protection_deletions": machines.protected,
+            "reaped_runtime_locks": due.reaped_locks,
+            "closed_abandoned_turns": due.closed_abandoned_turns,
             "audit_chain_valid": verification.valid,
             "audit_tip_sequence": verification.tip_sequence,
             "audit_verification_scope": audit_scope,
             "audit_entries_checked": verification.entries_checked,
             "audit_fully_verified_at": *fully_verified,
             "purged_receipts": purged_receipts,
-            "fired_cron_triggers": fired_crons,
-            "fired_scheduled_inputs": fired_scheduled_inputs,
+            "fired_cron_triggers": due.fired_crons,
+            "fired_scheduled_inputs": due.fired_scheduled_inputs,
             "cleaned_auth_records": cleaned_auth_records,
-            "expired_daemon_runtimes": expired_daemons,
-            "expired_custom_tools": expired_custom_tools,
-            "expired_process_tools": expired_processes,
+            "expired_daemon_runtimes": due.expired_daemons,
+            "expired_custom_tools": due.expired_custom_tools,
+            "expired_process_tools": due.expired_processes,
             "archived_idle_agents": archived_idle_agents,
-            "confirmed_provider_runtimes": confirmed_runtimes,
-            "deleted_idle_pool_machines": deleted_idle_machines,
+            "confirmed_provider_runtimes": machines.confirmed,
+            "deleted_idle_pool_machines": machines.deleted_idle,
             "purged_memory_files": purged_memory_files,
             "cleaned_inbox_records": cleaned_completed_inbox + cleaned_deleted_inbox,
             "pending_agent_backlog": pending_agent_backlog,
         }))
+    }
+
+    /// Work with a deadline. It never waits for another service.
+    async fn maint_due_work(&self) -> DomainResult<DueWork> {
+        let now = self.deps.clock.now();
+        let mut due = DueWork {
+            reaped_locks: self.deps.events.reap_expired_runtime_locks().await?,
+            expired_daemons: self.maint_expire_daemon_runtimes(now).await?,
+            expired_processes: self.maint_expire_process_tools(now).await?,
+            reaped_program_calls: self.maint_reap_program_tool_calls(now).await?,
+            closed_abandoned_turns: self.maint_close_abandoned_turns().await?,
+            expired_custom_tools: self.maint_expire_custom_tools(now).await?,
+            deleted_webhook_deliveries: self
+                .maint_service_deliveries("webhook_delivery", now)
+                .await?,
+            deleted_otel_deliveries: self
+                .maint_service_deliveries("otel_export_delivery", now)
+                .await?,
+            ..DueWork::default()
+        };
+        let fired = async {
+            self.maint_service_deliveries(CRON_DELIVERY, now).await?;
+            due.fired_crons = self.maint_fire_due_cron_triggers(now).await?;
+            due.fired_scheduled_inputs = self.maint_fire_due_scheduled_inputs(now).await?;
+            Ok::<_, DomainError>(())
+        }
+        .await;
+        due.trigger_error = fired.err();
+        Ok(due)
+    }
+
+    /// One organization's machine provider can hang for minutes. Meanwhile,
+    /// keep serving the due work of all organizations. Both run in this task,
+    /// so losing the leader lease stops them together.
+    async fn maint_machines_while_due_work_runs(
+        &self,
+        now: DateTime<Utc>,
+        due: &mut DueWork,
+    ) -> DomainResult<MachineWork> {
+        let (finished, mut machines_done) = tokio::sync::oneshot::channel::<()>();
+        let machines = async {
+            let result = self.maint_machines(now).await;
+            drop(finished);
+            result
+        };
+        let due_work = async {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut machines_done => return,
+                    () = tokio::time::sleep(DUE_WORK_INTERVAL) => {}
+                }
+                match self.maint_due_work().await {
+                    Ok(more) => due.add(more),
+                    Err(error) => tracing::error!(%error, "due work failed; retrying"),
+                }
+            }
+        };
+        tokio::join!(machines, due_work).0
+    }
+
+    async fn maint_machines(&self, now: DateTime<Utc>) -> DomainResult<MachineWork> {
+        let provisioned = self.maint_provision_pool_machines().await?;
+        self.maint_reclaim_interrupted_allocations(now).await?;
+        let cleaned = self.maint_remove_pool_machines("deleting", now).await?;
+        let (deleted_idle, protected) = self.maint_delete_idle_pool_machines(now).await?;
+        Ok(MachineWork {
+            provisioned,
+            cleaned,
+            deleted_idle,
+            protected,
+            deleted_denied: self.maint_remove_pool_machines("denied", now).await?,
+            confirmed: self.maint_confirm_provider_runtimes(now).await?,
+        })
     }
 
     async fn maint_fire_due_scheduled_inputs(&self, now: DateTime<Utc>) -> DomainResult<usize> {
