@@ -1133,11 +1133,18 @@ async fn discord_validates_signed_application_and_routes_only_the_selected_chann
         send(body, status).await;
         assert_eq!(f.inputs(&f.agent).await.len(), expected);
     }
+    // A completion request comes before the user submits anything.
+    let body = json!({"application_id":"12","channel_id":"321","id":"2","type":4,
+        "data":{"name":"deploy","options":[{"name":"env","value":"pr","focused":true}]}});
+    send(body, 200).await;
+    assert_eq!(f.inputs(&f.agent).await.len(), 1);
     // The agent sees the command, every option and the button.
     for (index, (kind, data, text)) in [
         (2, json!({"name":"review","options":[{"name":"pr","type":4,"value":42}]}), "review pr=42"),
         (2, json!({"name":"deploy","options":[{"name":"env","value":"prod"},{"name":"dry","value":true}]}), "deploy env=prod dry=true"),
         (2, json!({"name":"ask","options":[{"name":"question","options":[{"name":"text","value":"why?"}]}]}), "ask question text=why?"),
+        (2, json!({"name":"Fix this","type":3,"target_id":"55","resolved":{"messages":{"55":{"content":"Login fails"}}}}), "Fix this message=55: Login fails"),
+        (2, json!({"name":"Greet","type":2,"target_id":"77"}), "Greet user=77"),
         (3, json!({"custom_id":"abort","component_type":2}), "abort"),
         (3, json!({"custom_id":"env","values":["prod","eu"]}), "env=prod,eu"),
         (5, json!({"custom_id":"form","components":[{"components":[{"custom_id":"name","value":"Ada"}]}]}), "form name=Ada"),

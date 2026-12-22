@@ -713,6 +713,11 @@ pub(super) async fn discord_interactions_webhook(
     if body.get("type").and_then(serde_json::Value::as_u64) == Some(1) {
         return Ok(Json(serde_json::json!({"type": 1})));
     }
+    // Discord completes an option while the user is still typing.
+    if body["type"] == 4 {
+        let none = serde_json::json!({"type": 8, "data": {"choices": []}});
+        return Ok(Json(none));
+    }
 
     let custom_id = body
         .pointer("/data/custom_id")
@@ -820,7 +825,7 @@ fn plain(value: &Value) -> Option<String> {
     }
 }
 
-/// `deploy env=prod` for a command, `question text=why?` for a subcommand, and
+/// `deploy env=prod` for a command, `ask question text=why?` for a subcommand, and
 /// the ID with the chosen values for a button, a menu or a form.
 fn discord_text(body: &Value) -> String {
     fn collect(item: &Value, words: &mut Vec<String>) {
@@ -844,7 +849,16 @@ fn discord_text(body: &Value) -> String {
         }
     }
     let mut words = Vec::new();
-    collect(&body["data"], &mut words);
+    let data = &body["data"];
+    collect(data, &mut words);
+    // A command from the menu of a message or a user has no options.
+    if let Some(target) = data["target_id"].as_str() {
+        match data["resolved"]["messages"][target]["content"].as_str() {
+            Some(content) => words.push(format!("message={target}: {content}")),
+            None if data["type"] == 3 => words.push(format!("message={target}")),
+            None => words.push(format!("user={target}")),
+        }
+    }
     if words.is_empty() {
         let content = body
             .pointer("/data/content")
