@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 mod execution_inputs;
@@ -5733,6 +5734,27 @@ struct LoadedImportSource {
     // Compilation is synchronous. Only portable exports need to record
     // selected files, including inherited dependencies and imported prompts.
     consumed: Option<std::cell::RefCell<BTreeSet<String>>>,
+    // Many components can extend one shared base. Parse each file once.
+    workers: ParsedFiles<RawWorker>,
+    automations: ParsedFiles<RawAutomation>,
+    scorers: ParsedFiles<RawScorer>,
+}
+
+type ParsedFiles<T> = std::cell::RefCell<BTreeMap<String, Rc<T>>>;
+
+fn parse_once<T>(
+    files: &ParsedFiles<T>,
+    path: &str,
+    parse: impl FnOnce() -> DomainResult<T>,
+) -> DomainResult<Rc<T>> {
+    if let Some(parsed) = files.borrow().get(path) {
+        return Ok(Rc::clone(parsed));
+    }
+    let parsed = Rc::new(parse()?);
+    files
+        .borrow_mut()
+        .insert(path.to_owned(), Rc::clone(&parsed));
+    Ok(parsed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5889,14 +5911,16 @@ impl LoadedImportSource {
         path: &str,
         content: &str,
         local_files: &BTreeMap<String, String>,
-    ) -> DomainResult<RawWorker> {
-        let ctx = format!("@{}/{path}", self.alias);
-        let mut raw = parse_raw_worker(content, &ctx, false, Some(&self.alias))?;
-        self.qualify_runner(&mut raw.runner, local_files);
-        for caller in raw.spawnable_by.iter_mut().flatten() {
-            self.qualify_worker(caller, local_files);
-        }
-        Ok(raw)
+    ) -> DomainResult<Rc<RawWorker>> {
+        parse_once(&self.workers, path, || {
+            let ctx = format!("@{}/{path}", self.alias);
+            let mut raw = parse_raw_worker(content, &ctx, false, Some(&self.alias))?;
+            self.qualify_runner(&mut raw.runner, local_files);
+            for caller in raw.spawnable_by.iter_mut().flatten() {
+                self.qualify_worker(caller, local_files);
+            }
+            Ok(raw)
+        })
     }
 
     fn raw_automation(
@@ -5904,14 +5928,16 @@ impl LoadedImportSource {
         path: &str,
         content: &str,
         local_files: &BTreeMap<String, String>,
-    ) -> DomainResult<RawAutomation> {
-        let ctx = format!("@{}/{path}", self.alias);
-        let mut raw = parse_raw_automation(content, &ctx, false, Some(&self.alias))?;
-        self.qualify_runner(&mut raw.runner, local_files);
-        if let Some(worker) = &mut raw.worker {
-            self.qualify_worker(worker, local_files);
-        }
-        Ok(raw)
+    ) -> DomainResult<Rc<RawAutomation>> {
+        parse_once(&self.automations, path, || {
+            let ctx = format!("@{}/{path}", self.alias);
+            let mut raw = parse_raw_automation(content, &ctx, false, Some(&self.alias))?;
+            self.qualify_runner(&mut raw.runner, local_files);
+            if let Some(worker) = &mut raw.worker {
+                self.qualify_worker(worker, local_files);
+            }
+            Ok(raw)
+        })
     }
 
     fn raw_scorer(
@@ -5919,16 +5945,18 @@ impl LoadedImportSource {
         path: &str,
         content: &str,
         local_files: &BTreeMap<String, String>,
-    ) -> DomainResult<RawScorer> {
-        let ctx = format!("@{}/{path}", self.alias);
-        let mut raw = parse_raw_scorer(content, &ctx, false, Some(&self.alias))?;
-        self.qualify_runner(&mut raw.runner, local_files);
-        if let Some(ScorerTarget::Workers { workers }) = &mut raw.target {
-            for worker in workers {
-                self.qualify_worker(worker, local_files);
+    ) -> DomainResult<Rc<RawScorer>> {
+        parse_once(&self.scorers, path, || {
+            let ctx = format!("@{}/{path}", self.alias);
+            let mut raw = parse_raw_scorer(content, &ctx, false, Some(&self.alias))?;
+            self.qualify_runner(&mut raw.runner, local_files);
+            if let Some(ScorerTarget::Workers { workers }) = &mut raw.target {
+                for worker in workers {
+                    self.qualify_worker(worker, local_files);
+                }
             }
-        }
-        Ok(raw)
+            Ok(raw)
+        })
     }
 
     fn has_any_selection_filters(&self, kind: SharedKind) -> bool {
@@ -6570,6 +6598,9 @@ fn compile_factory(
                         files: sub_files,
                         exports,
                         consumed: inputs.is_some().then(Default::default),
+                        workers: ParsedFiles::default(),
+                        automations: ParsedFiles::default(),
+                        scorers: ParsedFiles::default(),
                     },
                 );
             }
@@ -8998,7 +9029,7 @@ fn resolve_automation(
             ancestors.insert(base_key.clone());
             let base_raw = src.raw_automation(&spath, base_md, local_files)?;
             let mut merged = merge_raw_automation(&base_raw, raw);
-            merged.extends = base_raw.extends;
+            merged.extends = base_raw.extends.clone();
             if merged.extends.is_some() {
                 let res = resolve_automation(
                     canonical_name,
@@ -9405,7 +9436,7 @@ fn resolve_scorer(
             ancestors.insert(base_key.clone());
             let base_raw = src.raw_scorer(&spath, base_md, local_files)?;
             let mut merged = merge_raw_scorer(&base_raw, raw);
-            merged.extends = base_raw.extends;
+            merged.extends = base_raw.extends.clone();
             if merged.extends.is_some() {
                 let res = resolve_scorer(
                     canonical_slug,
