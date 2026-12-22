@@ -92,6 +92,7 @@ use cobordum_domain::error::{DomainError, DomainResult, ErrorCode};
 use cobordum_domain::eval::EvalCase;
 use cobordum_domain::events::{AgentEvent, ContentBlock};
 use cobordum_domain::execution::{AgentInputDeliveryMode, AgentInputState, ToolCallOutcome};
+use cobordum_domain::identity::normalize_email;
 use cobordum_domain::integration::{Integration, IntegrationKind, IntegrationSubscription};
 use cobordum_domain::interaction::{
     AgentInteraction, AgentInteractionState, InteractionAnswer, InteractionResolution,
@@ -837,6 +838,32 @@ async fn get_pqc_public_keys(State(app): State<Application>) -> Json<serde_json:
 
 // ==================== AUTH, OAUTH2 PKCE, DEVICE FLOW & PASSWORD RESET ROUTES ====================
 
+/// The longest OAuth client ID or scope list accepted before a caller signs in.
+const MAX_ANONYMOUS_FIELD_BYTES: usize = 2048;
+
+/// Consume one attempt from a bucket. Key identity buckets by the normalized
+/// value the service uses, or a respelling of one account gets a fresh limit.
+async fn limit_attempts(
+    app: &Application,
+    key: &str,
+    per_minute: u64,
+    message: &str,
+) -> DomainResult<()> {
+    let decision = app
+        .deps
+        .rate_limiter
+        .check(key, per_minute, 60, per_minute)
+        .await?;
+    if decision.allowed {
+        Ok(())
+    } else {
+        Err(DomainError::rate_limited(
+            message,
+            decision.retry_after_seconds,
+        ))
+    }
+}
+
 #[derive(Deserialize)]
 struct SignupReq {
     email: String,
@@ -846,15 +873,12 @@ async fn auth_signup(
     State(app): State<Application>,
     Json(req): Json<SignupReq>,
 ) -> ApiResult<impl IntoResponse> {
-    let key = format!("auth:signup:{}", req.email.trim().to_ascii_lowercase());
-    let rl = app.deps.rate_limiter.check(&key, 5, 60, 5).await?;
-    if !rl.allowed {
-        return Err(ApiError(DomainError::rate_limited(
-            "too many signup attempts; try again later",
-            rl.retry_after_seconds,
-        )));
-    }
-    let _ = app.auth_org.signup_request(&req.email).await?;
+    let message = "too many signup attempts; try again later";
+    let email = normalize_email(&req.email)?;
+    limit_attempts(&app, &format!("auth:signup:{email}"), 5, message).await?;
+    // A caller can rotate the address, and each accepted request sends mail.
+    limit_attempts(&app, "auth:signup", 600, message).await?;
+    let _ = app.auth_org.signup_request(&email).await?;
     Ok((
         StatusCode::ACCEPTED,
         Json(serde_json::json!({"status": "ok"})),
@@ -898,15 +922,15 @@ async fn auth_login(
     State(app): State<Application>,
     Json(req): Json<LoginReq>,
 ) -> ApiResult<impl IntoResponse> {
-    let key = format!("auth:login:{}", req.email.trim().to_ascii_lowercase());
-    let rl = app.deps.rate_limiter.check(&key, 10, 60, 10).await?;
-    if !rl.allowed {
-        return Err(ApiError(DomainError::rate_limited(
-            "too many login attempts; try again later",
-            rl.retry_after_seconds,
-        )));
-    }
-    let tokens = app.auth_org.login(&req.email, &req.password).await?;
+    let email = normalize_email(&req.email)?;
+    limit_attempts(
+        &app,
+        &format!("auth:login:{email}"),
+        10,
+        "too many login attempts; try again later",
+    )
+    .await?;
+    let tokens = app.auth_org.login(&email, &req.password).await?;
     Ok(session_cookie_response(&app, tokens))
 }
 
@@ -919,18 +943,15 @@ async fn auth_password_reset_request(
     State(app): State<Application>,
     Json(req): Json<PasswordResetRequestReq>,
 ) -> ApiResult<impl IntoResponse> {
-    let key = format!(
-        "auth:pw_reset_req:{}",
-        req.email.trim().to_ascii_lowercase()
-    );
-    let rl = app.deps.rate_limiter.check(&key, 5, 60, 5).await?;
-    if !rl.allowed {
-        return Err(ApiError(DomainError::rate_limited(
-            "too many password reset requests; try again later",
-            rl.retry_after_seconds,
-        )));
-    }
-    let _ = app.auth_org.request_password_reset(&req.email).await?;
+    let email = normalize_email(&req.email)?;
+    limit_attempts(
+        &app,
+        &format!("auth:pw_reset_req:{email}"),
+        5,
+        "too many password reset requests; try again later",
+    )
+    .await?;
+    let _ = app.auth_org.request_password_reset(&email).await?;
     Ok((
         StatusCode::ACCEPTED,
         Json(serde_json::json!({"status": "ok"})),
@@ -1222,14 +1243,13 @@ async fn auth_device_code(
         .and_then(serde_json::Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("openid email mcp");
-    let rl_key = format!("auth:device_code:{client_id}");
-    let rl = app.deps.rate_limiter.check(&rl_key, 30, 60, 30).await?;
-    if !rl.allowed {
-        return Err(ApiError(DomainError::rate_limited(
-            "too many device code requests",
-            rl.retry_after_seconds,
-        )));
+    if client_id.len().max(scope.len()) > MAX_ANONYMOUS_FIELD_BYTES {
+        return Err(DomainError::validation("client_id or scope is too long").into());
     }
+    let message = "too many device code requests";
+    limit_attempts(&app, &format!("auth:device_code:{client_id}"), 30, message).await?;
+    // A caller can rotate the client ID, and each request stores a row.
+    limit_attempts(&app, "auth:device_code", 1200, message).await?;
     let flow = app.auth_org.create_device_flow(client_id, scope).await?;
     Ok(Json(flow))
 }

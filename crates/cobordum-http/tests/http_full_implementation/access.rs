@@ -1039,3 +1039,40 @@ async fn organization_and_project_replays_recheck_access_and_return_current_reco
 
 #[path = "access_deletion.rs"]
 mod deletion;
+
+#[tokio::test]
+async fn anonymous_limits_follow_the_account_and_reject_unbounded_identifiers() {
+    let (addr, app) = spawn_server(true).await;
+    let client = reqwest::Client::new();
+    let post = |path: &str, body: Value| {
+        client
+            .post(format!("http://{addr}/api/auth/{path}"))
+            .json(&body)
+            .send()
+    };
+    let login = |email: &str| post("login", json!({"email":email, "password":"wrong"}));
+    for _ in 0..10 {
+        assert_eq!(login("mark@kk.example").await.unwrap().status(), 401);
+    }
+    // U+212A lowercases to an ASCII k and names the same account.
+    let respelled = login("MAR\u{212a}@kk.example").await.unwrap();
+    assert_eq!(respelled.status(), 429);
+    assert!(respelled.headers().contains_key("retry-after"));
+
+    let long = "x".repeat(4096);
+    for path in ["login", "signup", "password-reset/request"] {
+        let body = json!({"email":format!("{long}@example.org"), "password":"wrong"});
+        assert_eq!(post(path, body).await.unwrap().status(), 400);
+    }
+    for body in [
+        json!({"client_id":long, "scope":"mcp"}),
+        json!({"client_id":"cli", "scope":"mcp ".repeat(1024)}),
+    ] {
+        assert_eq!(post("device/code", body).await.unwrap().status(), 400);
+    }
+    let flows = app
+        .deps
+        .resources
+        .list(KIND_DEVICE_FLOW, None, None, None, true);
+    assert!(flows.await.unwrap().is_empty());
+}

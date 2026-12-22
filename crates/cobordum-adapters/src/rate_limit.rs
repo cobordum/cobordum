@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use cobordum_domain::error::DomainResult;
 use cobordum_ports::rate_limit::{RateLimitDecision, RateLimiterPort};
 use dashmap::DashMap;
+use sha2::{Digest as _, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -14,8 +15,9 @@ const MAX_SAFE_DURATION_SECS: f64 = 365.0 * 24.0 * 3600.0;
 
 #[derive(Debug)]
 pub struct InMemoryGcraRateLimiter {
-    /// Theoretical Arrival Time (TAT) per bucket key.
-    tat_map: DashMap<String, Instant>,
+    /// Theoretical Arrival Time (TAT) per bucket key. Keys can contain input
+    /// from anonymous callers, so store a digest to fix the size of each entry.
+    tat_map: DashMap<[u8; 32], Instant>,
     started_at: Instant,
     /// Elapsed seconds since `started_at` of the last eviction pass (throttles O(N) sweeps to <= 1/sec).
     last_evict_sec: AtomicU64,
@@ -85,6 +87,7 @@ impl RateLimiterPort for InMemoryGcraRateLimiter {
             });
         }
         let now = Instant::now();
+        let bucket_key: [u8; 32] = Sha256::digest(bucket_key.as_bytes()).into();
 
         // Throttled expired-entry sweep (at most once per second) prevents O(N) scans per request.
         if self.tat_map.len() >= EVICTION_THRESHOLD {
@@ -92,7 +95,7 @@ impl RateLimiterPort for InMemoryGcraRateLimiter {
         }
 
         // Enforce hard bucket cap so key-spray DoS cannot grow memory unboundedly.
-        if !self.tat_map.contains_key(bucket_key) && self.tat_map.len() >= self.max_buckets {
+        if !self.tat_map.contains_key(&bucket_key) && self.tat_map.len() >= self.max_buckets {
             let _ = self.maybe_evict_expired(now);
             if self.tat_map.len() >= self.max_buckets {
                 return Ok(RateLimitDecision {
@@ -116,7 +119,7 @@ impl RateLimiterPort for InMemoryGcraRateLimiter {
         let burst_tolerance =
             Self::safe_duration_from_secs(burst_secs).unwrap_or(emission_interval);
 
-        let mut entry = self.tat_map.entry(bucket_key.to_owned()).or_insert(now);
+        let mut entry = self.tat_map.entry(bucket_key).or_insert(now);
         let tat = (*entry).max(now);
         let new_tat = tat.checked_add(emission_interval).unwrap_or(tat);
         let allow_at = new_tat.checked_sub(burst_tolerance).unwrap_or(now);

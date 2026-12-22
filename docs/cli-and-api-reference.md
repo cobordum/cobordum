@@ -165,7 +165,7 @@ Enforced on every authenticated API request:
 | **Read** (`GET`, `HEAD`, `OPTIONS`) | `100,000` requests | `3,600s` (1 hour) | `1,000` |
 | **Mutating** (`POST`, `PUT`, `PATCH`, `DELETE`) | `50,000` requests | `3,600s` (1 hour) | `1,000` |
 
-Auth endpoints apply tighter per-identity GCRA buckets (`auth_signup`: 5/min, `auth_login`: 10/min, `auth_password_reset_request`: 5/min, `auth_device_code`: 30/min).
+Auth endpoints apply tighter per-identity GCRA buckets (`auth_signup`: 5/min, `auth_login`: 10/min, `auth_password_reset_request`: 5/min, `auth_device_code`: 30/min). Email buckets use the normalized address, so case and Unicode variants of one account share a limit. Each API process also accepts at most 600 signups and 1,200 device codes per minute in total. A device code request rejects a `client_id` or `scope` longer than 2,048 bytes.
 
 ### Retrying an agent input
 
