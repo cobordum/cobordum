@@ -105,6 +105,24 @@ fn install_replaces_the_running_daemon_and_stop_finds_it() {
 }
 
 #[test]
+fn the_installed_daemon_ignores_variables_that_a_flag_overrode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let _cleanup = Installed(dir);
+    let (flag, inherited) = (dir.join("flag.sock"), dir.join("env.sock"));
+    let output = daemon(dir)
+        .env("COBORDUM_DAEMON_IPC_SOCK", &inherited)
+        .arg("--ipc-socket")
+        .arg(&flag)
+        .arg("install")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    eventually("the daemon listens on the saved socket", || flag.exists());
+    assert!(!inherited.exists());
+}
+
+#[test]
 fn stop_never_signals_an_unrelated_process_named_by_a_stale_pid_file() {
     let tmp = tempfile::tempdir().unwrap();
     let mut unrelated = Reaped(Command::new("sleep").arg("60").spawn().unwrap());

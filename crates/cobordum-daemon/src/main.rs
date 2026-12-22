@@ -72,12 +72,9 @@ const DEFAULT_API_URL: &str = "http://localhost:8000/api/v1";
     about = "Cobordum outbound machine daemon with PQC grant verification"
 )]
 struct DaemonCli {
-    #[arg(
-        long,
-        env = "COBORDUM_API_URL",
-        default_value = DEFAULT_API_URL
-    )]
-    api_url: String,
+    /// Control-plane base URL. If this is omitted, the installed one applies, or else http://localhost:8000/api/v1.
+    #[arg(long, env = "COBORDUM_API_URL")]
+    api_url: Option<String>,
 
     #[arg(long, env = "COBORDUM_MACHINE_TOKEN")]
     machine_token: Option<String>,
@@ -1789,11 +1786,11 @@ fn connection_settings(
     cli: &DaemonCli,
     saved: Option<&DaemonConfigFile>,
 ) -> (String, bool, Option<String>) {
-    let api_url = saved
-        .filter(|_| cli.api_url == DEFAULT_API_URL)
-        .map_or(&cli.api_url, |saved| &saved.api_url);
     (
-        api_url.clone(),
+        cli.api_url
+            .clone()
+            .or_else(|| saved.map(|saved| saved.api_url.clone()))
+            .unwrap_or_else(|| DEFAULT_API_URL.to_owned()),
         cli.require_pqc_grants
             .unwrap_or_else(|| saved.is_some_and(|saved| saved.require_pqc_grants)),
         cli.broker_pubkey_json
@@ -1886,7 +1883,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .and_then(|c| c.ipc_socket.as_ref())
                     .map_or_else(|| state_dir.join("daemon.sock"), PathBuf::from);
                 instance::stop(&state_dir, &running_socket).await?;
-                let pid = instance::spawn_detached(&state_dir, None).await?;
+                let pid = instance::spawn_installed(&state_dir).await?;
                 println!(
                     "{}",
                     serde_json::json!({
@@ -1935,7 +1932,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "status": if pid.is_some() { "running" } else { "stopped" },
                     "pid": pid,
                     "configured": saved_cfg.is_some(),
-                    "api_url": saved_cfg.as_ref().map(|c| c.api_url.as_str()).unwrap_or(cli.api_url.as_str()),
+                    "api_url": connection_settings(&cli, saved_cfg.as_ref()).0,
                     "ipc_socket": ipc_socket.display().to_string(),
                     "ipc_socket_exists": ipc_socket.exists(),
                     "state_dir": state_dir.display().to_string(),
@@ -2336,6 +2333,8 @@ mod tests {
             settings(&[], None),
             (DEFAULT_API_URL.to_owned(), false, None)
         );
+        let local = format!("--api-url={DEFAULT_API_URL}");
+        assert_eq!(settings(&[&local], Some(&saved)).0, DEFAULT_API_URL);
         let changed = ["--api-url=https://new/api/v1", "--require-pqc-grants=false"];
         let (api_url, required, _) = settings(&changed, Some(&saved));
         assert_eq!((api_url.as_str(), required), ("https://new/api/v1", false));

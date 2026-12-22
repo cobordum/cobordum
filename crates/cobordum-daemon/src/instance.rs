@@ -217,17 +217,41 @@ fn remove_leftovers(state_dir: &Path, ipc_socket: &Path) {
 }
 
 /// Start a detached daemon and report success only once it owns `state_dir`.
+/// Start with exactly the settings that `install` saved. A flag can have
+/// overridden a variable that the new process would inherit.
+pub(super) async fn spawn_installed(state_dir: &Path) -> Result<u32, Box<dyn std::error::Error>> {
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    for variable in [
+        "COBORDUM_API_URL",
+        "COBORDUM_MACHINE_TOKEN",
+        "COBORDUM_DAEMON_IPC_SOCK",
+        "COBORDUM_BROKER_PUBKEY_JSON",
+        "COBORDUM_REQUIRE_PQC_GRANTS",
+    ] {
+        cmd.env_remove(variable);
+    }
+    spawn(cmd, state_dir).await
+}
+
 pub(super) async fn spawn_detached(
     state_dir: &Path,
     machine_token: Option<&str>,
 ) -> Result<u32, Box<dyn std::error::Error>> {
     let mut cmd = std::process::Command::new(std::env::current_exe()?);
-    cmd.arg("--state-dir").arg(state_dir);
     // Pass token via environment variable rather than CLI argv so it is never visible in `ps`.
     if let Some(token) = machine_token {
         cmd.env("COBORDUM_MACHINE_TOKEN", token);
     }
+    spawn(cmd, state_dir).await
+}
+
+async fn spawn(
+    mut cmd: std::process::Command,
+    state_dir: &Path,
+) -> Result<u32, Box<dyn std::error::Error>> {
     let mut child = cmd
+        .arg("--state-dir")
+        .arg(state_dir)
         .arg("start")
         .arg("--no-service")
         .stdin(Stdio::null())
