@@ -2345,6 +2345,7 @@ mod tests {
             panic!("expected Report message for terminated proc");
         };
         assert_eq!(ev2["state"], "killed");
+        assert_eq!(ev2["exit_code"], -1);
     }
 
     #[test]

@@ -58,6 +58,10 @@ impl SupervisedChild {
         self.child.wait().await
     }
 
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
     pub async fn terminate(&mut self) -> io::Result<ExitStatus> {
         #[cfg(unix)]
         let signalled = self.signal_group(rustix::process::Signal::KILL).is_ok();

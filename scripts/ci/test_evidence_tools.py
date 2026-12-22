@@ -673,7 +673,7 @@ class TestEvidenceTools(unittest.TestCase):
         template = make_suite(suite, sample_metrics(suite))
         self.assertEqual(verify(template), [])
         summary = render_evidence_summary.key_metrics_summary(suite, template["metrics"])
-        self.assertIn("348 unsat in 45 files", summary)
+        self.assertIn("350 unsat in 45 files", summary)
         self.assertIn("47,756 Rust comparisons", summary)
         for check in template["checks"]:
             if "exit_code" not in check["details"]:

@@ -4,6 +4,7 @@
 use super::*;
 use cobordum_adapters::machine_providers::{SupervisedChild, read_bounded_pipe};
 use serde_json::json;
+use std::process::ExitStatus;
 
 struct Control {
     action: ProcessAction,
@@ -120,6 +121,28 @@ impl ProcessSupervisor {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ChildEnd {
+    Observed(ExitStatus),
+    Stopped,
+}
+
+async fn stop_child(child: &mut SupervisedChild) -> std::io::Result<ChildEnd> {
+    // A control can win select! even when the child has already exited.
+    // Killing an already reaped child can return Ok on both platforms.
+    if let Some(status) = child.try_wait()? {
+        return Ok(ChildEnd::Observed(status));
+    }
+    let status = child.terminate().await?;
+    // Windows returns a numeric code even after a forced stop. Unix can
+    // distinguish a concurrent normal exit from death by signal.
+    if status.success() || (!cfg!(windows) && status.code().is_some()) {
+        Ok(ChildEnd::Observed(status))
+    } else {
+        Ok(ChildEnd::Stopped)
+    }
+}
+
 async fn supervise(
     mut child: SupervisedChild,
     timeout: u64,
@@ -151,12 +174,15 @@ async fn supervise(
     let mut reason = None;
     let status = loop {
         tokio::select! {
-            result = child.wait() => break result,
+            result = child.wait() => break result.map(ChildEnd::Observed),
             _ = tokio::time::sleep_until(deadline) => {
-                reason = Some(format!("command timed out after {timeout}s"));
-                break child.terminate().await;
+                let end = stop_child(&mut child).await;
+                if matches!(end, Ok(ChildEnd::Stopped)) {
+                    reason = Some(format!("command timed out after {timeout}s"));
+                }
+                break end;
             }
-            _ = canceled.changed() => break child.terminate().await,
+            _ = canceled.changed() => break stop_child(&mut child).await,
             Some(Control {action, reply}) = actions.recv() => {
                 let result = match action {
                     ProcessAction::WriteStdin(data) => {
@@ -173,9 +199,13 @@ async fn supervise(
                     }
                     ProcessAction::Interrupt => child.interrupt().map_err(|error| error.to_string()),
                     ProcessAction::Terminate => {
-                        let status = child.terminate().await;
-                        let _ = reply.send(status.as_ref().map(|_| ()).map_err(ToString::to_string));
-                        break status;
+                        let end = stop_child(&mut child).await;
+                        let _ = reply.send(match &end {
+                            Ok(ChildEnd::Stopped) => Ok(()),
+                            Ok(ChildEnd::Observed(_)) => Err("process already exited".to_owned()),
+                            Err(error) => Err(error.to_string()),
+                        });
+                        break end;
                     }
                 };
                 let _ = reply.send(result);
@@ -185,8 +215,9 @@ async fn supervise(
     drop(actions);
     drop(stdin);
     let (state, code) = match status {
-        Ok(_) if reason.is_some() => ("timed_out", -1),
-        Ok(status) => match status.code() {
+        Ok(ChildEnd::Stopped) if reason.is_some() => ("timed_out", -1),
+        Ok(ChildEnd::Stopped) => ("killed", -1),
+        Ok(ChildEnd::Observed(status)) => match status.code() {
             Some(code) => ("exited", code),
             None => ("killed", -1),
         },
@@ -265,6 +296,81 @@ pub(super) fn finished_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_late_stop_preserves_the_observed_nonzero_exit() {
+        let mut command = build_process_command(
+            &json!({"command": "exit 1"}),
+            None,
+            None,
+            false,
+            PublicId::new(IdKind::Process),
+            Path::new("daemon.sock"),
+        )
+        .unwrap();
+        let mut child = SupervisedChild::spawn(&mut command).unwrap();
+        let status = child.wait().await.unwrap();
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(
+            stop_child(&mut child).await.unwrap(),
+            ChildEnd::Observed(status)
+        );
+
+        let (_cancel, canceled) = watch::channel(false);
+        let (_tx, actions) = mpsc::channel(1);
+        let (state, code, _) = supervise(child, 5, canceled, actions).await;
+        assert_eq!((state, code), ("exited", 1));
+    }
+
+    #[tokio::test]
+    async fn explicit_termination_and_timeout_produce_distinct_final_reports() {
+        let supervisor = ProcessSupervisor::new();
+        let spec = if cfg!(windows) {
+            json!({"shell": "powershell", "command": "Start-Sleep -Seconds 30"})
+        } else {
+            json!({"command": "sleep 30"})
+        };
+        for (limit, expected) in [(30, "killed"), (1, "timed_out")] {
+            let id = PublicId::new(IdKind::Process);
+            let (out, mut rx) = mpsc::channel(2);
+            supervisor
+                .spawn_process(
+                    id,
+                    spec.clone(),
+                    None,
+                    None,
+                    false,
+                    limit,
+                    PathBuf::new(),
+                    out,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                rx.recv().await,
+                Some(WsOutbound::Protocol(DaemonWsMessage::ProcessAccept { process_id })) if process_id == id
+            ));
+            if expected == "killed" {
+                supervisor
+                    .apply(id, ProcessAction::Terminate)
+                    .await
+                    .unwrap();
+            }
+            let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap();
+            let Some(WsOutbound::Protocol(DaemonWsMessage::Report { event, .. })) = msg else {
+                panic!("expected a final report");
+            };
+            assert_eq!(event["state"], expected);
+            assert_eq!(event["exit_code"], -1);
+            assert_eq!(
+                event["output"].as_str().unwrap().contains("timed out"),
+                expected == "timed_out"
+            );
+            assert!(!supervisor.terminate(id).await);
+        }
+    }
 
     #[test]
     fn report_budget_counts_escaped_control_bytes_and_multibyte_chars() {

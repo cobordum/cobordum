@@ -190,7 +190,12 @@
     "DA05_serialized_sleep_and_admission_never_sleep_with_active_work": "unsat",
     "DA05_control_idle_machine_sleeps_first": "sat",
     "DA06_rounded_escaped_output_and_envelope_fit_the_wire_budget": "unsat",
-    "DA06_control_exact_boundary_with_truncation": "sat"
+    "DA06_control_exact_boundary_with_truncation": "sat",
+    "DA07_code_only_mapping_misses_windows_termination": "sat",
+    "DA07_forced_stop_and_timeout_preserve_their_distinct_reports": "unsat",
+    "DA07_preserve_observed_exits_and_never_report_success_on_wait_error": "unsat",
+    "DA07_same_code_before_stop_remains_a_normal_exit": "sat",
+    "DA07_windows_deadline_reachable": "sat"
   },
   "delivery.smt2": {
     "DR01_missing_installer_checksum_before": "sat",
