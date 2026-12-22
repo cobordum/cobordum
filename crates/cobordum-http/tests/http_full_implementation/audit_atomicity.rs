@@ -1,6 +1,8 @@
 //! A sensitive change and its audit entry must commit together.
 use super::*;
-use cobordum_app::platform_service::{KIND_MACHINE_GRANT, KIND_MACHINE_POOL, KIND_POOL_GRANT};
+use cobordum_app::platform_service::{
+    KIND_MACHINE_GRANT, KIND_MACHINE_POOL, KIND_MODEL_GRANT, KIND_POOL_GRANT,
+};
 use cobordum_domain::agent_config::MemoryStoreAccess;
 use cobordum_domain::error::{DomainResult, ErrorCode};
 use cobordum_domain::rbac::{AuthContext, OrgRole, ProjectRole};
@@ -321,6 +323,51 @@ async fn secret_grant_and_deletion_changes_roll_back_without_their_audit_entry()
     f.check("grant.revoked", async || {
         platform
             .revoke_machine_grant(&ctx, org, project, KIND_POOL_GRANT, &pool_grant.id)
+            .await
+    })
+    .await;
+    platform
+        .grant_machine_access(&ctx, org, project, pool, json!({}))
+        .await
+        .unwrap();
+    f.check("grant.revoked", async || {
+        platform.delete_machine_pool(&ctx, org, pool).await
+    })
+    .await;
+    let provider = platform
+        .create_model_provider_config(
+            &ctx,
+            org,
+            "models",
+            cobordum_ports::model_provider::ModelApiFormat::OpenaiChatCompletions,
+            cobordum_ports::model_provider::ModelApiVariant::Default,
+            "http://127.0.0.1:8181",
+            "none",
+            None,
+        )
+        .await
+        .unwrap();
+    let model = platform
+        .create_configured_model(&ctx, org, provider.id, "small", "small", true, None)
+        .await
+        .unwrap();
+    let grant = f
+        .check("grant.created", async || {
+            platform
+                .create_grant(&ctx, org, project, KIND_MODEL_GRANT, model.id, json!({}))
+                .await
+        })
+        .await;
+    f.check("grant.updated", async || {
+        let patch = json!({"enabled":false});
+        platform
+            .update_model_grant(&ctx, org, project, &grant.id, &patch)
+            .await
+    })
+    .await;
+    f.check("grant.revoked", async || {
+        platform
+            .revoke_model_grant(&ctx, org, project, &grant.id)
             .await
     })
     .await;

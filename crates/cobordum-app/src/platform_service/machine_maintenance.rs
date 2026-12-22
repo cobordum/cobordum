@@ -323,11 +323,22 @@ impl PlatformService {
             ));
         }
         let now = self.deps.clock.now();
+        let mut entries = Vec::new();
         for grant in tx.list(KIND_POOL_GRANT, filter).await? {
             tx.remove(&grant, now).await?;
+            let project = grant.project_id.as_deref();
+            entries.push(self.audit.succeeded(
+                Some(org),
+                project.and_then(|id| PublicId::parse(IdKind::Project, id).ok()),
+                Some(ctx.principal_id),
+                AuditCategory::Rbac,
+                "grant.revoked",
+                Some(grant.id),
+                serde_json::json!({"grant_kind": KIND_POOL_GRANT, "resource_id": pool.id}),
+            ));
         }
         tx.remove(&pool, now).await?;
-        tx.commit().await
+        self.audit.commit_with_audit(tx, entries).await
     }
 }
 
