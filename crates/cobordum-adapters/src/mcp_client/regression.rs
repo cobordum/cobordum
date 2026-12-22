@@ -496,6 +496,38 @@ async fn session_server(rejection: ResponseTemplate) -> MockServer {
     server
 }
 
+/// 2025-11-25 recommends to open a stream with an ID and empty data.
+#[tokio::test]
+async fn an_empty_first_event_does_not_end_the_stream() {
+    let server = MockServer::start().await;
+    let stream = |id: u64, result: Value| {
+        let reply = json!({"jsonrpc":"2.0","id":id,"result":result});
+        let events = format!("id: 0\nretry: 3000\ndata: \n\nid: 1\ndata:\n\ndata: {reply}\n\n");
+        ResponseTemplate::new(200).set_body_raw(events, "text/event-stream")
+    };
+    for (method, reply) in [
+        ("server/discover", ResponseTemplate::new(404)),
+        ("notifications/initialized", ResponseTemplate::new(202)),
+        (
+            "initialize",
+            stream(1, json!({"protocolVersion":MCP_PROTOCOL_LEGACY})),
+        ),
+        ("tools/list", stream(2, json!({"tools":[{"name":"echo"}]}))),
+        ("tools/call", stream(2, json!({"content":[]}))),
+    ] {
+        Mock::given(body_partial_json(json!({"method":method})))
+            .respond_with(reply)
+            .mount(&server)
+            .await;
+    }
+    let tools = client().discover_tools(&server.uri(), None).await.unwrap();
+    assert_eq!(tools[0].name, "echo");
+    client()
+        .call_tool(&server.uri(), None, "echo", json!({}))
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn a_session_ends_after_its_call() {
     let server = session_server(ResponseTemplate::new(400)).await;
@@ -523,6 +555,10 @@ async fn tools_of_a_session_server_can_be_listed_and_called() {
             "jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Bad Request"}
         })),
         ResponseTemplate::new(400).set_body_string("no session"),
+        ResponseTemplate::new(422).set_body_string("expect initialize request"),
+        ResponseTemplate::new(400).set_body_json(json!({
+            "jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Bad Request"}
+        })),
     ] {
         let server = session_server(rejection).await;
         let url = server.uri();

@@ -13,9 +13,14 @@ pub(super) async fn read_reply(
     if !status.is_success() {
         // Never surface remote error bodies or request URLs to model history.
         let error = upstream(format!("MCP server HTTP {status}"));
-        if matches!(status.as_u16(), 400 | 404 | 405)
-            && let Some(id) = id
-        {
+        let probe = method == "server/discover";
+        let rejected = match status.as_u16() {
+            400 | 404 | 405 => true,
+            // Servers of the Rust SDK answer 422 before `initialize`.
+            401 | 403 | 408 | 429 => false,
+            code => probe && (400..500).contains(&code),
+        };
+        if rejected && let Some(id) = id {
             // Legacy servers can reject a discovery probe with an empty
             // body. A write requires evidence that dispatch was rejected.
             let bytes =
@@ -27,10 +32,10 @@ pub(super) async fn read_reply(
                 && frame.get("jsonrpc").is_some()
                 // Servers built with the TypeScript SDK reject the probe with
                 // a null ID. Repeating a read-only request is harmless.
-                && (method != "server/discover" || frame["id"] == id)
+                && (!probe || frame["id"] == id)
             {
-                validate_reply(frame, id)?;
-            } else if method == "server/discover" {
+                validate_reply(frame, id, method)?;
+            } else if probe {
                 return Err(RpcFailure::Unsupported(error));
             }
         }
@@ -62,7 +67,7 @@ pub(super) async fn read_reply(
         };
         if is_sse {
             if let Some(frame) = stream.push(&chunk, id)? {
-                return validate_reply(frame, id);
+                return validate_reply(frame, id, method);
             }
         } else {
             buffer.extend_from_slice(&chunk);
@@ -76,14 +81,14 @@ pub(super) async fn read_reply(
         let frame = stream
             .push(b"\n\n", id)?
             .ok_or_else(|| upstream("MCP SSE stream ended without a matching response"))?;
-        return validate_reply(frame, id);
+        return validate_reply(frame, id, method);
     }
     let frame = serde_json::from_slice::<Value>(&buffer)
         .map_err(|_| upstream("invalid MCP JSON response"))?;
-    validate_reply(frame, id)
+    validate_reply(frame, id, method)
 }
 
-fn validate_reply(mut frame: Value, id: u64) -> Result<Value, RpcFailure> {
+fn validate_reply(mut frame: Value, id: u64, method: &str) -> Result<Value, RpcFailure> {
     let invalid = || upstream("invalid or uncorrelated MCP JSON-RPC response");
     if frame["jsonrpc"] != "2.0"
         || frame["id"].as_u64() != Some(id)
@@ -102,7 +107,10 @@ fn validate_reply(mut frame: Value, id: u64) -> Result<Value, RpcFailure> {
         }
         (None, Some(error)) if error["message"].is_string() => {
             let code = error["code"].as_i64().ok_or_else(invalid)?;
+            // From -32020 on, the current protocol defines the meaning. A
+            // server that answers the probe with any other error is older.
             let legacy = code == -32601
+                || (method == "server/discover" && !(-32099..=-32020).contains(&code))
                 || (code == -32022
                     && error["data"]["requested"] == MCP_PROTOCOL_LATEST
                     && supports_version(&error["data"]["supported"], MCP_PROTOCOL_LEGACY));
@@ -137,7 +145,10 @@ impl EventStream {
                 self.line.push(byte);
                 continue;
             }
-            if self.line.is_empty() && !self.data.is_empty() {
+            if self.line.is_empty() && self.data.iter().all(u8::is_ascii_whitespace) {
+                // Servers that can resume a stream open it with an empty event.
+                self.data.clear();
+            } else if self.line.is_empty() {
                 let frame = serde_json::from_slice::<Value>(&self.data)
                     .map_err(|_| upstream("invalid MCP SSE event"))?;
                 self.data.clear();
