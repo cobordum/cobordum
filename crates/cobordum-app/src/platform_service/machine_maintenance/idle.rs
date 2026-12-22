@@ -48,13 +48,11 @@ impl PlatformService {
                     && machine.last_observed_at.is_some()
                     && now.signed_duration_since(row.updated_at.max(machine.updated_at))
                         >= chrono::Duration::minutes(5);
-                let started = std::time::Instant::now();
                 let observation = if check_protection {
-                    self.running_without_daemon(&machine).await
+                    self.running_without_daemon(&machine, hanging).await
                 } else {
                     None
                 };
-                hanging.observe(&machine, started, observation.is_some());
                 if cutoff.is_none() && observation.is_none() {
                     continue;
                 }
@@ -86,7 +84,11 @@ impl PlatformService {
         Ok((deleted, protected))
     }
 
-    async fn running_without_daemon(&self, machine: &Machine) -> Option<MachinePool> {
+    async fn running_without_daemon(
+        &self,
+        machine: &Machine,
+        hanging: &mut HangingPools,
+    ) -> Option<MachinePool> {
         let id = machine.provider_resource_id.as_deref()?;
         let pool_id = machine.machine_pool_id?;
         let row = self
@@ -104,7 +106,8 @@ impl PlatformService {
         if !pool.settings.runtime_protection_enabled {
             return None;
         }
-        let state = self
+        let started = std::time::Instant::now();
+        let observed = self
             .deps
             .machine_provider
             .observe_runtime(
@@ -113,9 +116,9 @@ impl PlatformService {
                 credentials.as_ref(),
                 id,
             )
-            .await
-            .ok()?;
-        (state == ProviderRuntimeState::Running).then_some(pool)
+            .await;
+        hanging.observe(machine, started, observed.is_ok());
+        (observed.ok()? == ProviderRuntimeState::Running).then_some(pool)
     }
 
     async fn claim_idle(

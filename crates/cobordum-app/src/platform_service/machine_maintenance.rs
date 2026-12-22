@@ -175,17 +175,59 @@ impl PlatformService {
             let Some(machine) = scoped_machine(&row) else {
                 continue;
             };
-            if deletion_in_flight(&machine, now) || hanging.contains(&machine) {
+            if machine.lifecycle.delete_failed || deletion_in_flight(&machine, now) {
                 continue;
             }
-            let started = std::time::Instant::now();
-            let done =
-                finish_machine_deletion(&self.deps, &self.secret_skill_memory, &row, &machine, now)
-                    .await?;
-            hanging.observe(&machine, started, done);
-            deleted += usize::from(done);
+            deleted += self.remove_machine(&row, &machine, now, hanging).await?;
         }
         Ok(deleted)
+    }
+
+    /// Start with the oldest attempt. After a hanging one, the pool's next
+    /// cycle then starts with another machine.
+    pub(super) async fn maint_retry_failed_deletions(
+        &self,
+        state: &str,
+        now: DateTime<Utc>,
+    ) -> DomainResult<usize> {
+        let mut rows = StateRows::new(self.deps.resources.as_ref(), KIND_MACHINE, state);
+        let mut failed = Vec::new();
+        while let Some(row) = rows.next().await? {
+            // An attempt of this cycle has the time `now`.
+            if let Some(machine) = scoped_machine(&row)
+                && machine.lifecycle.delete_failed
+                && machine.updated_at < now
+            {
+                failed.push((row, machine));
+            }
+        }
+        failed.sort_by_key(|(_, machine)| machine.updated_at);
+        let mut hanging = HangingPools::default();
+        let mut deleted = 0;
+        for (row, machine) in failed {
+            deleted += self
+                .remove_machine(&row, &machine, now, &mut hanging)
+                .await?;
+        }
+        Ok(deleted)
+    }
+
+    async fn remove_machine(
+        &self,
+        row: &StoredResource,
+        machine: &Machine,
+        now: DateTime<Utc>,
+        hanging: &mut HangingPools,
+    ) -> DomainResult<usize> {
+        if hanging.contains(machine) {
+            return Ok(0);
+        }
+        let started = std::time::Instant::now();
+        let done =
+            finish_machine_deletion(&self.deps, &self.secret_skill_memory, row, machine, now)
+                .await?;
+        hanging.observe(machine, started, done);
+        Ok(usize::from(done))
     }
 
     pub async fn delete_machine(

@@ -1046,6 +1046,91 @@ async fn one_hanging_request_postpones_all_machines_of_its_pool() {
     provider.verify().await;
 }
 
+/// A slow but valid status answer, or one machine that cannot be deleted, says
+/// nothing about the rest of its pool.
+#[tokio::test]
+async fn one_bad_machine_does_not_stop_the_cleanup_of_its_pool() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (f, _) = fixture(SandboxIsolationMode::Direct, tmp.path()).await;
+    let provider = MockServer::start().await;
+    let (pool, _) = pool_fixture(&f, &provider, SandboxProviderKind::E2b).await;
+    let protect = json!({"runtime_protection_enabled":true});
+    f.app
+        .platform
+        .write_pool(&f.ctx, f.agent.org_id, Some(pool), &protect)
+        .await
+        .unwrap();
+    Mock::given(method("POST"))
+        .and(path("/sandboxes"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"sandboxID":"first"})))
+        .mount(&provider)
+        .await;
+    f.call("create_machine", json!({})).await;
+    provider.reset().await;
+    let store = &f.app.deps.resources;
+    let pool = pool.encode();
+    let machines = || store.list(KIND_MACHINE, None, None, Some(&pool), false);
+    let machine = machines().await.unwrap().pop().unwrap();
+    let old = f.app.deps.clock.now() - chrono::Duration::hours(1);
+    for (age, name, state) in [
+        (3, "stuck", "deleting"),
+        (2, "stopped", "offline"),
+        (1, "removable", "denied"),
+        (0, "retried", "deleting"),
+    ] {
+        let mut row = machine.clone();
+        row.id = PublicId::new(IdKind::Machine).encode();
+        row.created_at = old - chrono::Duration::hours(age);
+        row.updated_at = old;
+        row.state = Some(state.to_owned());
+        row.payload["id"] = json!(row.id);
+        row.payload["status"] = json!(if state == "denied" { "deleting" } else { state });
+        row.payload["provider_resource_id"] = json!(name);
+        row.payload["last_observed_at"] = json!(old);
+        row.payload["updated_at"] = json!(old - chrono::Duration::minutes(age));
+        row.payload["lifecycle"]["delete_failed"] = json!(state == "deleting");
+        store.upsert(row).await.unwrap();
+    }
+    let slow = Duration::from_secs(6);
+    Mock::given(path("/sandboxes/stuck"))
+        .respond_with(ResponseTemplate::new(500).set_delay(slow))
+        .expect(1..=2)
+        .mount(&provider)
+        .await;
+    Mock::given(path("/sandboxes/stopped"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(slow)
+                .set_body_json(json!({"state":"paused"})),
+        )
+        .mount(&provider)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(204))
+        .with_priority(10)
+        .mount(&provider)
+        .await;
+    let left = async || {
+        let rows = machines().await.unwrap();
+        let ids = rows
+            .iter()
+            .map(|r| r.payload["provider_resource_id"].clone());
+        ids.map(|id| id.as_str().unwrap().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let cycle = || f.app.platform.run_maintenance_cycle();
+    cycle().await.unwrap();
+    // The stuck machine had the oldest attempt, so the retry waits once.
+    let known = |names: &[&str]| names.iter().map(|&n| n.to_owned()).collect();
+    assert_eq!(
+        left().await,
+        known(&["first", "retried", "stopped", "stuck"])
+    );
+    provider.verify().await;
+    cycle().await.unwrap();
+    assert_eq!(left().await, known(&["first", "stopped", "stuck"]));
+}
+
 #[tokio::test]
 async fn a_hanging_machine_provider_does_not_delay_due_work() {
     use cobordum_app::agent_runtime_service::KIND_AGENT_INPUT;

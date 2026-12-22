@@ -823,17 +823,22 @@ impl PlatformService {
         let (deleted_idle, protected) = self
             .maint_delete_idle_pool_machines(now, &mut hanging)
             .await?;
+        let deleted_denied = self
+            .maint_remove_pool_machines("denied", now, &mut hanging)
+            .await?;
+        let confirmed = self
+            .maint_confirm_provider_runtimes(now, &mut hanging)
+            .await?;
+        // Last, so that a machine whose deletion always hangs cannot keep
+        // the rest of its pool waiting in every cycle.
         Ok(MachineWork {
             provisioned,
-            cleaned,
+            cleaned: cleaned + self.maint_retry_failed_deletions("deleting", now).await?,
             deleted_idle,
             protected,
-            deleted_denied: self
-                .maint_remove_pool_machines("denied", now, &mut hanging)
-                .await?,
-            confirmed: self
-                .maint_confirm_provider_runtimes(now, &mut hanging)
-                .await?,
+            deleted_denied: deleted_denied
+                + self.maint_retry_failed_deletions("denied", now).await?,
+            confirmed,
         })
     }
 
