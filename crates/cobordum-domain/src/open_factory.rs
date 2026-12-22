@@ -7860,6 +7860,15 @@ fn overlay_worker_on_compiled(
     })
 }
 
+/// State shared by every scope of one blueprint while its imports are expanded.
+#[derive(Default)]
+struct BlueprintExpansion {
+    visiting: BTreeSet<String>,
+    /// Stage names are unique across the whole tree. Checking each one before its scope is
+    /// expanded also means that a shared blueprint is expanded at most once.
+    stage_names: BTreeSet<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_blueprint(
     bp_ordered: &OrderedYaml,
@@ -7870,7 +7879,7 @@ fn compile_blueprint(
     imports: &BTreeMap<String, ImportManifest>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
 ) -> DomainResult<CompiledBlueprint> {
-    let mut visiting_blueprints = BTreeSet::new();
+    let mut expansion = BlueprintExpansion::default();
     let root = expand_blueprint_root(
         bp_ordered,
         0,
@@ -7881,11 +7890,10 @@ fn compile_blueprint(
         worker_extends_origins,
         imports,
         loaded_sources,
-        &mut visiting_blueprints,
+        &mut expansion,
         "factory.yaml.blueprint",
     )?;
 
-    let mut all_stage_names = BTreeSet::new();
     let mut max_scope_depth = 0usize;
     let mut containment_edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
@@ -7907,7 +7915,6 @@ fn compile_blueprint(
         &root,
         workers,
         foreman_worker,
-        &mut all_stage_names,
         &mut max_scope_depth,
         &mut containment_edges,
         "factory.yaml.blueprint",
@@ -7917,7 +7924,7 @@ fn compile_blueprint(
 
     let blueprint = CompiledBlueprint {
         root,
-        all_stage_names,
+        all_stage_names: expansion.stage_names,
         max_scope_depth,
     };
     blueprint.validate_gate_predicates()?;
@@ -7948,7 +7955,7 @@ fn expand_blueprint_root(
     worker_extends_origins: &BTreeMap<String, BTreeSet<String>>,
     imports: &BTreeMap<String, ImportManifest>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
-    visiting_blueprints: &mut BTreeSet<String>,
+    expansion: &mut BlueprintExpansion,
     ctx: &str,
 ) -> DomainResult<CompiledScope> {
     if depth > MAX_BLUEPRINT_SCOPE_DEPTH {
@@ -8007,7 +8014,7 @@ fn expand_blueprint_root(
             worker_extends_origins,
             imports,
             loaded_sources,
-            visiting_blueprints,
+            expansion,
             ctx,
         )?;
         apply_blueprint_customizations(
@@ -8054,7 +8061,7 @@ fn expand_blueprint_root(
             worker_extends_origins,
             imports,
             loaded_sources,
-            visiting_blueprints,
+            expansion,
             extensions,
             ctx,
         )
@@ -8074,7 +8081,7 @@ fn expand_inline_scope(
     worker_extends_origins: &BTreeMap<String, BTreeSet<String>>,
     imports: &BTreeMap<String, ImportManifest>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
-    visiting_blueprints: &mut BTreeSet<String>,
+    expansion: &mut BlueprintExpansion,
     extensions: BTreeMap<String, serde_json::Value>,
     ctx: &str,
 ) -> DomainResult<CompiledScope> {
@@ -8116,6 +8123,11 @@ fn expand_inline_scope(
             )));
         }
         let sctx = format!("{ctx}.stages.{stage_name}");
+        if !expansion.stage_names.insert(stage_name.clone()) {
+            return Err(DomainError::validation(format!(
+                "{sctx}: duplicate stage name '{stage_name}' across blueprint"
+            )));
+        }
         let sobj = stage_ordered.to_json_map().ok_or_else(|| {
             DomainError::validation(format!(
                 "{sctx}: expected object, got {}",
@@ -8209,7 +8221,7 @@ fn expand_inline_scope(
                 worker_extends_origins,
                 imports,
                 loaded_sources,
-                visiting_blueprints,
+                expansion,
                 &sctx,
             )?;
             apply_blueprint_customizations(
@@ -8283,7 +8295,7 @@ fn expand_inline_scope(
                     worker_extends_origins,
                     imports,
                     loaded_sources,
-                    visiting_blueprints,
+                    expansion,
                     BTreeMap::new(),
                     &sctx,
                 )?;
@@ -8366,7 +8378,7 @@ fn resolve_shared_blueprint_scope(
     worker_extends_origins: &BTreeMap<String, BTreeSet<String>>,
     imports: &BTreeMap<String, ImportManifest>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
-    visiting_blueprints: &mut BTreeSet<String>,
+    expansion: &mut BlueprintExpansion,
     ctx: &str,
 ) -> DomainResult<CompiledScope> {
     match sref {
@@ -8382,19 +8394,19 @@ fn resolve_shared_blueprint_scope(
                 ))
             })?;
             let visit_key = format!("{alias}/{name}");
-            if !visiting_blueprints.insert(visit_key.clone()) {
+            if !expansion.visiting.insert(visit_key.clone()) {
                 return Err(DomainError::validation(format!(
                     "{ctx}: cyclic blueprint extends detected involving '{visit_key}'"
                 )));
             }
-            if visiting_blueprints.len() > MAX_EXTENDS_DEPTH {
-                visiting_blueprints.remove(&visit_key);
+            if expansion.visiting.len() > MAX_EXTENDS_DEPTH {
+                expansion.visiting.remove(&visit_key);
                 return Err(DomainError::validation(format!(
                     "{ctx}: blueprint extends chain exceeds maximum depth {MAX_EXTENDS_DEPTH}"
                 )));
             }
             if let Err(e) = src.check_selected(SharedKind::Blueprints, name, ctx) {
-                visiting_blueprints.remove(&visit_key);
+                expansion.visiting.remove(&visit_key);
                 return Err(e);
             }
             let bp_raw = src
@@ -8417,10 +8429,10 @@ fn resolve_shared_blueprint_scope(
                 worker_extends_origins,
                 imports,
                 loaded_sources,
-                visiting_blueprints,
+                expansion,
                 &format!("@{alias}/blueprints/{name}"),
             );
-            visiting_blueprints.remove(&visit_key);
+            expansion.visiting.remove(&visit_key);
             res
         }
         SharedRef::Warp { reference } => {
@@ -8430,13 +8442,13 @@ fn resolve_shared_blueprint_scope(
                 )));
             };
             let lookup_key = reference.split('@').next().unwrap_or(reference);
-            if !visiting_blueprints.insert(lookup_key.to_owned()) {
+            if !expansion.visiting.insert(lookup_key.to_owned()) {
                 return Err(DomainError::validation(format!(
                     "{ctx}: cyclic blueprint extends detected involving '{lookup_key}'"
                 )));
             }
-            if visiting_blueprints.len() > MAX_EXTENDS_DEPTH {
-                visiting_blueprints.remove(lookup_key);
+            if expansion.visiting.len() > MAX_EXTENDS_DEPTH {
+                expansion.visiting.remove(lookup_key);
                 return Err(DomainError::validation(format!(
                     "{ctx}: blueprint extends chain exceeds maximum depth {MAX_EXTENDS_DEPTH}"
                 )));
@@ -8461,10 +8473,10 @@ fn resolve_shared_blueprint_scope(
                 worker_extends_origins,
                 imports,
                 loaded_sources,
-                visiting_blueprints,
+                expansion,
                 lookup_key,
             );
-            visiting_blueprints.remove(lookup_key);
+            expansion.visiting.remove(lookup_key);
             res
         }
         SharedRef::CrossSource { name, .. } => Err(DomainError::validation(format!(
@@ -8477,7 +8489,6 @@ fn validate_blueprint_scope(
     scope: &CompiledScope,
     workers: &BTreeMap<String, CompiledWorker>,
     foreman_worker: &str,
-    all_stage_names: &mut BTreeSet<String>,
     max_scope_depth: &mut usize,
     containment_edges: &mut BTreeMap<String, BTreeSet<String>>,
     ctx: &str,
@@ -8497,11 +8508,6 @@ fn validate_blueprint_scope(
     }
 
     for (stage_name, stage) in &scope.stages {
-        if !all_stage_names.insert(stage_name.clone()) {
-            return Err(DomainError::validation(format!(
-                "{ctx}.stages.{stage_name}: duplicate stage name '{stage_name}' across blueprint"
-            )));
-        }
         let stage_worker_key = canonicalize_component_key(&stage.worker);
         if !workers.contains_key(&stage_worker_key) {
             return Err(DomainError::validation(format!(
@@ -8532,7 +8538,6 @@ fn validate_blueprint_scope(
                 sub_scope,
                 workers,
                 foreman_worker,
-                all_stage_names,
                 max_scope_depth,
                 containment_edges,
                 &format!("{ctx}.stages.{stage_name}"),
@@ -9908,6 +9913,62 @@ blueprint:
             assert_eq!(compiled.effective_secrets, [secret], "{extends}");
             assert!(compiled.effective_mcp_servers.contains_key("docs"));
         }
+    }
+
+    #[test]
+    fn repeated_shared_stages_are_rejected_before_their_scopes_expand() {
+        // Each level extends the next one eight times. Full expansion would be 8^8 scopes.
+        let levels = |stages: usize, name: &dyn Fn(usize, usize) -> String| {
+            let mut shared = OpenFactoryBundle::new();
+            for level in 0..MAX_BLUEPRINT_SCOPE_DEPTH {
+                let mut blueprint = format!(
+                    "worker: w{level}\nstart: {{to: {}}}\nstages:\n",
+                    name(level, 0)
+                );
+                for i in 0..stages {
+                    let body = if level + 1 < MAX_BLUEPRINT_SCOPE_DEPTH {
+                        format!("extends: b{}", level + 1)
+                    } else {
+                        format!("worker: w{level}, prompt: Work")
+                    };
+                    blueprint.push_str(&format!("  {}: {{{body}, to: end}}\n", name(level, i)));
+                }
+                shared = shared.with_file(format!("blueprints/b{level}.yaml"), blueprint);
+            }
+            let mut bundle = minimal_bundle()
+                .with_file(
+                    "factory.yaml",
+                    format!(
+                        "{}blueprint:\n  worker: foreman\n  start: {{to: top}}\n  stages:\n    top: {{extends: corp/b0, to: end}}\n",
+                        minimal_factory_yaml()
+                    ),
+                )
+                .with_file("imports/corp.yaml", "source: acme/shared\n")
+                .with_imported_source("corp", shared);
+            for level in 0..MAX_BLUEPRINT_SCOPE_DEPTH {
+                bundle = bundle.with_file(
+                    format!("workers/w{level}/worker.md"),
+                    "---\nworkerRole: custom\n---\nWork.\n",
+                );
+            }
+            bundle
+        };
+        let wide = levels(8, &|level, i| format!("s{level}-{i}"));
+        let message = compile_open_factory(&wide).unwrap_err().message;
+        assert!(
+            message.contains("@corp/blueprints/b7.stages.s7-0: duplicate stage name 's7-0'"),
+            "{message}"
+        );
+
+        let nested = levels(1, &|level, _| format!("s{level}"));
+        let blueprint = compile_open_factory(&nested).unwrap().blueprint.unwrap();
+        assert_eq!(blueprint.max_scope_depth, MAX_BLUEPRINT_SCOPE_DEPTH);
+        assert_eq!(
+            blueprint.all_stage_names,
+            BTreeSet::from(
+                ["top", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"].map(String::from)
+            )
+        );
     }
 
     #[test]
