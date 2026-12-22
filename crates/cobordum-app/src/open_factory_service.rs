@@ -1890,7 +1890,7 @@ fn directive_label(value: &str) -> &str {
 /// with spaces or hyphens. With spaces, nothing but punctuation may follow,
 /// unlike in "changes requested earlier are resolved".
 fn last_verdict(text: &str) -> Option<String> {
-    let value = last_directive(text, "verdict").or_else(|| verdict_on_its_own_line(text))?;
+    let value = last_verdict_value(text)?;
     // Emphasis may stand alone or leave one marker at the word.
     let token = value
         .split_whitespace()
@@ -1919,16 +1919,18 @@ fn last_verdict(text: &str) -> Option<String> {
     Some(token)
 }
 
-/// `VERDICT:` with the word below it.
-fn verdict_on_its_own_line(text: &str) -> Option<&str> {
-    let mut lines = text.lines().filter(|line| !line.trim().is_empty()).rev();
-    let mut below = lines.next()?;
-    for line in lines {
-        let label = line.trim_matches(|c: char| !c.is_alphanumeric());
-        if label.eq_ignore_ascii_case("verdict") && line.contains(':') {
-            return Some(below);
+/// The last verdict, on the line of its heading or below it.
+fn last_verdict_value(text: &str) -> Option<&str> {
+    let mut below = None;
+    for line in text.lines().rev().filter(|line| !line.trim().is_empty()) {
+        if let Some(value) = last_directive(line, "verdict") {
+            return Some(value);
         }
-        below = line;
+        let label = line.trim_matches(|c: char| !c.is_alphanumeric());
+        if below.is_some() && label.eq_ignore_ascii_case("verdict") && line.contains(':') {
+            return below;
+        }
+        below = Some(line);
     }
     None
 }
