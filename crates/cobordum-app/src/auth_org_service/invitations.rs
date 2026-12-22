@@ -19,28 +19,27 @@ impl AuthOrgService {
         ctx: &AuthContext,
         org: Option<PublicId>,
     ) -> DomainResult<Vec<OrgInvitation>> {
-        let email = match org {
+        let resources = &self.deps.resources;
+        let rows = match org {
             Some(oid) => {
                 ctx.require_org(oid, Action::OrgManage)?;
-                None
+                resources
+                    .list(KIND_INVITATION, Some(&oid.encode()), None, None, false)
+                    .await?
             }
-            None => Some(self.get_me(ctx).await?.email),
+            // The recipient belongs to no common scope. Select by the exact
+            // normalized address, never by reading other tenants' rows.
+            None => {
+                let email = self.get_me(ctx).await?.email;
+                resources
+                    .list_by_name(KIND_INVITATION, &email, "pending")
+                    .await?
+            }
         };
-        let rows = self
-            .deps
-            .resources
-            .list(
-                KIND_INVITATION,
-                org.map(PublicId::encode).as_deref(),
-                None,
-                None,
-                false,
-            )
-            .await?;
         let now = self.deps.clock.now();
         let mut pending = Vec::new();
         for row in rows {
-            if row.state.as_deref() != Some("pending") || email.is_some() && row.name != email {
+            if row.state.as_deref() != Some("pending") {
                 continue;
             }
             let mut inv = invitation(&row)?;

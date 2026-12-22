@@ -181,7 +181,30 @@ async fn storage_contracts(url: &str) {
     lookups::unstorable_text(&a).await;
     retention::execution_handoffs(&a, &b).await;
     retention::process_reports(&a, &b).await;
+    named_rows(&a, &b).await;
     timeline::migration(&a, &b, url).await;
+}
+
+async fn named_rows(a: &Store, b: &Store) {
+    for (id, org, name, state) in [
+        ("n3", "org", "ana@example.org", "pending"),
+        ("n1", "other", "ana@example.org", "pending"),
+        ("n2", "org", "ANA@example.org", "pending"),
+        ("n4", "org", "ana@example.org", "accepted"),
+        ("n5", "org", "ana@example.org", "pending"),
+    ] {
+        let mut item = row("named", id, state);
+        item.org_id = Some(org.into());
+        item.name = Some(name.into());
+        a.upsert(item).await.unwrap();
+    }
+    assert!(a.soft_delete("named", "n5").await.unwrap());
+    let found = b
+        .list_by_name("named", "ana@example.org", "pending")
+        .await
+        .unwrap();
+    let ids: Vec<_> = found.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["n3", "n1"]);
 }
 
 async fn pending_archive_work(a: &Store, b: &Store) {

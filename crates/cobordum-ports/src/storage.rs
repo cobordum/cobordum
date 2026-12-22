@@ -619,6 +619,14 @@ pub trait ResourceStorePort: Send + Sync {
         project_id: Option<&str>,
         name: &str,
     ) -> DomainResult<Option<StoredResource>>;
+    /// Live rows of one kind with this exact name and state, across every
+    /// organization, ordered by (created_at, id).
+    async fn list_by_name(
+        &self,
+        kind: &str,
+        name: &str,
+        state: &str,
+    ) -> DomainResult<Vec<StoredResource>>;
     async fn list_by_state(
         &self,
         kind: &str,

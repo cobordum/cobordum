@@ -1115,6 +1115,35 @@ impl ResourceStorePort for UnifiedSqlStore {
         Ok(rows.into_iter().next())
     }
 
+    async fn list_by_name(
+        &self,
+        kind: &str,
+        name: &str,
+        state: &str,
+    ) -> DomainResult<Vec<StoredResource>> {
+        const SQL: &str = "SELECT * FROM resources
+            WHERE kind = $1 AND name = $2 AND state = $3 AND deleted_at IS NULL
+            ORDER BY created_at, id";
+        macro_rules! read {
+            ($pool:expr) => {
+                sqlx::query(SQL)
+                    .bind(kind)
+                    .bind(name)
+                    .bind(state)
+                    .fetch_all($pool)
+                    .await
+                    .map_err(db_error)?
+                    .iter()
+                    .map(row_to_resource)
+                    .collect()
+            };
+        }
+        match &self.backend {
+            SqlBackend::Sqlite(p) => read!(p),
+            SqlBackend::Postgres(p) => read!(p),
+        }
+    }
+
     async fn page_factory_runs(
         &self,
         org: PublicId,
