@@ -291,6 +291,7 @@ pub struct PlatformService {
     auth_org: AuthOrgService,
     /// Also holds the time of the last successful full audit verification.
     maintenance_lock: Arc<tokio::sync::Mutex<Option<DateTime<Utc>>>>,
+    hung_status_checks: machine_maintenance::HungStatusChecks,
 }
 
 impl std::fmt::Debug for PlatformService {
@@ -340,6 +341,7 @@ impl PlatformService {
             secret_skill_memory,
             auth_org,
             maintenance_lock: Arc::new(tokio::sync::Mutex::new(None)),
+            hung_status_checks: Default::default(),
         }
     }
 

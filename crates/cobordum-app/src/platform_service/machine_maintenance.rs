@@ -1,7 +1,7 @@
 //! Retain a pool machine's provider identity until deletion succeeds. A
 //! failed request or an interrupted cycle leaves a durable retry record.
 use super::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 mod idle;
 use cobordum_ports::machine_provider::ProviderRuntimeState;
 
@@ -25,12 +25,19 @@ impl HangingPools {
             .is_some_and(|pool| self.0.contains(&pool))
     }
 
-    fn observe(&mut self, machine: &Machine, started: std::time::Instant, succeeded: bool) {
-        if !succeeded && started.elapsed() > SLOW_PROVIDER {
+    /// Whether this request counts as hanging.
+    fn observe(&mut self, machine: &Machine, started: std::time::Instant, succeeded: bool) -> bool {
+        let hung = !succeeded && started.elapsed() > SLOW_PROVIDER;
+        if hung {
             self.0.extend(machine.machine_pool_id);
         }
+        hung
     }
 }
+
+/// When a machine's status request last hung. Such machines are checked last,
+/// or one of them could keep the rest of its pool waiting in every cycle.
+pub(super) type HungStatusChecks = Arc<std::sync::Mutex<HashMap<PublicId, DateTime<Utc>>>>;
 
 /// A create request can still be running after its client gave up.
 const UNCONFIRMED_ALLOCATION_GRACE_MINUTES: i64 = 5;
@@ -72,14 +79,17 @@ impl PlatformService {
         hanging: &mut HangingPools,
     ) -> DomainResult<usize> {
         let mut rows = StateRows::new(self.deps.resources.as_ref(), KIND_MACHINE, "online");
-        let mut confirmed = 0usize;
+        let mut online = Vec::new();
         while let Some(row) = rows.next().await? {
-            let Some(machine) = scoped_machine(&row) else {
-                continue;
-            };
-            if machine.kind != MachineKind::Pool {
-                continue;
+            if let Some(machine) = scoped_machine(&row)
+                && machine.kind == MachineKind::Pool
+            {
+                online.push((row, machine));
             }
+        }
+        self.hung_status_checks_last(&mut online, now);
+        let mut confirmed = 0usize;
+        for (row, machine) in online {
             let Some(id) = machine.provider_resource_id.as_deref() else {
                 continue;
             };
@@ -91,19 +101,10 @@ impl PlatformService {
             else {
                 continue;
             };
-            let started = std::time::Instant::now();
-            let observed = self
-                .deps
-                .machine_provider
-                .observe_runtime(
-                    pool.provider,
-                    &pool.provider_config,
-                    credentials.as_ref(),
-                    id,
-                )
-                .await;
-            hanging.observe(&machine, started, observed.is_ok());
-            let Ok(state) = observed else {
+            let Some(state) = self
+                .observe_status(&machine, &pool, credentials.as_ref(), id, now, hanging)
+                .await
+            else {
                 continue;
             };
             confirmed += 1;
@@ -115,6 +116,46 @@ impl PlatformService {
             }
         }
         Ok(confirmed)
+    }
+
+    fn hung_status_checks_last(
+        &self,
+        machines: &mut [(StoredResource, Machine)],
+        now: DateTime<Utc>,
+    ) {
+        let mut hung = self
+            .hung_status_checks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        hung.retain(|_, at| now.signed_duration_since(*at) < chrono::Duration::days(1));
+        machines.sort_by_key(|(_, machine)| hung.get(&machine.id).copied());
+    }
+
+    async fn observe_status(
+        &self,
+        machine: &Machine,
+        pool: &MachinePool,
+        credentials: Option<&serde_json::Value>,
+        id: &str,
+        now: DateTime<Utc>,
+        hanging: &mut HangingPools,
+    ) -> Option<ProviderRuntimeState> {
+        let started = std::time::Instant::now();
+        let observed = self
+            .deps
+            .machine_provider
+            .observe_runtime(pool.provider, &pool.provider_config, credentials, id)
+            .await;
+        let mut hung = self
+            .hung_status_checks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if hanging.observe(machine, started, observed.is_ok()) {
+            hung.insert(machine.id, now);
+        } else {
+            hung.remove(&machine.id);
+        }
+        observed.ok()
     }
 
     /// A worker that stops during a provider call leaves its reservation behind.

@@ -1073,9 +1073,11 @@ async fn one_bad_machine_does_not_stop_the_cleanup_of_its_pool() {
     let machine = machines().await.unwrap().pop().unwrap();
     let old = f.app.deps.clock.now() - chrono::Duration::hours(1);
     for (age, name, state) in [
+        (4, "silent", "offline"),
         (3, "stuck", "deleting"),
         (2, "stopped", "offline"),
         (1, "removable", "denied"),
+        (1, "forgotten", "offline"),
         (0, "retried", "deleting"),
     ] {
         let mut row = machine.clone();
@@ -1092,6 +1094,15 @@ async fn one_bad_machine_does_not_stop_the_cleanup_of_its_pool() {
         store.upsert(row).await.unwrap();
     }
     let slow = Duration::from_secs(6);
+    Mock::given(path("/sandboxes/silent"))
+        .respond_with(ResponseTemplate::new(500).set_delay(slow))
+        .mount(&provider)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sandboxes/forgotten"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"state":"running"})))
+        .mount(&provider)
+        .await;
     Mock::given(path("/sandboxes/stuck"))
         .respond_with(ResponseTemplate::new(500).set_delay(slow))
         .expect(1..=2)
@@ -1124,11 +1135,22 @@ async fn one_bad_machine_does_not_stop_the_cleanup_of_its_pool() {
     let known = |names: &[&str]| names.iter().map(|&n| n.to_owned()).collect();
     assert_eq!(
         left().await,
-        known(&["first", "retried", "stopped", "stuck"])
+        known(&[
+            "first",
+            "forgotten",
+            "retried",
+            "silent",
+            "stopped",
+            "stuck"
+        ])
     );
     provider.verify().await;
     cycle().await.unwrap();
-    assert_eq!(left().await, known(&["first", "stopped", "stuck"]));
+    // The silent machine blocked the other status checks only once.
+    assert_eq!(
+        left().await,
+        known(&["first", "silent", "stopped", "stuck"])
+    );
 }
 
 #[tokio::test]
