@@ -1219,6 +1219,7 @@ impl AgentRuntimeService {
             }
 
             let safe_text = model_resp.text;
+            let answered = !safe_text.trim().is_empty();
             if continuing_text {
                 final_response.push_str(&safe_text);
             } else {
@@ -1312,6 +1313,13 @@ impl AgentRuntimeService {
 
             if pending_calls.is_empty() {
                 match model_resp.stop_reason {
+                    // Without any text, the same request would only be cut off again.
+                    ModelOutputStopReason::MaxTokens if !answered => {
+                        return Err(DomainError::new(
+                            ErrorCode::UpstreamUnavailable,
+                            "the model used its whole output limit without answering; raise default_max_output_tokens or lower the reasoning effort",
+                        ));
+                    }
                     ModelOutputStopReason::MaxTokens => continue,
                     ModelOutputStopReason::ToolUse | ModelOutputStopReason::Error => {
                         return Err(DomainError::new(
@@ -2205,12 +2213,16 @@ impl AgentRuntimeService {
                         }
                     }
                 } else if let Some(rest) = path.strip_prefix("/memory/") {
-                    let store_name = rest.split('/').next().unwrap_or("");
+                    let (store_name, within) = rest.split_once('/').unwrap_or((rest, ""));
                     if !mounted.contains(store_name) {
                         return Err(DomainError::forbidden(format!(
                             "memory store '{store_name}' is not mounted on this agent"
                         )));
                     }
+                    let within = match within.trim_end_matches('/') {
+                        "" => None,
+                        path => Some(cobordum_domain::memory::validate_memory_path(path)?),
+                    };
                     if let Some(store) = self
                         .secret_skill_memory
                         .get_memory_store_by_name(agent.org_id, agent.project_id, store_name)
@@ -2218,7 +2230,14 @@ impl AgentRuntimeService {
                     {
                         for mut m in self
                             .secret_skill_memory
-                            .search_memory_store(store.id, pattern, case_i, offset_line, limit)
+                            .search_memory_store(
+                                store.id,
+                                within.as_deref(),
+                                pattern,
+                                case_i,
+                                offset_line,
+                                limit,
+                            )
                             .await?
                         {
                             if let Some(p) = m
@@ -2250,6 +2269,7 @@ impl AgentRuntimeService {
                                     .secret_skill_memory
                                     .search_memory_store(
                                         store.id,
+                                        None,
                                         pattern,
                                         case_i,
                                         offset_line,
@@ -4261,6 +4281,8 @@ fn summarize_event_brief(ev: &AgentEvent) -> Option<String> {
     }
 }
 
+const CONTINUE_CUT_OFF_ANSWER: &str = "Your answer was cut off at the output limit. Continue exactly where it stopped, without repeating or explaining anything.";
+
 fn build_messages_from_events(events: &[AgentEvent]) -> Vec<ModelChatMessage> {
     let mut msgs = Vec::new();
     let mut tool_calls = BTreeMap::new();
@@ -4294,6 +4316,7 @@ fn build_messages_from_events(events: &[AgentEvent]) -> Vec<ModelChatMessage> {
         })
         .max_by_key(|(seq, _, _)| *seq);
     let skip_through = latest_cp.map_or(0, |(_, through, _)| through);
+    let mut cut_off = false;
     if let Some((_, _, summary)) = latest_cp {
         // Summaries may quote user and tool content. Keep them out of the system
         // instruction, and preserve them on transports without a system role.
@@ -4317,11 +4340,16 @@ fn build_messages_from_events(events: &[AgentEvent]) -> Vec<ModelChatMessage> {
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                if !text.is_empty() {
+                if !text.trim().is_empty() {
                     msgs.push(ModelChatMessage::User { content: text });
+                    cut_off = false;
                 }
             }
-            AgentEventPayload::ModelOutput { content_blocks, .. } => {
+            AgentEventPayload::ModelOutput {
+                content_blocks,
+                stop_reason,
+                ..
+            } => {
                 let mut text = String::new();
                 let mut tcs = Vec::new();
                 for b in content_blocks {
@@ -4358,6 +4386,7 @@ fn build_messages_from_events(events: &[AgentEvent]) -> Vec<ModelChatMessage> {
                 // A refusal or an answer cut off while thinking has neither.
                 // Providers reject an empty message on every later turn.
                 if !text.trim().is_empty() || !tcs.is_empty() {
+                    cut_off = *stop_reason == ModelOutputStopReason::MaxTokens;
                     msgs.push(ModelChatMessage::Assistant {
                         content: text,
                         tool_calls: tcs,
@@ -4389,6 +4418,12 @@ fn build_messages_from_events(events: &[AgentEvent]) -> Vec<ModelChatMessage> {
             AgentEventPayload::ContextCheckpoint { .. } => {}
             _ => {}
         }
+    }
+    // Current Claude models reject a request that ends with their own message.
+    if cut_off {
+        msgs.push(ModelChatMessage::User {
+            content: CONTINUE_CUT_OFF_ANSWER.to_owned(),
+        });
     }
     msgs
 }

@@ -294,10 +294,21 @@ async fn a_memory_search_continues_after_a_full_page_of_matches() {
         .unwrap();
     let log = "ERROR\n".repeat(300);
     memory
-        .write_memory_file_cas(store.id, "log.md", log.into(), None, false)
+        .write_memory_file_cas(store.id, "log.md", log.clone().into(), None, false)
         .await
         .unwrap();
-    for path in ["/memory/notes", "/memory"] {
+    memory
+        .write_memory_file_cas(store.id, "old/log.md", log.into(), None, false)
+        .await
+        .unwrap();
+    for (path, file) in [
+        ("/memory/notes", "log.md"),
+        ("/memory", "log.md"),
+        ("/memory/notes/log.md", "log.md"),
+        ("/memory/notes/old/log.md", "old/log.md"),
+        ("/memory/notes/old/", "old/log.md"),
+        ("/memory/notes/old/log", ""),
+    ] {
         let (agent, _) = launch(&app, &ctx, oid, pid, READ, Some(path)).await;
         let calls = app
             .deps
@@ -313,7 +324,15 @@ async fn a_memory_search_continues_after_a_full_page_of_matches() {
             .iter()
             .map(|m| m["line"].as_u64().unwrap())
             .collect();
+        if file.is_empty() {
+            assert!(lines.is_empty(), "{path} is no file or directory");
+            continue;
+        }
         assert_eq!(lines, [150, 151, 152, 153, 154], "{path}");
+        assert_eq!(
+            output["matches"][0]["path"],
+            format!("/memory/notes/{file}")
+        );
     }
 }
 

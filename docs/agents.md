@@ -214,7 +214,7 @@ A configured target always requires its daemon. Host execution is available only
 | `storage_list` | Yes | Yes | `memory_read` | List files in `/memory` or `/artifacts` matching a pattern. |
 | `storage_read` | Yes | Yes | `memory_read` | Read lines or character ranges from `/memory` or `/artifacts`. |
 | `storage_write` | Yes | No | `memory_write` | Write or append a file in a writable `/memory` store (`content` must be supplied; `script` edits are not supported). |
-| `storage_search` | Yes | Yes | `memory_read` | Search `/memory` or `/artifacts` using regex patterns. |
+| `storage_search` | Yes | Yes | `memory_read` | Search `/memory`, a store, a directory or file in it, or `/artifacts` using regex patterns. |
 | `storage_upload` | Yes | No | `file_transfer` | Unavailable. The daemon has no machine file-upload action. |
 | `storage_download` | Yes | No | `file_transfer` | Unavailable. The daemon has no machine file-download action. |
 | `skill` | Yes | No | `memory_read` | Load a skill's `SKILL.md` instructions and sync supporting files. |

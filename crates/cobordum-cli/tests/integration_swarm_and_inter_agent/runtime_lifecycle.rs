@@ -728,7 +728,12 @@ async fn model_output_limit_continues_and_preserves_partial_text() {
             partial.stop_reason = ModelOutputStopReason::MaxTokens;
             partial
         } else {
-            assert!(matches!(req.messages.last(),Some(ModelChatMessage::Assistant{content,..}) if content=="first "));
+            // Current Claude models refuse to continue their own last message.
+            assert!(matches!(
+                req.messages.as_slice(),
+                [_, ModelChatMessage::Assistant { content, .. }, ModelChatMessage::User { content: more }]
+                    if content == "first " && more.contains("cut off")
+            ));
             text_resp("second")
         }
     }).await;
@@ -736,6 +741,63 @@ async fn model_output_limit_continues_and_preserves_partial_text() {
     let (agent, result) = launch(&app, &ctx, oid, pid, "", Some("continue")).await;
     assert_eq!(result.unwrap().final_response, "first second");
     assert_eq!(agent.activity_state, AgentActivityState::Idle);
+}
+
+#[tokio::test]
+async fn an_answer_cut_off_before_its_first_word_is_not_requested_again() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let app = scripted_app(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        ModelInvokeResponse {
+            stop_reason: ModelOutputStopReason::MaxTokens,
+            ..text_resp("")
+        }
+    })
+    .await;
+    let (ctx, _, oid, pid) = setup_user_org_project(&app).await;
+    let (agent, _) = launch(&app, &ctx, oid, pid, "", None).await;
+    let error = app
+        .agent_runtime
+        .send_input(
+            &ctx,
+            oid,
+            pid,
+            agent.id,
+            new_msg("think"),
+            AgentInputDeliveryMode::Queued,
+            None,
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.message.contains("default_max_output_tokens"),
+        "{error:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_blank_message_is_refused() {
+    let app = scripted_app(|_| text_resp("answered")).await;
+    let (ctx, _, oid, pid) = setup_user_org_project(&app).await;
+    let (agent, _) = launch(&app, &ctx, oid, pid, "", None).await;
+    let error = app
+        .agent_runtime
+        .send_input(
+            &ctx,
+            oid,
+            pid,
+            agent.id,
+            new_msg(" \n"),
+            AgentInputDeliveryMode::Queued,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("blank"), "{error:?}");
 }
 
 #[tokio::test]

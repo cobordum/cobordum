@@ -230,7 +230,12 @@ pub fn builtin_tool_catalog() -> Vec<ToolCatalogEntry> {
             true,
             Capability::MemoryRead,
             serde_json::json!({
-                "type": "object", "required": ["path", "args"], "properties": {"path": {"type": "string"}, "args": {"type": "array"}, "limit": {"type": "integer"}, "offset_line": {"type": "integer"}}
+                "type": "object", "required": ["path", "args"], "properties": {
+                    "path": {"type": "string", "description": "/memory, /memory/<store>, one file or directory in a store, /artifacts, or /artifacts/<id>."},
+                    "args": {"type": "array", "description": "The regex pattern. Add \"-i\" to ignore case."},
+                    "limit": {"type": "integer"},
+                    "offset_line": {"type": "integer", "description": "First line to search in every file."}
+                }
             }),
         ),
         entry(

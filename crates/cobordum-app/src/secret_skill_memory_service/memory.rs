@@ -467,10 +467,12 @@ impl SecretSkillMemoryService {
             .await
     }
 
+    /// `within` limits the search to one file or directory.
     /// In-process Rust regex search over virtual memory store (eliminates `rg` + `chroot-sandbox` + RWX PVC!).
     pub async fn search_memory_store(
         &self,
         store_id: PublicId,
+        within: Option<&str>,
         pattern: &str,
         case_insensitive: bool,
         first_line: usize,
@@ -483,9 +485,15 @@ impl SecretSkillMemoryService {
         };
         let re = Regex::new(&re_str)
             .map_err(|e| DomainError::validation(format!("invalid search regex: {e}")))?;
-        let files = self.deps.memory_files.list_files(store_id, None).await?;
+        let files = self.deps.memory_files.list_files(store_id, within).await?;
         let mut matches = Vec::new();
         for (path, _, _, _) in files {
+            // The listing matches a prefix, which can end inside a name.
+            if let Some(rest) = within.and_then(|within| path.strip_prefix(within))
+                && !(rest.is_empty() || rest.starts_with('/'))
+            {
+                continue;
+            }
             if let Some((bytes, _)) = self.deps.memory_files.read_file(store_id, &path).await? {
                 let text = String::from_utf8_lossy(&bytes);
                 for (line_idx, line) in text.lines().enumerate() {

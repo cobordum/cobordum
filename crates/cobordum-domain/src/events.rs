@@ -119,6 +119,13 @@ pub fn validate_input_content_blocks(blocks: &[ContentBlock]) -> DomainResult<()
             "content_blocks must contain at least one block",
         ));
     }
+    // Providers reject blank text, also in every later request with this history.
+    if blocks
+        .iter()
+        .all(|block| matches!(block, ContentBlock::Text { text, .. } if text.trim().is_empty()))
+    {
+        return Err(DomainError::validation("the message must not be blank"));
+    }
     let mut media_count = 0usize;
     let mut total_media_bytes = 0usize;
     let mut non_media_bytes = 0usize;
