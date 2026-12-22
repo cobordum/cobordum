@@ -229,18 +229,22 @@ impl AgentRuntimeService {
         let configs = destinations(tx, KIND_OTEL_EXPORTER, org, project).await?;
         let source = Source::Trace { agent_id, turn_id };
         let now = self.deps.clock.now();
-        let jobs: Vec<_> = configs
+        let jobs = configs
             .iter()
             .filter(|r| {
                 OtelExporter::deserialize(&r.payload)
                     .is_ok_and(|e| sampled(turn_id, e.sample_percent))
             })
-            .map(|r| source.job(r, now))
-            .collect();
-        for job in &jobs {
-            tx.insert(job).await?;
+            .map(|r| source.job(r, now));
+        // A cancellation can close a turn that already published its outcome.
+        let mut fresh = Vec::new();
+        for job in jobs {
+            if tx.lock(&job.kind, &job.id).await?.is_none() {
+                tx.insert(&job).await?;
+                fresh.push(job);
+            }
         }
-        Ok(jobs)
+        Ok(fresh)
     }
 
     /// The caller can stop scanning when the process has no free slots. Work

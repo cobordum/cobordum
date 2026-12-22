@@ -292,6 +292,66 @@ async fn a_paused_turn_is_exported_when_it_is_canceled_or_its_agent_archived() {
     }
 }
 
+/// The model calls a tool. Its next answer is an error, or never arrives.
+#[tokio::test]
+async fn a_turn_without_an_outcome_is_exported_once() {
+    for canceled in [false, true] {
+        let (f, model, collector, _) = trace_fixture_in(Fixture::new().await, 0, 1).await;
+        let chunk = json!({
+            "id":"call","object":"chat.completion.chunk","model":"provider-slug",
+            "choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{
+                "index":0,"id":"call_1","type":"function",
+                "function":{"name":"get_current_time","arguments":"{}"}
+            }]},"finish_reason":"tool_calls"}],
+            "usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}
+        });
+        let tool = ResponseTemplate::new(200).set_body_raw(
+            format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+            "text/event-stream",
+        );
+        let end = if canceled {
+            ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(60))
+        } else {
+            ResponseTemplate::new(400)
+        };
+        for (priority, times, reply) in [(1, 1, tool), (2, 9, end)] {
+            Mock::given(method("POST"))
+                .respond_with(reply)
+                .up_to_n_times(times)
+                .with_priority(priority)
+                .mount(&model)
+                .await;
+        }
+        let launch = json!({
+            "config_source":{"source_format":"json","source":{
+                "instruction":"fixture","model":{"provider_config":"scripted","name":"demo"},
+                "tools":{"get_current_time":{"enabled":true}}
+            }},
+            "initial_input":{"content_blocks":[{"type":"text","text":"launch"}]}
+        });
+        let parent = format!("00-{TRACE}-{CALLER}-01");
+        let launched = submit(&f, "agents", "launch", &parent, &launch, 201).await;
+        let agent = launched["agent"]["id"].as_str().unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let wait = async |server: &MockServer, count: usize| {
+            while server.received_requests().await.unwrap().len() < count {
+                assert!(tokio::time::Instant::now() < deadline, "{canceled} {count}");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        wait(&model, 2).await;
+        if canceled {
+            f.post(&format!("agents/{agent}/cancel"), json!({}), 200)
+                .await;
+        }
+        wait(&collector, 1).await;
+        let sent = collector.received_requests().await.unwrap();
+        let trace: Value = sent[0].body_json().unwrap();
+        validate(&trace, TRACE, Some(CALLER));
+        assert!(trace.to_string().contains("get_current_time"), "{trace}");
+    }
+}
+
 #[tokio::test]
 async fn a_failed_export_does_not_undo_an_answer_or_a_cancellation() {
     for answered in [true, false] {

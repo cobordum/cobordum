@@ -18,13 +18,13 @@ impl AgentRuntimeService {
         let Continuation { input, paused_turn } = continuation;
         let (org, project, agent) = (input.org_id, input.project_id, input.agent_id);
         self.dispatch_async(input).await;
-        self.export_ended_pause(org, project, agent, paused_turn)
+        self.export_ended_turn(org, project, agent, paused_turn)
             .await;
     }
 
     /// An export is optional. It has its own transaction, so that its failure
     /// cannot undo an answer or a cancellation.
-    pub(super) async fn export_ended_pause(
+    pub(super) async fn export_ended_turn(
         &self,
         org: PublicId,
         project: PublicId,
@@ -46,6 +46,26 @@ impl AgentRuntimeService {
                 }
             }
             Err(_) => tracing::warn!(turn_id = %turn, "could not stage trace export"),
+        }
+    }
+
+    /// A turn that failed, was canceled or lost its worker has no outcome to
+    /// publish, but its model calls and tools belong in the telemetry too.
+    pub(super) async fn export_unfinished_turn(&self, agent: &AgentRecord) {
+        // An input that was never admitted left no event of this sequence.
+        let opening = self
+            .reverse_event_search(agent.id, |event| {
+                (event.is_opening_event || event.turn_sequence < agent.turn_counter)
+                    .then_some((event.turn_sequence, event.turn_id))
+            })
+            .await;
+        match opening {
+            Ok(Some((sequence, turn))) if sequence == agent.turn_counter => {
+                self.export_ended_turn(agent.org_id, agent.project_id, agent.id, turn)
+                    .await;
+            }
+            Ok(_) => {}
+            Err(_) => tracing::warn!(agent_id = %agent.id, "could not find the failed turn"),
         }
     }
 

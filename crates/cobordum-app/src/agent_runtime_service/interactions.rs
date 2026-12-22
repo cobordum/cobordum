@@ -374,7 +374,7 @@ impl AgentRuntimeService {
         self.commit_tool_changes(tx, &events, &updates).await?;
         self.stop_processes(stops).await;
         if let Some(turn) = ended_pause {
-            self.export_ended_pause(agent.org_id, agent.project_id, agent.id, turn)
+            self.export_ended_turn(agent.org_id, agent.project_id, agent.id, turn)
                 .await;
         }
         Ok(Some(control))
@@ -535,6 +535,7 @@ impl AgentRuntimeService {
     ) -> DomainResult<()> {
         self.cancel_batch(agent, CancellationScope::FailedTurn(lock_id))
             .await?;
+        self.export_unfinished_turn(agent).await;
         Ok(())
     }
 
