@@ -812,6 +812,15 @@ async fn without_own_github_app(
     integrations: Vec<Integration>,
     body: &Value,
 ) -> Vec<Integration> {
+    // Only issue comments name the app. Review comments have just its login.
+    let bot = body
+        .pointer("/comment/user/login")
+        .and_then(Value::as_str)
+        .and_then(|login| login.strip_suffix("[bot]"));
+    let integrations: Vec<_> = integrations
+        .into_iter()
+        .filter(|itg| bot.is_none() || itg.settings["app_slug"].as_str() != bot)
+        .collect();
     let Some(author) = body
         .pointer("/comment/performed_via_github_app/id")
         .and_then(Value::as_u64)

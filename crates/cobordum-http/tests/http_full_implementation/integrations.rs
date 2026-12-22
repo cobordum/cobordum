@@ -214,6 +214,8 @@ async fn only_new_github_content_starts_a_turn() {
         200,
     )
     .await;
+    let settings = json!({"settings":{"app_slug":"pay-bot"}});
+    f.post(&format!("{prefix}/setup"), settings, 200).await;
     let subscription = json!({
         "agent_id":f.agent,"event_kinds":["discussion_comment","review_comment","commit"],
         "conversation_kind":"repository","conversation_key":"acme/pay"
@@ -223,6 +225,10 @@ async fn only_new_github_content_starts_a_turn() {
     let comment = |action: &str, app: Value| {
         json!({"action":action,"issue":{"number":7},
             "comment":{"body":"please check","performed_via_github_app":app}})
+    };
+    let review = |login: &str| {
+        json!({"action":"created","pull_request":{"number":7},
+            "comment":{"body":"see here","user":{"login":login,"type":"Bot"}}})
     };
     let pull = |action: &str| json!({"action":action,"pull_request":{"number":7,"title":"Pay"}});
     for (index, (event, mut body, expected)) in [
@@ -236,6 +242,8 @@ async fn only_new_github_content_starts_a_turn() {
             comment("deleted", Value::Null),
             0,
         ),
+        ("pull_request_review_comment", review("pay-bot[bot]"), 0),
+        ("pull_request_review_comment", review("lint-bot[bot]"), 1),
         ("pull_request", pull("opened"), 1),
         ("pull_request", pull("synchronize"), 1),
         ("pull_request", pull("labeled"), 0),
