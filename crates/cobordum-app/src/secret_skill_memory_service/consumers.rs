@@ -20,6 +20,17 @@ struct Consumer {
 
 impl Consumer {
     fn from_row(row: &StoredResource) -> DomainResult<Self> {
+        match row.kind.as_str() {
+            KIND_EVENT_WEBHOOK => decode::<EventWebhook>(row)?.validate()?,
+            KIND_OTEL_EXPORTER => decode::<OtelExporter>(row)?.validate()?,
+            _ => {}
+        }
+        Self::from_stored(row)
+    }
+
+    /// A saved record can break a rule that was added later. It must not keep
+    /// its own correction from being saved.
+    fn from_stored(row: &StoredResource) -> DomainResult<Self> {
         let (id, org, project, secrets, limit) = match row.kind.as_str() {
             KIND_MACHINE_POOL => {
                 let pool: MachinePool = decode(row)?;
@@ -46,7 +57,6 @@ impl Consumer {
             }
             KIND_EVENT_WEBHOOK => {
                 let wh: EventWebhook = decode(row)?;
-                wh.validate()?;
                 (
                     wh.id,
                     wh.org_id,
@@ -57,7 +67,6 @@ impl Consumer {
             }
             KIND_OTEL_EXPORTER => {
                 let exp: OtelExporter = decode(row)?;
-                exp.validate()?;
                 let secrets = exp
                     .credential_secret_id
                     .into_iter()
@@ -175,7 +184,7 @@ impl Consumer {
         let disabled = matches!(row.kind.as_str(), KIND_EVENT_WEBHOOK | KIND_OTEL_EXPORTER)
             && row.payload["enabled"] == false;
         let kept = match prior {
-            Some(prior) if disabled => Self::from_row(prior)?.secrets,
+            Some(prior) if disabled => Self::from_stored(prior)?.secrets,
             _ => Vec::new(),
         };
         for id in self.secrets.iter().filter(|id| !kept.contains(id)) {

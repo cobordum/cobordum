@@ -532,6 +532,35 @@ async fn exporter_rejects_missing_credentials_and_preserves_endpoint_settings() 
     assert_eq!(created["secret_headers"], json!({}));
 }
 
+/// Earlier versions saved header values that no request can carry.
+#[tokio::test]
+async fn a_saved_exporter_that_breaks_a_newer_rule_can_be_corrected() {
+    let f = Fixture::new().await;
+    let created = f
+        .post(
+            "otel-exporters",
+            json!({"endpoint":f.base,"headers":{"x-team":"design"}}),
+            201,
+        )
+        .await;
+    let id = created["id"].as_str().unwrap();
+    let resources = &f.app.deps.resources;
+    let mut tx = resources.begin_resource_write().await.unwrap();
+    let prior = tx.lock("otel_exporter", id).await.unwrap().unwrap();
+    let mut old = prior.clone();
+    old.payload["headers"]["x-team"] = json!("diseño");
+    tx.replace(&prior, &old).await.unwrap();
+    tx.commit().await.unwrap();
+    let path = f.url(&format!("otel-exporters/{id}"));
+    let edit = async |change: Value| {
+        let edit = f.client.patch(&path).bearer_auth(&f.token).json(&change);
+        edit.send().await.unwrap().status()
+    };
+    assert_eq!(edit(json!({"name":"unchanged header"})).await, 400);
+    let correction = json!({"enabled":false,"headers":{"x-team":"design"}});
+    assert_eq!(edit(correction).await, 200);
+}
+
 #[tokio::test]
 async fn webhook_scope_and_duplicate_selection_are_enforced() {
     let f = Fixture::new().await;
