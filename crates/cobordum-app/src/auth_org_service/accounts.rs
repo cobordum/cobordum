@@ -259,7 +259,7 @@ impl AuthOrgService {
             display_name: if display_name.trim().is_empty() {
                 email.clone()
             } else {
-                display_name.trim().to_owned()
+                cobordum_domain::identity::normalize_display_name(display_name)?
             },
             created_at: now,
             updated_at: now,

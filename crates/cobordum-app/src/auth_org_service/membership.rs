@@ -490,18 +490,13 @@ impl AuthOrgService {
             m.welcome_pending = false;
         }
         if let Some(name) = display_name {
-            let name = name.trim();
-            if name.is_empty() || name.chars().count() > 128 {
-                return Err(DomainError::validation(
-                    "display_name must be 1 to 128 characters",
-                ));
-            }
+            let name = cobordum_domain::identity::normalize_display_name(name)?;
             let mut updated_user = account.clone();
-            updated_user.payload["display_name"] = name.into();
+            updated_user.payload["display_name"] = name.as_str().into();
             updated_user.payload["updated_at"] = serialize(&now)?;
             updated_user.updated_at = now;
             tx.replace(&account, &updated_user).await?;
-            m.display_name = name.to_owned();
+            m.display_name = name;
         }
         let mut updated = row.clone();
         updated.payload = serialize(m)?;

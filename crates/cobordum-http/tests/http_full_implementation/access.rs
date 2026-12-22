@@ -1231,3 +1231,53 @@ async fn an_invitation_whose_email_fails_is_returned_and_can_be_used() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn a_long_display_name_is_refused_and_an_old_one_does_not_break_paging() {
+    let (addr, app) = spawn_server(true).await;
+    let (admin, org, _) = owner(&app).await;
+    let long = "n".repeat(1500);
+    let refused = app
+        .auth_org
+        .create_user_with_password("long@example.org", "Str0ng!Passw0rd#2026", &long)
+        .await;
+    let error = refused.unwrap_err();
+    assert!(error.message.contains("display_name"), "{error:?}");
+
+    let (guest, _) = user(&app, "guest@example.org").await;
+    let invited = app
+        .auth_org
+        .create_invitation(&admin, org, "guest@example.org", OrgRole::Member)
+        .await
+        .unwrap();
+    app.auth_org
+        .respond_invitation(&guest, invited.id, true)
+        .await
+        .unwrap();
+    let store = &app.deps.resources;
+    let memberships = store
+        .list(KIND_ORG_MEMBER, Some(&org.encode()), None, None, false)
+        .await
+        .unwrap();
+    for mut row in memberships {
+        row.payload["display_name"] = json!(long);
+        store.upsert(row).await.unwrap();
+    }
+    let (_, key) = app
+        .auth_org
+        .create_org_api_key(&admin, org, "reader", OrgRole::Admin)
+        .await
+        .unwrap();
+    let get = async |cursor: &str| {
+        let url = format!("http://{addr}/api/v1/orgs/{org}/members?sort=-name&limit=1{cursor}");
+        json_at(reqwest::Client::new().get(url).bearer_auth(&key), 200).await
+    };
+    let first = get("").await;
+    let second = get(&format!(
+        "&cursor={}",
+        first["next_cursor"].as_str().unwrap()
+    ))
+    .await;
+    assert_ne!(first["data"][0]["user_id"], second["data"][0]["user_id"]);
+    assert!(second["next_cursor"].is_null());
+}

@@ -355,6 +355,16 @@ pub fn validate_password_policy(password: &str, email: &str) -> DomainResult<()>
     Ok(())
 }
 
+pub fn normalize_display_name(raw: &str) -> DomainResult<String> {
+    let name = raw.trim();
+    if name.is_empty() || name.chars().count() > 128 {
+        return Err(DomainError::validation(
+            "display_name must be 1 to 128 characters",
+        ));
+    }
+    Ok(name.to_owned())
+}
+
 pub fn normalize_email(raw: &str) -> DomainResult<String> {
     let trimmed = raw.trim().to_lowercase();
     let Some((local, domain)) = trimmed.split_once('@') else {
