@@ -640,19 +640,12 @@ impl PlatformService {
         if !self.deps.health.try_advisory_leader_lock(LEADER).await? {
             return Ok(serde_json::json!({"leader": false}));
         }
-        let work = self.run_maintenance_as_leader(&mut fully_verified);
-        tokio::pin!(work);
-        loop {
-            tokio::select! {
-                biased;
-                _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {
-                    if !self.deps.health.try_advisory_leader_lock(LEADER).await? {
-                        return Ok(serde_json::json!({"leader": false}));
-                    }
-                }
-                result = &mut work => return result,
-            }
-        }
+        while_leading(
+            std::time::Duration::from_secs(10),
+            || self.deps.health.try_advisory_leader_lock(LEADER),
+            self.run_maintenance_as_leader(&mut fully_verified),
+        )
+        .await
     }
 
     async fn run_maintenance_as_leader(
@@ -823,15 +816,24 @@ impl PlatformService {
     async fn maint_machines(&self, now: DateTime<Utc>) -> DomainResult<MachineWork> {
         let provisioned = self.maint_provision_pool_machines().await?;
         self.maint_reclaim_interrupted_allocations(now).await?;
-        let cleaned = self.maint_remove_pool_machines("deleting", now).await?;
-        let (deleted_idle, protected) = self.maint_delete_idle_pool_machines(now).await?;
+        let mut hanging = machine_maintenance::HangingPools::default();
+        let cleaned = self
+            .maint_remove_pool_machines("deleting", now, &mut hanging)
+            .await?;
+        let (deleted_idle, protected) = self
+            .maint_delete_idle_pool_machines(now, &mut hanging)
+            .await?;
         Ok(MachineWork {
             provisioned,
             cleaned,
             deleted_idle,
             protected,
-            deleted_denied: self.maint_remove_pool_machines("denied", now).await?,
-            confirmed: self.maint_confirm_provider_runtimes(now).await?,
+            deleted_denied: self
+                .maint_remove_pool_machines("denied", now, &mut hanging)
+                .await?,
+            confirmed: self
+                .maint_confirm_provider_runtimes(now, &mut hanging)
+                .await?,
         })
     }
 
@@ -1255,5 +1257,54 @@ impl PlatformService {
             *fully_verified = Some(now);
         }
         Ok((verification, scope))
+    }
+}
+
+/// Run the work until the lease is lost. The work goes on during a renewal: it
+/// can hold the SQLite writer lock that the renewal waits for.
+async fn while_leading<R: Future<Output = DomainResult<bool>>>(
+    renew_every: std::time::Duration,
+    renew: impl Fn() -> R,
+    work: impl Future<Output = DomainResult<serde_json::Value>>,
+) -> DomainResult<serde_json::Value> {
+    let lease_lost = async {
+        loop {
+            tokio::time::sleep(renew_every).await;
+            if !renew().await? {
+                return Ok(serde_json::json!({"leader": false}));
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        result = lease_lost => result,
+        result = work => result,
+    }
+}
+
+#[cfg(test)]
+mod lease_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_renewal_can_wait_for_a_lock_that_the_work_holds() {
+        let every = Duration::from_millis(20);
+        let writer = tokio::sync::Mutex::new(());
+        let renew = || async {
+            let lock = tokio::time::timeout(Duration::from_secs(2), writer.lock()).await;
+            lock.map(|_| true)
+                .map_err(|_| DomainError::internal("database is locked"))
+        };
+        let work = async {
+            let _transaction = writer.lock().await;
+            tokio::time::sleep(every * 5).await;
+            Ok(serde_json::json!({"leader": true}))
+        };
+        let report = while_leading(every, renew, work).await.unwrap();
+        assert_eq!(report["leader"], true);
+        let stopped = while_leading(every, || async { Ok(false) }, std::future::pending()).await;
+        assert_eq!(stopped.unwrap()["leader"], false);
     }
 }

@@ -945,6 +945,108 @@ async fn runtime_protection_needs_an_inactive_daemon_and_an_observed_running_res
 }
 
 #[tokio::test]
+async fn a_machine_is_recorded_even_if_the_caller_disconnects_during_its_creation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (f, _) = fixture(SandboxIsolationMode::Direct, tmp.path()).await;
+    let provider = MockServer::start().await;
+    let (pool, _) = pool_fixture(&f, &provider, SandboxProviderKind::E2b).await;
+    let delay = Duration::from_millis(500);
+    Mock::given(method("POST"))
+        .and(path("/sandboxes"))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .set_delay(delay)
+                .set_body_json(json!({"sandboxID":"kept"})),
+        )
+        .expect(1)
+        .mount(&provider)
+        .await;
+    let runtime = &f.app.agent_runtime;
+    let (org, project) = (f.agent.org_id, f.agent.project_id);
+    let config = runtime
+        .create_agent_config(
+            &f.ctx,
+            org,
+            project,
+            "instruction: fixture\nmodel: {provider_config: local-ollama, name: mock}\nmachine_sources: [{machine_pool_name: sandbox, initial_num_machines: 1}]",
+            ConfigSourceFormat::Yaml,
+        )
+        .await
+        .unwrap();
+    let launch = runtime.launch_agent(
+        &f.ctx, org, project, config.id, None, None, None, None, false,
+    );
+    let created = async {
+        while !provider
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|request| request.url.path() == "/sandboxes" && request.method == "POST")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        _ = launch => panic!("the launch did not wait for the provider"),
+        () = created => {}
+    }
+    // Shutdown waits for the machine, too.
+    tokio::time::timeout(delay * 10, runtime.wait_for_detached())
+        .await
+        .unwrap();
+    let store = &f.app.deps.resources;
+    let machines = store
+        .list(KIND_MACHINE, None, None, Some(&pool.encode()), false)
+        .await
+        .unwrap();
+    assert_eq!(machines.len(), 1);
+    assert_eq!(machines[0].state.as_deref(), Some("offline"));
+    assert_eq!(machines[0].payload["provider_resource_id"], "kept");
+}
+
+#[tokio::test]
+async fn one_hanging_request_postpones_all_machines_of_its_pool() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (f, _) = fixture(SandboxIsolationMode::Direct, tmp.path()).await;
+    let provider = MockServer::start().await;
+    let (pool, _) = pool_fixture(&f, &provider, SandboxProviderKind::E2b).await;
+    Mock::given(method("POST"))
+        .and(path("/sandboxes"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"sandboxID":"slow"})))
+        .mount(&provider)
+        .await;
+    f.call("create_machine", json!({})).await;
+    provider.reset().await;
+    let store = &f.app.deps.resources;
+    let machine = store
+        .list(KIND_MACHINE, None, None, Some(&pool.encode()), false)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let old = f.app.deps.clock.now() - chrono::Duration::hours(48);
+    for state in ["deleting", "deleting", "offline", "online"] {
+        let mut row = machine.clone();
+        row.id = PublicId::new(IdKind::Machine).encode();
+        row.state = Some(state.to_owned());
+        row.payload["id"] = json!(row.id);
+        row.payload["status"] = json!(state);
+        row.payload["lifecycle"]["ready_at"] = json!(old);
+        row.payload["allocation"]["delete_after_idle_minutes"] = json!(5);
+        store.upsert(row).await.unwrap();
+    }
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(500).set_delay(Duration::from_secs(6)))
+        .expect(1)
+        .mount(&provider)
+        .await;
+    let report = f.app.platform.run_maintenance_cycle().await.unwrap();
+    assert_eq!(report["leader"], true, "{report}");
+    provider.verify().await;
+}
+
+#[tokio::test]
 async fn a_hanging_machine_provider_does_not_delay_due_work() {
     use cobordum_app::agent_runtime_service::KIND_AGENT_INPUT;
     let tmp = tempfile::tempdir().unwrap();

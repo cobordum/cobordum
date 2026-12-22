@@ -26,6 +26,7 @@ impl PlatformService {
     pub(in crate::platform_service) async fn maint_delete_idle_pool_machines(
         &self,
         now: DateTime<Utc>,
+        hanging: &mut HangingPools,
     ) -> DomainResult<(usize, usize)> {
         let mut deleted = 0;
         let mut protected = 0;
@@ -38,6 +39,7 @@ impl PlatformService {
                 if machine.kind != MachineKind::Pool
                     || machine.provider_resource_id.is_none()
                     || serde_json::json!(machine.status) != state
+                    || hanging.contains(&machine)
                 {
                     continue;
                 }
@@ -46,11 +48,13 @@ impl PlatformService {
                     && machine.last_observed_at.is_some()
                     && now.signed_duration_since(row.updated_at.max(machine.updated_at))
                         >= chrono::Duration::minutes(5);
+                let started = std::time::Instant::now();
                 let observation = if check_protection {
                     self.running_without_daemon(&machine).await
                 } else {
                     None
                 };
+                hanging.observe(&machine, started, observation.is_some());
                 if cutoff.is_none() && observation.is_none() {
                     continue;
                 }
@@ -60,15 +64,17 @@ impl PlatformService {
                 else {
                     continue;
                 };
-                if finish_machine_deletion(
+                let started = std::time::Instant::now();
+                let done = finish_machine_deletion(
                     &self.deps,
                     &self.secret_skill_memory,
                     &pending,
                     &machine,
                     now,
                 )
-                .await?
-                {
+                .await?;
+                hanging.observe(&machine, started, done);
+                if done {
                     if machine.lifecycle.reason == "runtime_protection" {
                         protected += 1
                     } else {

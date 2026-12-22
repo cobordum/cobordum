@@ -10,8 +10,28 @@ use cobordum_ports::storage::{ResourceFilter, ResourceWritePort};
 
 /// Well above the time limits of create, start and rollback together.
 const INTERRUPTED_ALLOCATION_MINUTES: i64 = 15;
-/// A failed status request that took longer counts as a hanging provider.
+/// A failed provider request that took longer counts as hanging.
 const SLOW_PROVIDER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// After one hanging request, the pool's other machines wait for the next
+/// maintenance cycle. They use the same endpoint.
+#[derive(Default)]
+pub(super) struct HangingPools(HashSet<PublicId>);
+
+impl HangingPools {
+    fn contains(&self, machine: &Machine) -> bool {
+        machine
+            .machine_pool_id
+            .is_some_and(|pool| self.0.contains(&pool))
+    }
+
+    fn observe(&mut self, machine: &Machine, started: std::time::Instant, succeeded: bool) {
+        if !succeeded && started.elapsed() > SLOW_PROVIDER {
+            self.0.extend(machine.machine_pool_id);
+        }
+    }
+}
+
 /// A create request can still be running after its client gave up.
 const UNCONFIRMED_ALLOCATION_GRACE_MINUTES: i64 = 5;
 
@@ -49,11 +69,10 @@ impl PlatformService {
     pub(super) async fn maint_confirm_provider_runtimes(
         &self,
         now: DateTime<Utc>,
+        hanging: &mut HangingPools,
     ) -> DomainResult<usize> {
         let mut rows = StateRows::new(self.deps.resources.as_ref(), KIND_MACHINE, "online");
         let mut confirmed = 0usize;
-        // Its other machines would wait for the same endpoint.
-        let mut hanging_pools = HashSet::new();
         while let Some(row) = rows.next().await? {
             let Some(machine) = scoped_machine(&row) else {
                 continue;
@@ -64,7 +83,7 @@ impl PlatformService {
             let Some(id) = machine.provider_resource_id.as_deref() else {
                 continue;
             };
-            if hanging_pools.contains(&machine.machine_pool_id) {
+            if hanging.contains(&machine) {
                 continue;
             }
             let Ok((pool, credentials)) =
@@ -73,7 +92,7 @@ impl PlatformService {
                 continue;
             };
             let started = std::time::Instant::now();
-            let Ok(state) = self
+            let observed = self
                 .deps
                 .machine_provider
                 .observe_runtime(
@@ -82,11 +101,9 @@ impl PlatformService {
                     credentials.as_ref(),
                     id,
                 )
-                .await
-            else {
-                if started.elapsed() > SLOW_PROVIDER {
-                    hanging_pools.insert(machine.machine_pool_id);
-                }
+                .await;
+            hanging.observe(&machine, started, observed.is_ok());
+            let Ok(state) = observed else {
                 continue;
             };
             confirmed += 1;
@@ -150,23 +167,23 @@ impl PlatformService {
         &self,
         state: &str,
         now: DateTime<Utc>,
+        hanging: &mut HangingPools,
     ) -> DomainResult<usize> {
         let mut rows = StateRows::new(self.deps.resources.as_ref(), KIND_MACHINE, state);
         let mut deleted = 0;
         while let Some(row) = rows.next().await? {
-            if let Some(machine) = scoped_machine(&row)
-                && !deletion_in_flight(&machine, now)
-                && finish_machine_deletion(
-                    &self.deps,
-                    &self.secret_skill_memory,
-                    &row,
-                    &machine,
-                    now,
-                )
-                .await?
-            {
-                deleted += 1;
+            let Some(machine) = scoped_machine(&row) else {
+                continue;
+            };
+            if deletion_in_flight(&machine, now) || hanging.contains(&machine) {
+                continue;
             }
+            let started = std::time::Instant::now();
+            let done =
+                finish_machine_deletion(&self.deps, &self.secret_skill_memory, &row, &machine, now)
+                    .await?;
+            hanging.observe(&machine, started, done);
+            deleted += usize::from(done);
         }
         Ok(deleted)
     }
