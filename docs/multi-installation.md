@@ -378,7 +378,7 @@ The daemon also accepts skill offers. Its current process interface supports pip
 
 ### Managed Machine Pool Providers (14 Real HTTP REST Providers)
 
-Cobordum includes a unified SSRF-hardened REST adapter for **all 14** sandbox providers:
+Cobordum includes a unified SSRF-hardened REST adapter for **all 14** sandbox providers. The end-to-end suite runs only Docker. The others are tested against mock servers, never against a live account, so try a pool before you depend on it:
 
 | Provider (`provider`) | Default API Endpoint | Auth Scheme | Sleep / Wake Supported |
 |---|---|---|---|
@@ -440,7 +440,7 @@ curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/projects/${COBORDU
   -d '{"machine_pool_id":"mpo_...","max_total_machines":10}'
 ```
 
-An HTTP 204 from `check-connection` confirms a successful provider health request. It does not create a sandbox. E2B and Novita accept `template_id`. Other adapters accept `image`. A project or agent can override these options. Only the pool can set the provider endpoint. Unsupported options, including startup scripts, fail validation.
+An HTTP 204 from `check-connection` confirms a successful provider health request. It does not create a sandbox. E2B and Novita accept `template_id`. Other adapters accept `image`. A project or agent can override these options. Only the pool can set the provider endpoint. An E2B sandbox ends after one hour, whatever it is doing. Set `timeout_seconds` in the pool's `provider_config` to change this (60 to 86400; the E2B plan sets the real maximum). Daytona builds the sandbox from `image` and rounds memory up to whole GB. Unsupported options, including startup scripts, fail validation.
 
 The control plane reserves the requested CPU, memory and machine count before it contacts the provider. A request must fit both the pool and its project grant. A zero total blocks new reservations for that resource. Usage includes provisioning and pending deletion until cleanup succeeds. Resizing defaults leaves earlier charges unchanged. For older machines with unknown sizes, bounded CPU or memory admission stays closed until those machines are removed. Check the provider's actual machine size separately. For example, the E2B adapter records CPU and memory in metadata. Blaxel rejects CPU settings.
 

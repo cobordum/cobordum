@@ -447,6 +447,11 @@ impl UnifiedMachinePoolProvider {
                     .unwrap_or("base");
                 serde_json::json!({
                     "templateID": template_id,
+                    // E2B ends a sandbox after 15 seconds if this is missing.
+                    "timeout": cfg
+                        .get("timeout_seconds")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(E2B_LIFETIME_SECONDS),
                     "envVars": env_map,
                     "metadata": {
                         "machine_id": req.machine_id.to_string(),
@@ -459,12 +464,14 @@ impl UnifiedMachinePoolProvider {
             }
             SandboxProviderKind::Daytona => serde_json::json!({
                 "name": req.allocation_name,
-                "image": image,
+                "buildInfo": { "dockerfileContent": format!("FROM {image}\n") },
                 "env": env_map,
-                "resources": {
-                    "cpu": req.cpu,
-                    "memory": req.memory_mb,
-                },
+                "cpu": req.cpu,
+                // In whole GB.
+                "memory": req.memory_mb.div_ceil(1024),
+                // Daytona does not see the daemon's work as activity. The idle
+                // timeout of the pool applies instead.
+                "autoStopInterval": 0,
                 "labels": {
                     "cobordum.machine_id": req.machine_id.to_string(),
                 },
@@ -610,6 +617,9 @@ impl UnifiedMachinePoolProvider {
         })
     }
 }
+
+/// The longest lifetime that every E2B plan accepts.
+const E2B_LIFETIME_SECONDS: u64 = 3600;
 
 fn map_runtime_state_str(raw: &str) -> ProviderRuntimeState {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -1287,6 +1297,42 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cloud_requests_match_the_published_provider_schemas() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "sandboxID": "sbx", "id": "sbx"
+            })))
+            .mount(&server)
+            .await;
+        let provider = UnifiedMachinePoolProvider::new(loopback_ssrf()).unwrap();
+        let mut req = sample_req(SandboxProviderKind::E2b, &server.uri());
+        provider.provision(req.clone()).await.unwrap();
+        req.provider_config["timeout_seconds"] = serde_json::json!(86_400);
+        provider.provision(req).await.unwrap();
+        let mut req = sample_req(SandboxProviderKind::Daytona, &server.uri());
+        req.memory_mb = 1536;
+        req.provider_config["image"] = serde_json::json!("example/box:1");
+        provider.provision(req.clone()).await.unwrap();
+        let sent: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.body_json().unwrap())
+            .collect();
+        assert_eq!(sent[0]["timeout"], 3600);
+        assert_eq!(sent[1]["timeout"], 86_400);
+        assert_eq!(sent[2]["cpu"], req.cpu);
+        assert_eq!(sent[2]["memory"], 2);
+        assert_eq!(sent[2]["autoStopInterval"], 0);
+        assert_eq!(
+            sent[2]["buildInfo"]["dockerfileContent"],
+            "FROM example/box:1\n"
+        );
     }
 
     #[tokio::test]
