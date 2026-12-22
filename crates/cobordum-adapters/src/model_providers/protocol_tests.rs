@@ -664,6 +664,7 @@ async fn requests_preserve_instructions_policy_and_per_route_options() {
         req.api_variant = variant;
         req.options.conversation_key = Some("stable".to_owned());
         req.options.cache_retention = CacheRetention::Long;
+        req.options.context_window_tokens = Some(32768);
         req.options.variant=json!({
             "model":"override", "messages":[], "input":[], "instructions":"override",
             "system":"override", "stream":true, "store":true, "tools":[{}], "think":false,
@@ -707,7 +708,7 @@ async fn requests_preserve_instructions_policy_and_per_route_options() {
                 } else {
                     assert_eq!(
                         sent["options"],
-                        json!({"num_predict":23,"temperature":0.2,"top_k":4})
+                        json!({"num_predict":23,"num_ctx":32768,"temperature":0.2,"top_k":4})
                     );
                     assert_eq!(sent["think"], true);
                 }
@@ -775,6 +776,49 @@ async fn discovery_preserves_routable_ids_and_checked_token_limits() {
     assert_eq!(models[1].context_window_tokens, None);
     assert_eq!(models[1].max_output_tokens, None);
     assert!(!models[1].supports_tools && models[1].supports_reasoning);
+}
+
+#[tokio::test]
+async fn discovery_reads_what_anthropic_and_ollama_publish() {
+    for (format, reply, limits, tools, reasoning) in [
+        (
+            Messages,
+            json!({"data":[{"type":"model","id":"small","max_input_tokens":200000,"max_tokens":64000,
+                "capabilities":{"effort":{"supported":false},"thinking":{"supported":true}}}]}),
+            (Some(200_000), Some(64_000)),
+            true,
+            false,
+        ),
+        (
+            Ollama,
+            json!({"models":[{"name":"small","capabilities":["completion","thinking"]}]}),
+            (None, None),
+            false,
+            true,
+        ),
+        (
+            Ollama,
+            json!({"models":[{"name":"small"}]}),
+            (None, None),
+            true,
+            true,
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+            .mount(&server)
+            .await;
+        let models = provider()
+            .list_models(format, &server.uri(), None)
+            .await
+            .unwrap();
+        let model = &models[0];
+        let found = (model.context_window_tokens, model.max_output_tokens);
+        assert_eq!(found, limits);
+        assert_eq!(model.supports_tools, tools);
+        assert_eq!(model.supports_reasoning, reasoning);
+    }
 }
 
 #[tokio::test]

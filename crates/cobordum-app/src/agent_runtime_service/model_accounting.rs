@@ -83,7 +83,9 @@ impl SelectedModel {
         req: &mut ModelInvokeRequest,
         agent_id: PublicId,
         cache: Option<CacheRetention>,
+        context: Option<u32>,
     ) {
+        req.options.context_window_tokens = context.or(self.limits.context_window_tokens);
         req.options.cache_retention = cache
             .or(self.limits.options.default_cache_retention)
             .unwrap_or_default();
@@ -97,7 +99,6 @@ impl SelectedModel {
     pub(super) fn request_budget(
         &self,
         req: &ModelInvokeRequest,
-        context: Option<u32>,
         tokens_used: u64,
     ) -> DomainResult<RequestBudget> {
         self.limits
@@ -107,7 +108,7 @@ impl SelectedModel {
             .output_allowance(req.max_output_tokens)
             .or_else(|| (req.api_format == ModelApiFormat::AnthropicMessages).then_some(64_000));
         RequestBudget::new(
-            context.or(self.limits.context_window_tokens),
+            req.options.context_window_tokens,
             self.max_tokens_per_turn,
             tokens_used,
             preferred,
@@ -277,11 +278,9 @@ impl AgentRuntimeService {
         let agent = self.get_agent_internal(agent_id).await?;
         let cfg = self.get_agent_config(agent.current_config_id).await?;
         let configured = &cfg.compiled.definition.model;
-        let binding = if configured.provider_config == provider_config && configured.name == name {
-            cfg.configured_model_id
-        } else {
-            None
-        };
+        let same = configured.provider_config == provider_config && configured.name == name;
+        let binding = cfg.configured_model_id.filter(|_| same);
+        let context = configured.context_window_tokens.filter(|_| same);
         let selected = self
             .select_model(
                 agent.org_id,
@@ -298,11 +297,11 @@ impl AgentRuntimeService {
         let mut req = connection.request(selected.provider_slug.clone(), instruction);
         req.messages = vec![ModelChatMessage::User { content }];
         req.max_output_tokens = Some(limit);
-        selected.apply_options(&mut req, agent_id, None);
+        selected.apply_options(&mut req, agent_id, None, context);
         req.reasoning_effort
             .clone_from(&selected.limits.options.default_reasoning_effort);
         req.max_output_tokens = selected
-            .request_budget(&req, None, 0)?
+            .request_budget(&req, 0)?
             .fit(estimate_request_tokens(&req)?)?;
         let scope = self
             .authorize_model_dispatch(&agent, &selected, provider_config, name, binding, &mut req)

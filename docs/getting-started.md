@@ -92,6 +92,8 @@ unset COBORDUM_URL
 
 On first use, `cobordum run` takes the provider URL from `--provider-url`, then `OLLAMA_BASE_URL`, then `http://127.0.0.1:11434`. The default protocol is `ollama-native`. A saved provider keeps its registered URL when the environment changes. Passing `--provider-url` updates that provider for other runs in the same database and can [block a pending factory resume](./open-factory-spec.md#keeping-the-provider-destination-stable). Use separate provider names or databases for different endpoints.
 
+Set `model.context_window_tokens` in your YAML to the window you want. Cobordum sends it to Ollama as `num_ctx`. Without it, Ollama chooses a window by the available GPU memory, which can be as small as 4,096 tokens, and drops the oldest messages without an error when a conversation is longer.
+
 Pull the model specified in `model.name` in your YAML first.
 
 ```sh

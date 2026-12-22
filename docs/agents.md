@@ -65,7 +65,7 @@ instruction: >-
 model:
   provider_config: local-ollama
   name: inkling-2-mini:latest
-  context_window_tokens: 32768
+  context_window_tokens: 32768  # Also sent to Ollama as num_ctx.
   default_max_output_tokens: 1024
   cache_retention: short        # none | short | long
   reasoning:

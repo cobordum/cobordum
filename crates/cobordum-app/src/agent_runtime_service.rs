@@ -964,7 +964,12 @@ impl AgentRuntimeService {
                 selected.provider_slug.clone(),
                 compiled.definition.instruction.clone(),
             );
-            selected.apply_options(&mut model_req, agent.id, model.cache_retention);
+            selected.apply_options(
+                &mut model_req,
+                agent.id,
+                model.cache_retention,
+                model.context_window_tokens,
+            );
             if allow_tools {
                 model_req.tools = advertised_tools.clone();
             }
@@ -976,7 +981,7 @@ impl AgentRuntimeService {
                 .or_else(|| selected.limits.options.default_reasoning_effort.clone());
             model_req.stream_deltas = true;
 
-            let budget = selected.request_budget(&model_req, model.context_window_tokens, spent)?;
+            let budget = selected.request_budget(&model_req, spent)?;
             // Compaction can publish a durable checkpoint and notifications.
             if !discover_remote && budget.input_target().is_some() {
                 self.admit_model(agent, &selected).await?;

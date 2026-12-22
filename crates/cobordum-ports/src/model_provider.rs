@@ -133,6 +133,9 @@ pub struct ModelRequestOptions {
     pub transport: ModelTransport,
     pub cache_retention: CacheRetention,
     pub conversation_key: Option<String>,
+    /// Ollama picks its own window and drops old messages without an error
+    /// unless the request names one.
+    pub context_window_tokens: Option<u32>,
     pub variant: serde_json::Map<String, serde_json::Value>,
 }
 

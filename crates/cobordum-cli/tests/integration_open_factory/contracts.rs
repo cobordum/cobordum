@@ -878,7 +878,7 @@ async fn worker_inherits_managed_output_limits_and_keeps_unmanaged_fallback() {
             fixture.project,
             KIND_MODEL_GRANT,
             model.id,
-            serde_json::json!({"max_output_tokens":128,"default_max_output_tokens":64}),
+            serde_json::json!({"max_output_tokens":128,"default_max_output_tokens":64,"context_window_tokens":16384}),
         )
         .await
         .unwrap();
@@ -888,6 +888,8 @@ async fn worker_inherits_managed_output_limits_and_keeps_unmanaged_fallback() {
     assert_eq!(calls[0]["options"]["num_predict"], 2048);
     assert_eq!(calls[1]["model"], "worker-slug");
     assert_eq!(calls[1]["options"]["num_predict"], 64);
+    assert!(calls[0]["options"]["num_ctx"].is_null());
+    assert_eq!(calls[1]["options"]["num_ctx"], 16384);
 }
 
 #[tokio::test]
