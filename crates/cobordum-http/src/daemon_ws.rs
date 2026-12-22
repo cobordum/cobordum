@@ -14,7 +14,8 @@ use cobordum_domain::error::{DomainError, DomainResult, ErrorCode};
 use cobordum_domain::events::{SseStreamEvent, ToolCallUpdateEvent};
 use cobordum_domain::execution::{ToolCallOutcome, ToolCallState};
 use cobordum_domain::machine::{
-    DAEMON_HEARTBEAT_MS, DAEMON_MAX_MESSAGE_BYTES, DaemonWsMessage, ProcessRecord, ProcessState,
+    DAEMON_HEARTBEAT_MS, DAEMON_LEASE_SECONDS, DAEMON_MAX_MESSAGE_BYTES, DaemonWsMessage,
+    ProcessRecord, ProcessState,
 };
 use cobordum_domain::public_id::{IdKind, PublicId};
 use cobordum_domain::rbac::AuthContext;
@@ -29,6 +30,8 @@ use tokio::sync::mpsc;
 
 pub const KIND_DAEMON_SKILL_INSTALL: &str = "daemon_skill_install";
 const RELAY_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+/// How many relay polls pass between two checks of an idle session.
+const POLLS_PER_SESSION_CHECK: u32 = 5;
 const MAX_PROCESS_OUTPUT_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
 /// In-process real-time hub tracking active Machine Daemon WebSocket sessions so control-plane
@@ -383,10 +386,30 @@ async fn handle_daemon_socket(
     let mut relay_poll = tokio::time::interval(RELAY_POLL_INTERVAL);
     relay_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    // A peer that vanished never closes its connection.
+    let lease = std::time::Duration::from_secs(DAEMON_LEASE_SECONDS.unsigned_abs());
+    let mut last_received = tokio::time::Instant::now();
+    let mut polls = 0u32;
+
     loop {
         tokio::select! {
             _ = crate::wait_for_shutdown(&mut shutdown) => break,
             _ = relay_poll.tick() => {
+                polls = polls.wrapping_add(1);
+                if last_received.elapsed() > lease {
+                    tracing::info!(%runtime_id, "closing silent daemon websocket");
+                    break;
+                }
+                if polls.is_multiple_of(POLLS_PER_SESSION_CHECK)
+                    && app
+                        .platform
+                        .require_active_daemon_runtime(machine_id, runtime_id)
+                        .await
+                        .is_err_and(|e| e.code == ErrorCode::DaemonRuntimeUnregistered)
+                {
+                    tracing::info!(%runtime_id, "closing superseded daemon websocket");
+                    break;
+                }
                 if !forward_relayed_messages(&app, machine_id, runtime_id, &mut socket).await {
                     break;
                 }
@@ -410,6 +433,7 @@ async fn handle_daemon_socket(
                 }
             }
             incoming = socket.recv() => {
+                last_received = tokio::time::Instant::now();
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         let Ok(pointer) = app.platform.require_active_daemon_runtime(machine_id, runtime_id).await else {

@@ -266,3 +266,47 @@ async fn daemon_download_defaults_to_latest_and_can_select_an_earlier_artifact()
     assert_eq!(earlier.status(), 200);
     assert_eq!(earlier.bytes().await.unwrap().as_ref(), b"\x00\xff");
 }
+
+#[tokio::test]
+async fn a_superseded_session_is_closed_even_if_it_stays_silent() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let (addr, app) = spawn_server(true).await;
+    let (uid, _, org, _, _) = setup_user_org_project(&app, "silent@example.org").await;
+    let org = PublicId::parse(IdKind::Organization, &org).unwrap();
+    let ctx = app
+        .auth_org
+        .build_auth_context(PrincipalKind::User, uid, true)
+        .await
+        .unwrap();
+    let (_, _, token) = app
+        .platform
+        .create_machine_and_daemon_token(&ctx, org, "laptop")
+        .await
+        .unwrap();
+    let connect = async || {
+        let runtime: Value = reqwest::Client::new()
+            .post(format!("http://{addr}/api/v1/daemon/runtimes"))
+            .bearer_auth(&token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id = runtime["runtime"]["id"].as_str().unwrap();
+        let mut request = format!("ws://{addr}/api/v1/daemon/runtimes/{id}/socket")
+            .into_client_request()
+            .unwrap();
+        let bearer = format!("Bearer {token}").parse().unwrap();
+        request.headers_mut().insert("Authorization", bearer);
+        tokio_tungstenite::connect_async(request).await.unwrap().0
+    };
+    let mut first = connect().await;
+    let mut second = connect().await;
+    let wait = std::time::Duration::from_secs(15);
+    let closed = tokio::time::timeout(wait, first.next()).await;
+    assert!(!matches!(closed.unwrap(), Some(Ok(message)) if !message.is_close()));
+    let open = std::time::Duration::from_millis(100);
+    assert!(tokio::time::timeout(open, second.next()).await.is_err());
+}

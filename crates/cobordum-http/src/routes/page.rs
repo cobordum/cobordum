@@ -3,7 +3,9 @@
 use axum::Json;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{DateTime, SecondsFormat, Utc};
 use cobordum_domain::error::{DomainError, DomainResult};
+use cobordum_ports::storage::StoredResource;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -53,6 +55,37 @@ impl Page {
         self.name
             .as_deref()
             .is_none_or(|filter| name_matches(filter, name))
+    }
+
+    /// Apply the documented name filter and the six `ResourceListSort` orders.
+    pub(super) fn take_resources<T>(
+        &self,
+        scope: &str,
+        mut rows: Vec<T>,
+        resource: impl Fn(&T) -> (&str, &StoredResource),
+    ) -> DomainResult<(Vec<T>, Option<String>)> {
+        self.validate_name()?;
+        let sort = self.sort.as_deref().unwrap_or("-created_at");
+        let field = sort.strip_prefix('-').unwrap_or(sort);
+        if !matches!(field, "name" | "created_at" | "updated_at") {
+            return Err(DomainError::validation("unknown sort order"));
+        }
+        rows.retain(|row| self.matches_name(resource(row).0));
+        let time = |at: DateTime<Utc>| at.to_rfc3339_opts(SecondsFormat::Nanos, true);
+        self.take(
+            scope,
+            rows,
+            |row| {
+                let (name, resource) = resource(row);
+                let order = match field {
+                    "name" => name.to_lowercase(),
+                    "updated_at" => time(resource.updated_at),
+                    _ => time(resource.created_at),
+                };
+                (order, resource.id.clone())
+            },
+            sort.starts_with('-'),
+        )
     }
 
     pub(super) fn take<T, K>(
