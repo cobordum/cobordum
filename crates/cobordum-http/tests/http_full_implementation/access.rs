@@ -1051,8 +1051,9 @@ async fn anonymous_limits_follow_the_account_and_reject_unbounded_identifiers() 
             .send()
     };
     let login = |email: &str| post("login", json!({"email":email, "password":"wrong"}));
-    for _ in 0..10 {
-        assert_eq!(login("mark@kk.example").await.unwrap().status(), 401);
+    // Together, because the limit refills while a rejected login is held back.
+    for reply in futures::future::join_all((0..10).map(|_| login("mark@kk.example"))).await {
+        assert_eq!(reply.unwrap().status(), 401);
     }
     // U+212A lowercases to an ASCII k and names the same account.
     let respelled = login("MAR\u{212a}@kk.example").await.unwrap();
@@ -1129,13 +1130,13 @@ async fn login_and_password_reset_do_not_reveal_which_accounts_exist() {
     };
     let mut replies = Vec::new();
     for email in ["known@example.org", "unknown@example.org"] {
-        let before = hasher.0.load(std::sync::atomic::Ordering::SeqCst);
+        let started = std::time::Instant::now();
         let login = post("login", json!({"email": email, "password": "wrong"}))
             .await
             .unwrap();
         assert_eq!(login.status(), 401);
-        let checks = hasher.0.load(std::sync::atomic::Ordering::SeqCst) - before;
-        assert_eq!(checks, 1, "{email} must cost one password check");
+        let took = started.elapsed();
+        assert!(took.as_millis() >= 1000, "{email} answered after {took:?}");
         let login: Value = login.json().await.unwrap();
         let reset = post("password-reset/request", json!({"email": email}))
             .await
@@ -1148,6 +1149,26 @@ async fn login_and_password_reset_do_not_reveal_which_accounts_exist() {
         ));
     }
     assert_eq!(replies[0], replies[1]);
+
+    // Made-up addresses must not use up the password checks of real accounts.
+    let checks = || hasher.0.load(std::sync::atomic::Ordering::SeqCst);
+    let before = checks();
+    let flood = futures::future::join_all((0..60).map(|i| {
+        let email = format!("made-up-{i}@example.org");
+        post("login", json!({"email": email, "password": "wrong"}))
+    }));
+    let valid = post(
+        "login",
+        json!({"email": "known@example.org", "password": PASS}),
+    );
+    let (flood, valid) = tokio::join!(flood, valid);
+    assert_eq!(valid.unwrap().status(), 200);
+    assert!(
+        flood
+            .into_iter()
+            .all(|reply| reply.unwrap().status() == 401)
+    );
+    assert_eq!(checks() - before, 1);
     // The request for the known account is still carried out.
     let id = known.principal_id.encode();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {

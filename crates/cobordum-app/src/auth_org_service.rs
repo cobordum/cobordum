@@ -8,7 +8,7 @@ use cobordum_domain::bearer_token::{
     BearerTokenKind, encode_unbiased_secret_from_entropy, format_bearer_token, hash_token_sha256,
     parse_bearer_token,
 };
-use cobordum_domain::error::{DomainError, DomainResult};
+use cobordum_domain::error::{DomainError, DomainResult, ErrorCode};
 use cobordum_domain::identity::{
     Actor, OrgApiKey, OrgInvitation, OrgMembership, Organization, PersonalAccessToken, Project,
     User, normalize_email, resource_name, validate_password_policy,
@@ -22,7 +22,7 @@ use cobordum_ports::storage::{ResourceFilter, ResourceWritePort, StoredResource}
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use subtle::ConstantTimeEq;
 
 mod accounts;
@@ -89,8 +89,6 @@ pub struct ProjectGrant {
 pub struct AuthOrgService {
     deps: Arc<AppDeps>,
     audit: AuditService,
-    /// Checked in place of a missing password. See `check_password`.
-    decoy_hash: Arc<OnceLock<String>>,
 }
 
 impl std::fmt::Debug for AuthOrgService {
@@ -101,11 +99,7 @@ impl std::fmt::Debug for AuthOrgService {
 
 impl AuthOrgService {
     pub fn new(deps: Arc<AppDeps>, audit: AuditService) -> Self {
-        Self {
-            deps,
-            audit,
-            decoy_hash: Arc::default(),
-        }
+        Self { deps, audit }
     }
 
     /// Single-use codes keep their expiry for routine maintenance, but

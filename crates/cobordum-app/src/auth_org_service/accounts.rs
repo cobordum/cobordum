@@ -1,36 +1,25 @@
 use super::*;
 use tokio::sync::Semaphore;
 
-/// Each check fills 19 MiB of memory and a CPU core. An anonymous caller can
-/// request one for any address, so bound them per process.
+/// Each check fills 19 MiB of memory and a CPU core, so bound them per process.
+/// Only existing accounts get here, and each has its own attempt limit.
 static PASSWORD_CHECKS: Semaphore = Semaphore::const_new(4);
 const PASSWORD_CHECK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Every rejected sign-in takes at least this long. It must exceed a password
+/// check, or the response time reveals which addresses are registered.
+const REJECTED_LOGIN_TIME: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl AuthOrgService {
-    /// Take the same path whether or not the account has a password, or the
-    /// response time reveals which addresses are registered.
-    async fn check_password(&self, password: &str, hash: Option<String>) -> DomainResult<bool> {
+    async fn check_password(&self, password: &str, hash: String) -> DomainResult<bool> {
         let permit = tokio::time::timeout(PASSWORD_CHECK_WAIT, PASSWORD_CHECKS.acquire())
             .await
             .map_err(|_| DomainError::rate_limited("sign-in is busy; try again later", 5))?
             .map_err(|e| DomainError::internal(e.to_string()))?;
-        let service = self.clone();
+        let hasher = Arc::clone(&self.deps.password_hasher);
         let password = password.to_owned();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let hasher = &service.deps.password_hasher;
-            if let Some(hash) = hash {
-                return hasher.verify_password(&password, &hash);
-            }
-            let decoy = match service.decoy_hash.get() {
-                Some(hash) => hash,
-                None => {
-                    let hash = hasher.hash_password("no account uses this password")?;
-                    service.decoy_hash.get_or_init(|| hash)
-                }
-            };
-            hasher.verify_password(&password, decoy)?;
-            Ok(false)
+            hasher.verify_password(&password, &hash)
         })
         .await
         .map_err(|e| DomainError::internal(e.to_string()))?
@@ -324,7 +313,18 @@ impl AuthOrgService {
         Ok(tokens)
     }
 
+    /// An unknown address costs one lookup and no password check. Otherwise
+    /// made-up addresses could keep every account from signing in.
     pub async fn login(&self, raw_email: &str, password: &str) -> DomainResult<AuthSessionTokens> {
+        let answer_at = tokio::time::Instant::now() + REJECTED_LOGIN_TIME;
+        let result = self.try_login(raw_email, password).await;
+        if matches!(&result, Err(error) if error.code == ErrorCode::Unauthorized) {
+            tokio::time::sleep_until(answer_at).await;
+        }
+        result
+    }
+
+    async fn try_login(&self, raw_email: &str, password: &str) -> DomainResult<AuthSessionTokens> {
         let invalid = || DomainError::unauthorized("invalid email or password");
         let email = normalize_email(raw_email)?;
         let user = self
@@ -332,18 +332,22 @@ impl AuthOrgService {
             .resources
             .find_by_name(KIND_USER, None, None, &email)
             .await?;
-        // Look up a credential even for an unknown address.
-        let id = user.as_ref().map_or("", |row| row.id.as_str());
-        let credential = self.deps.resources.get(KIND_CREDENTIAL, id).await?;
-        let hash = credential
-            .as_ref()
-            .and_then(|row| row.payload["password_hash"].as_str())
-            .filter(|hash| !hash.is_empty())
-            .map(str::to_owned);
-        let verified = self.check_password(password, hash).await?;
-        let (Some(user_rec), Some(cred_rec)) = (user, credential) else {
+        let Some(user_rec) = user else {
             return Err(invalid());
         };
+        let Some(cred_rec) = self
+            .deps
+            .resources
+            .get(KIND_CREDENTIAL, &user_rec.id)
+            .await?
+        else {
+            return Err(invalid());
+        };
+        let hash = cred_rec.payload["password_hash"].as_str();
+        let Some(hash) = hash.filter(|hash| !hash.is_empty()) else {
+            return Err(invalid());
+        };
+        let verified = self.check_password(password, hash.to_owned()).await?;
         if !verified {
             let _ = self
                 .audit
