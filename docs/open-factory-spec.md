@@ -83,7 +83,7 @@ printf '\nextends: shared/strict-security\n' >> "$demo/factory.yaml"
 cobordum factory validate "$demo" --import shared=examples/open-factory-shared --json
 ```
 
-Local factory fields override inherited settings. A bare runner name inside shared settings resolves to a local runner when one exists, then to the selected runner in that source. Shared references use `alias/name` in the manifest and `@alias/name` in the compiled component maps.
+Local factory fields override inherited settings. A shared package can name its own components without knowing its alias. A bare runner or worker name inside shared settings, blueprints, workers, automations and scorers resolves to a local component when one exists, then to the one in that source, which the import must select. Shared references use `alias/name` in the manifest and `@alias/name` in the compiled component maps.
 
 The CLI validates the local tree, keeps the manifests, components, referenced prompts, policy files and selected import inputs, and checks that the reduced bundle compiles identically before sending it. Incidental files such as an unreferenced `.env` stay local. **Review explicit references before uploading a factory.** A prompt or policy can intentionally include a file outside the conventional directories. HTTP clients constructing bundles themselves should send only necessary inputs.
 

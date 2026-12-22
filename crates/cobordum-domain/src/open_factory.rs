@@ -5823,6 +5823,84 @@ impl LoadedImportSource {
         Ok(out)
     }
 
+    /// A shared package cannot know which alias a consumer gives it. A bare name in its files
+    /// means the consumer's own component if there is one, otherwise the one in this source.
+    fn qualify(
+        &self,
+        name: &mut String,
+        local_files: &BTreeMap<String, String>,
+        path_of: impl Fn(&str) -> String,
+    ) {
+        if name.contains('/') {
+            return;
+        }
+        let path = path_of(name);
+        if !local_files.contains_key(&path) && self.files.contains_key(&path) {
+            *name = format!("{}/{name}", self.alias);
+        }
+    }
+
+    fn qualify_worker(&self, name: &mut String, local_files: &BTreeMap<String, String>) {
+        self.qualify(name, local_files, |n| format!("workers/{n}/worker.md"));
+    }
+
+    fn qualify_runner(
+        &self,
+        runner: &mut FieldOverride<String>,
+        local_files: &BTreeMap<String, String>,
+    ) {
+        if let FieldOverride::Value(name) = runner {
+            self.qualify(name, local_files, |n| format!("runners/{n}.yaml"));
+        }
+    }
+
+    fn raw_worker(
+        &self,
+        path: &str,
+        content: &str,
+        local_files: &BTreeMap<String, String>,
+    ) -> DomainResult<RawWorker> {
+        let ctx = format!("@{}/{path}", self.alias);
+        let mut raw = parse_raw_worker(content, &ctx, false, Some(&self.alias))?;
+        self.qualify_runner(&mut raw.runner, local_files);
+        for caller in raw.spawnable_by.iter_mut().flatten() {
+            self.qualify_worker(caller, local_files);
+        }
+        Ok(raw)
+    }
+
+    fn raw_automation(
+        &self,
+        path: &str,
+        content: &str,
+        local_files: &BTreeMap<String, String>,
+    ) -> DomainResult<RawAutomation> {
+        let ctx = format!("@{}/{path}", self.alias);
+        let mut raw = parse_raw_automation(content, &ctx, false, Some(&self.alias))?;
+        self.qualify_runner(&mut raw.runner, local_files);
+        if let Some(worker) = &mut raw.worker {
+            self.qualify_worker(worker, local_files);
+        }
+        Ok(raw)
+    }
+
+    fn raw_scorer(
+        &self,
+        path: &str,
+        content: &str,
+        local_files: &BTreeMap<String, String>,
+    ) -> DomainResult<RawScorer> {
+        let ctx = format!("@{}/{path}", self.alias);
+        let mut raw = parse_raw_scorer(content, &ctx, false, Some(&self.alias))?;
+        self.qualify_runner(&mut raw.runner, local_files);
+        if let Some(ScorerTarget::Workers { workers }) = &mut raw.target {
+            for worker in workers {
+                self.qualify_worker(worker, local_files);
+            }
+        }
+        Ok(raw)
+    }
+
     fn has_any_selection_filters(&self, kind: SharedKind) -> bool {
         let has_sel = match kind {
             SharedKind::Blueprints => self.manifest.blueprints.is_some(),
@@ -6454,8 +6532,6 @@ fn compile_factory(
         let resolved_settings =
             resolve_settings_chain(alias, sname, &imports, &loaded_sources, &mut visiting)?;
         for mut block in resolved_settings {
-            // As with shared blueprint workers, a local runner takes precedence.
-            // Otherwise a bare name inside shared settings refers to its source.
             if let Some(source) = loaded_sources.get(alias) {
                 for runner in [
                     block.worker_defaults.as_mut().map(|d| &mut d.runner),
@@ -6464,14 +6540,7 @@ fn compile_factory(
                 .into_iter()
                 .flatten()
                 {
-                    if let FieldOverride::Value(name) = runner
-                        && !name.contains('/')
-                    {
-                        let path = format!("runners/{name}.yaml");
-                        if !bundle.files.contains_key(&path) && source.files.contains_key(&path) {
-                            *name = format!("{alias}/{name}");
-                        }
-                    }
+                    source.qualify_runner(runner, &bundle.files);
                 }
             }
             apply_settings_block(
@@ -7265,12 +7334,7 @@ fn compile_all_workers(
             };
             if let Some(override_raw) = direct_overrides.get(&key) {
                 matched_overrides.insert(key.clone());
-                let base_raw = parse_raw_worker(
-                    raw_md,
-                    &format!("@{}/{spath}", src.alias),
-                    false,
-                    Some(&src.alias),
-                )?;
+                let base_raw = src.raw_worker(&spath, raw_md, &bundle.files)?;
                 let mut visiting = BTreeSet::new();
                 let mut ignored_anc = BTreeSet::new();
                 let mut ignored_orig = BTreeSet::new();
@@ -7309,12 +7373,7 @@ fn compile_all_workers(
                 )?;
                 compiled.insert(key, merged);
             } else if !extended_shared.contains(&key) || direct_refs.workers.contains(&key) {
-                let base_raw = parse_raw_worker(
-                    raw_md,
-                    &format!("@{}/{spath}", src.alias),
-                    false,
-                    Some(&src.alias),
-                )?;
+                let base_raw = src.raw_worker(&spath, raw_md, &bundle.files)?;
                 let mut visiting = BTreeSet::new();
                 let mut ignored_anc = BTreeSet::new();
                 let mut ignored_orig = BTreeSet::new();
@@ -7538,8 +7597,7 @@ fn resolve_worker(
             origins.insert(format!("{alias}/{base_name}"));
             origins.insert(base_key.clone());
 
-            let base_raw =
-                parse_raw_worker(base_md, &format!("@{alias}/{spath}"), false, Some(alias))?;
+            let base_raw = src.raw_worker(&spath, base_md, &bundle.files)?;
             let base_compiled = resolve_worker(
                 &base_key,
                 &base_raw,
@@ -7849,20 +7907,14 @@ fn compile_blueprint(
 fn qualify_same_source_blueprint_worker(
     raw_worker: &str,
     same_source_alias: Option<&str>,
-    workers: &BTreeMap<String, CompiledWorker>,
+    local_files: &BTreeMap<String, String>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
 ) -> String {
-    if let Some(alias) = same_source_alias
-        && !raw_worker.contains('/')
-        && !workers.contains_key(raw_worker)
-        && let Some(src) = loaded_sources.get(alias)
-        && src
-            .files
-            .contains_key(&format!("workers/{raw_worker}/worker.md"))
-    {
-        return format!("{alias}/{raw_worker}");
+    let mut worker = raw_worker.to_owned();
+    if let Some(src) = same_source_alias.and_then(|alias| loaded_sources.get(alias)) {
+        src.qualify_worker(&mut worker, local_files);
     }
-    raw_worker.to_owned()
+    worker
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7961,7 +8013,7 @@ fn expand_blueprint_root(
         let worker = qualify_same_source_blueprint_worker(
             raw_worker,
             same_source_alias,
-            workers,
+            &root_bundle.files,
             loaded_sources,
         );
         let start_ordered = bp_ordered.map_get("start").ok_or_else(|| {
@@ -8161,7 +8213,7 @@ fn expand_inline_scope(
             let sw = qualify_same_source_blueprint_worker(
                 raw_sw,
                 same_source_alias,
-                workers,
+                &root_bundle.files,
                 loaded_sources,
             );
             let has_prompt = sobj.contains_key("prompt");
@@ -8623,6 +8675,7 @@ fn compile_all_automations(
             foreman_worker,
             runners,
             blueprint,
+            &bundle.files,
             imports,
             loaded_sources,
             &mut visiting,
@@ -8644,12 +8697,7 @@ fn compile_all_automations(
             };
             if let Some(override_raw) = direct_overrides.get(&key) {
                 matched_overrides.insert(key.clone());
-                let base_raw = parse_raw_automation(
-                    raw_md,
-                    &format!("@{}/{spath}", src.alias),
-                    false,
-                    Some(&src.alias),
-                )?;
+                let base_raw = src.raw_automation(&spath, raw_md, &bundle.files)?;
                 let merged_raw = merge_raw_automation(&base_raw, override_raw);
                 let mut visiting = BTreeSet::new();
                 let mut ignored = BTreeSet::new();
@@ -8663,6 +8711,7 @@ fn compile_all_automations(
                     foreman_worker,
                     runners,
                     blueprint,
+                    &bundle.files,
                     imports,
                     loaded_sources,
                     &mut visiting,
@@ -8670,12 +8719,7 @@ fn compile_all_automations(
                 )?;
                 compiled.insert(key, auto);
             } else if !extended_shared.contains(&key) {
-                let base_raw = parse_raw_automation(
-                    raw_md,
-                    &format!("@{}/{spath}", src.alias),
-                    false,
-                    Some(&src.alias),
-                )?;
+                let base_raw = src.raw_automation(&spath, raw_md, &bundle.files)?;
                 let mut visiting = BTreeSet::new();
                 let mut ignored = BTreeSet::new();
                 let auto = resolve_automation(
@@ -8688,6 +8732,7 @@ fn compile_all_automations(
                     foreman_worker,
                     runners,
                     blueprint,
+                    &bundle.files,
                     imports,
                     loaded_sources,
                     &mut visiting,
@@ -8782,6 +8827,7 @@ fn resolve_automation(
     foreman_worker: &str,
     runners: &BTreeMap<String, CompiledRunner>,
     blueprint: Option<&CompiledBlueprint>,
+    local_files: &BTreeMap<String, String>,
     imports: &BTreeMap<String, ImportManifest>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
     visiting: &mut BTreeSet<String>,
@@ -8829,8 +8875,7 @@ fn resolve_automation(
             })?;
             let base_key = format!("@{alias}/{base_name}");
             ancestors.insert(base_key.clone());
-            let base_raw =
-                parse_raw_automation(base_md, &format!("@{alias}/{spath}"), false, Some(alias))?;
+            let base_raw = src.raw_automation(&spath, base_md, local_files)?;
             let mut merged = merge_raw_automation(&base_raw, raw);
             merged.extends = base_raw.extends;
             if merged.extends.is_some() {
@@ -8844,6 +8889,7 @@ fn resolve_automation(
                     foreman_worker,
                     runners,
                     blueprint,
+                    local_files,
                     imports,
                     loaded_sources,
                     visiting,
@@ -9049,6 +9095,7 @@ fn compile_all_scorers(
             workers,
             runners,
             blueprint,
+            &bundle.files,
             imports,
             loaded_sources,
             &mut visiting,
@@ -9070,12 +9117,7 @@ fn compile_all_scorers(
             };
             if let Some(override_raw) = direct_overrides.get(&key) {
                 matched_overrides.insert(key.clone());
-                let base_raw = parse_raw_scorer(
-                    raw_md,
-                    &format!("@{}/{spath}", src.alias),
-                    false,
-                    Some(&src.alias),
-                )?;
+                let base_raw = src.raw_scorer(&spath, raw_md, &bundle.files)?;
                 let merged_raw = merge_raw_scorer(&base_raw, override_raw);
                 let mut visiting = BTreeSet::new();
                 let mut ignored = BTreeSet::new();
@@ -9088,6 +9130,7 @@ fn compile_all_scorers(
                     workers,
                     runners,
                     blueprint,
+                    &bundle.files,
                     imports,
                     loaded_sources,
                     &mut visiting,
@@ -9095,12 +9138,7 @@ fn compile_all_scorers(
                 )?;
                 compiled.insert(key, scorer);
             } else if !extended_shared.contains(&key) {
-                let base_raw = parse_raw_scorer(
-                    raw_md,
-                    &format!("@{}/{spath}", src.alias),
-                    false,
-                    Some(&src.alias),
-                )?;
+                let base_raw = src.raw_scorer(&spath, raw_md, &bundle.files)?;
                 let mut visiting = BTreeSet::new();
                 let mut ignored = BTreeSet::new();
                 let scorer = resolve_scorer(
@@ -9112,6 +9150,7 @@ fn compile_all_scorers(
                     workers,
                     runners,
                     blueprint,
+                    &bundle.files,
                     imports,
                     loaded_sources,
                     &mut visiting,
@@ -9191,6 +9230,7 @@ fn resolve_scorer(
     workers: &BTreeMap<String, CompiledWorker>,
     runners: &BTreeMap<String, CompiledRunner>,
     blueprint: Option<&CompiledBlueprint>,
+    local_files: &BTreeMap<String, String>,
     imports: &BTreeMap<String, ImportManifest>,
     loaded_sources: &BTreeMap<String, LoadedImportSource>,
     visiting: &mut BTreeSet<String>,
@@ -9238,8 +9278,7 @@ fn resolve_scorer(
             })?;
             let base_key = format!("@{alias}/{base_name}");
             ancestors.insert(base_key.clone());
-            let base_raw =
-                parse_raw_scorer(base_md, &format!("@{alias}/{spath}"), false, Some(alias))?;
+            let base_raw = src.raw_scorer(&spath, base_md, local_files)?;
             let mut merged = merge_raw_scorer(&base_raw, raw);
             merged.extends = base_raw.extends;
             if merged.extends.is_some() {
@@ -9252,6 +9291,7 @@ fn resolve_scorer(
                     workers,
                     runners,
                     blueprint,
+                    local_files,
                     imports,
                     loaded_sources,
                     visiting,
@@ -9688,6 +9728,106 @@ blueprint:
         assert_eq!(compiled.skills["same"].body, "Factory\n");
         let worker = &compiled.workers["foreman"];
         assert_eq!(worker.effective_skills["same"].body, "Worker\n");
+    }
+
+    #[test]
+    fn shared_components_find_bare_names_in_their_own_source() {
+        let runner = "platform: {os: linux, linux: {dockerImage: debian}}\n";
+        let shared = OpenFactoryBundle::new()
+            .with_file("runners/ci.yaml", runner)
+            .with_file(
+                "workers/rev/worker.md",
+                "---\nworkerRole: review\nrunner: ci\nspawnableBy: [helper]\n---\nReview.\n",
+            )
+            .with_file(
+                "workers/helper/worker.md",
+                "---\nworkerRole: custom\n---\nHelp.\n",
+            )
+            .with_file(
+                "automations/nightly/automation.md",
+                "---\nworker: rev\nrunner: ci\ntriggers: [{provider: github, event: push}]\n---\nRun.\n",
+            )
+            .with_file(
+                "scorers/quality/scorer.md",
+                "---\nname: Quality\nworkers: [rev]\nrunner: ci\nlabels: [{value: pass, score: 1.0}, {value: fail, score: 0.0}]\npassingScore: 0.5\n---\nGrade.\n",
+            );
+        let bundle = minimal_bundle()
+            .with_file(
+                "imports/corp.yaml",
+                "source: acme/shared\nworkers: {include: [\"*\"]}\nrunners: {include: [ci]}\nautomations: {include: [nightly]}\nscorers: {include: [quality]}\n",
+            )
+            // Each kind of component also reads its shared file as an inherited base.
+            .with_file("workers/dev/worker.md", "---\nextends: corp/rev\n---\n")
+            .with_file(
+                "automations/own/automation.md",
+                "---\nextends: corp/nightly\n---\n",
+            )
+            .with_file(
+                "scorers/own/scorer.md",
+                "---\nextends: corp/quality\nname: Own\n---\n",
+            )
+            .with_file(
+                "automations/direct/automation.md",
+                "---\nworker: corp/rev\ntriggers: [{provider: github, event: tag}]\n---\nRun.\n",
+            )
+            .with_imported_source("corp", shared);
+
+        let expect = |compiled: &CompiledOpenFactory, runner: &str, worker: &str| {
+            assert_eq!(compiled.workers["dev"].runner.as_deref(), Some(runner));
+            assert_eq!(
+                compiled.workers["@corp/rev"].runner.as_deref(),
+                Some(runner)
+            );
+            assert_eq!(
+                compiled.workers["dev"].spawnable_by,
+                Some(vec!["corp/helper".to_owned()])
+            );
+            let automation = &compiled.automations["own"];
+            assert_eq!(automation.runner.as_deref(), Some(runner));
+            assert_eq!(
+                automation.target,
+                AutomationTarget::Worker {
+                    worker: canonicalize_component_key(worker)
+                }
+            );
+            let scorer = &compiled.scorers["own"];
+            assert_eq!(scorer.runner.as_deref(), Some(runner));
+            assert_eq!(
+                scorer.target,
+                ScorerTarget::Workers {
+                    workers: vec![worker.to_owned()]
+                }
+            );
+        };
+        let (portable, compiled) = bundle.clone().compile_for_execution().unwrap();
+        expect(&compiled, "corp/ci", "corp/rev");
+        assert!(
+            portable.imported_sources["corp"]
+                .files
+                .contains_key("runners/ci.yaml")
+        );
+
+        // Without the local extensions, the shared files themselves are materialized.
+        let mut standalone = bundle.clone();
+        standalone.files.retain(|path, _| {
+            !path.ends_with("own/automation.md") && !path.ends_with("own/scorer.md")
+        });
+        let compiled = compile_open_factory(&standalone).unwrap();
+        assert_eq!(
+            compiled.automations["@corp/nightly"].runner.as_deref(),
+            Some("corp/ci")
+        );
+        assert_eq!(
+            compiled.scorers["@corp/quality"].runner.as_deref(),
+            Some("corp/ci")
+        );
+
+        // As with shared settings and blueprints, a component of the consumer takes precedence.
+        let local = bundle.with_file("runners/ci.yaml", runner).with_file(
+            "workers/rev/worker.md",
+            "---\nworkerRole: review\n---\nMine.\n",
+        );
+        expect(&compile_open_factory(&local).unwrap(), "ci", "rev");
     }
 
     #[test]
