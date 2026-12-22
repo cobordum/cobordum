@@ -19,6 +19,7 @@ pub trait MetricsPort: Send + Sync {
     fn record_contract_verdict(&self, verdict: &str);
     fn record_guardrail_trigger(&self, category: &str, action: &str);
     fn record_audit_entry(&self, category: &str);
+    fn record_audit_verification_failure(&self);
     fn inc_active_sse_streams(&self);
     fn dec_active_sse_streams(&self);
     fn inc_active_daemon_sockets(&self);

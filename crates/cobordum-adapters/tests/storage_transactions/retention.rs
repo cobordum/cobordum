@@ -31,6 +31,11 @@ pub(super) async fn execution_handoffs(a: &Store, b: &Store) {
             seed(a, receipt, name, "completed", age).await;
         }
     }
+    // Deleting a project marks its grants as deleted and leaves the receipts.
+    let mut removed = seed(a, grant, "removed", "completed", 17).await;
+    removed.deleted_at = Some(removed.updated_at);
+    a.upsert(removed).await.unwrap();
+    seed(a, receipt, "removed", "completed", 17).await;
     // Completed long after it was created. The later time counts.
     let mut late = seed(a, grant, "late", "completed", 20).await;
     late.updated_at = Utc::now();
@@ -42,7 +47,8 @@ pub(super) async fn execution_handoffs(a: &Store, b: &Store) {
     assert!(b.get(grant, "done").await.unwrap().is_none());
     assert!(b.get(receipt, "done").await.unwrap().is_none());
     assert!(b.get(grant, "rejected").await.unwrap().is_some());
-    assert_eq!(b.purge_execution_handoffs(cutoff, 100).await.unwrap(), 2);
+    assert_eq!(b.purge_execution_handoffs(cutoff, 100).await.unwrap(), 4);
+    assert!(b.get(receipt, "removed").await.unwrap().is_none());
     assert_eq!(a.purge_execution_handoffs(cutoff, 100).await.unwrap(), 0);
     let left = |kind| async move {
         let mut tx = a.begin_resource_write().await.unwrap();

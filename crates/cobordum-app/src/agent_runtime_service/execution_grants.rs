@@ -62,6 +62,12 @@ impl ReceiptWait {
         };
         self.deadline = now + Duration::from_secs(declared + 30);
     }
+
+    /// A grant that could not be recalled was claimed or finished after the
+    /// last look at its state. Look again unless its own time already ended.
+    fn look_again(&self, now: Instant, recalled: bool) -> bool {
+        !recalled && !self.claimed && now >= self.deadline
+    }
 }
 
 impl QueuedGrant {
@@ -216,7 +222,7 @@ impl AgentRuntimeService {
             };
             // Only a pending grant can be recalled. Once claimed, an external
             // effect may already be in progress and the worker owns its result.
-            store
+            let recalled = store
                 .transition_state(
                     KIND_EXEC_GRANT,
                     &grant_id_s,
@@ -225,6 +231,12 @@ impl AgentRuntimeService {
                     self.deps.clock.now(),
                 )
                 .await?;
+            if failure.code == ErrorCode::ServiceUnavailable
+                && wait.look_again(Instant::now(), recalled)
+            {
+                next_state_check = Instant::now();
+                continue;
+            }
             return Err(failure);
         }
     }
@@ -607,12 +619,16 @@ mod tests {
             let intent = intent(tool, arguments);
             let mut wait = ReceiptWait::new(queued);
             assert_eq!(wait.deadline, queued + Duration::from_secs(60));
+            // Claimed between the last look and the deadline.
+            assert!(wait.look_again(wait.deadline, false));
+            assert!(!wait.look_again(wait.deadline, true));
             wait.claimed(claimed, &intent);
             let deadline = claimed + Duration::from_secs(allowed);
             assert_eq!(wait.deadline, deadline, "{tool}");
             // Later polls see the same claim and must not extend it again.
             wait.claimed(claimed + Duration::from_secs(30), &intent);
             assert_eq!(wait.deadline, deadline, "{tool}");
+            assert!(!wait.look_again(deadline, false));
         }
     }
 }

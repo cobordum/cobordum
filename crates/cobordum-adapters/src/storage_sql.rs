@@ -73,6 +73,19 @@ macro_rules! actor_lookup {
     };
 }
 
+// Unary plus keeps SQLite on idx_resources_live_name instead of an index over
+// every row in that state.
+macro_rules! list_by_name {
+    (sqlite) => {
+        "SELECT * FROM resources WHERE kind=$1 AND name=$2 AND +state=$3
+         AND deleted_at IS NULL ORDER BY created_at, id"
+    };
+    (postgres) => {
+        "SELECT * FROM resources WHERE kind=$1 AND name=$2 AND state=$3
+         AND deleted_at IS NULL ORDER BY created_at, id"
+    };
+}
+
 mod access;
 mod audit;
 mod backlog;
@@ -1121,12 +1134,9 @@ impl ResourceStorePort for UnifiedSqlStore {
         name: &str,
         state: &str,
     ) -> DomainResult<Vec<StoredResource>> {
-        const SQL: &str = "SELECT * FROM resources
-            WHERE kind = $1 AND name = $2 AND state = $3 AND deleted_at IS NULL
-            ORDER BY created_at, id";
         macro_rules! read {
-            ($pool:expr) => {
-                sqlx::query(SQL)
+            ($pool:expr, $sql:expr) => {
+                sqlx::query($sql)
                     .bind(kind)
                     .bind(name)
                     .bind(state)
@@ -1139,8 +1149,8 @@ impl ResourceStorePort for UnifiedSqlStore {
             };
         }
         match &self.backend {
-            SqlBackend::Sqlite(p) => read!(p),
-            SqlBackend::Postgres(p) => read!(p),
+            SqlBackend::Sqlite(p) => read!(p, list_by_name!(sqlite)),
+            SqlBackend::Postgres(p) => read!(p, list_by_name!(postgres)),
         }
     }
 
@@ -1996,14 +2006,22 @@ mod tests {
             (sql, values.into_iter().map(str::to_owned).collect())
         };
         let owned = |values: &[&str]| values.iter().map(|v| (*v).to_owned()).collect();
-        let (counts, actors) = if sqlite {
-            (usage_counts!(sqlite), actor_lookup!(sqlite))
+        let (counts, actors, named) = if sqlite {
+            (
+                usage_counts!(sqlite),
+                actor_lookup!(sqlite),
+                list_by_name!(sqlite),
+            )
         } else {
-            (usage_counts!(postgres), actor_lookup!(postgres))
+            (
+                usage_counts!(postgres),
+                actor_lookup!(postgres),
+                list_by_name!(postgres),
+            )
         };
         let late = "2099-01-01T00:00:00.000000000Z";
         type Case = ((String, Vec<String>), &'static [&'static str]);
-        let cases: [Case; 9] = [
+        let cases: [Case; 10] = [
             (
                 selected(filter(None, None, some, None), "created_at"),
                 &["idx_resources_parent (kind=? AND parent_id=?)"],
@@ -2022,6 +2040,10 @@ mod tests {
             ),
             (
                 selected(filter(None, None, None, some), "created_at LIMIT 1"),
+                &["idx_resources_live_name (kind=? AND name=?)"],
+            ),
+            (
+                (named.to_owned(), owned(&["actor", "x7", "active"])),
                 &["idx_resources_live_name (kind=? AND name=?)"],
             ),
             (

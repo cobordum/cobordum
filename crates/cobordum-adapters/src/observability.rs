@@ -16,7 +16,8 @@ use cobordum_ports::observability::{
 };
 use hmac::{Hmac, KeyInit as _, Mac};
 use prometheus::{
-    Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, Opts, Registry, TextEncoder,
+    Encoder, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, Opts, Registry,
+    TextEncoder,
 };
 use regex::Regex;
 use sha2::Sha256;
@@ -38,6 +39,7 @@ pub struct PrometheusMetrics {
     contract_broker_verdicts_total: IntCounterVec,
     guardrail_triggers_total: IntCounterVec,
     audit_entries_total: IntCounterVec,
+    audit_verification_failures_total: IntCounter,
     active_sse_streams: IntGauge,
     active_daemon_sockets: IntGauge,
 }
@@ -130,6 +132,12 @@ impl PrometheusMetrics {
         )
         .map_err(|e| DomainError::internal(e.to_string()))?;
 
+        let audit_verification_failures_total = IntCounter::new(
+            "cobordum_audit_verification_failures_total",
+            "Audit chain verifications that found an invalid chain or checkpoint",
+        )
+        .map_err(|e| DomainError::internal(e.to_string()))?;
+
         let active_sse_streams = IntGauge::new(
             "cobordum_active_sse_streams",
             "Current active SSE event streams",
@@ -153,6 +161,7 @@ impl PrometheusMetrics {
             Box::new(contract_broker_verdicts_total.clone()),
             Box::new(guardrail_triggers_total.clone()),
             Box::new(audit_entries_total.clone()),
+            Box::new(audit_verification_failures_total.clone()),
             Box::new(active_sse_streams.clone()),
             Box::new(active_daemon_sockets.clone()),
         ] {
@@ -173,6 +182,7 @@ impl PrometheusMetrics {
             contract_broker_verdicts_total,
             guardrail_triggers_total,
             audit_entries_total,
+            audit_verification_failures_total,
             active_sse_streams,
             active_daemon_sockets,
         })
@@ -239,6 +249,10 @@ impl MetricsPort for PrometheusMetrics {
         self.audit_entries_total
             .with_label_values(&[category])
             .inc();
+    }
+
+    fn record_audit_verification_failure(&self) {
+        self.audit_verification_failures_total.inc();
     }
 
     fn inc_active_sse_streams(&self) {

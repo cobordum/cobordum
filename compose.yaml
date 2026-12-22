@@ -21,6 +21,8 @@ services:
       - pg-data:/var/lib/postgresql/data
 
   cobordum:
+    # `serve` drains for up to 30 seconds. Compose would kill it after 10.
+    stop_grace_period: 35s
     build: .
     command: ["serve"]
     read_only: true

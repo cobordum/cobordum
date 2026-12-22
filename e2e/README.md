@@ -23,7 +23,7 @@ make e2e-kubernetes                        # the same cases on a new kind cluste
 
 It applies [the `local-kind` overlay](../deploy/k8s/overlays/local-kind) with the shipped replicas, security contexts and network policies, runs every case and then checks that:
 
-- only a namespace labeled for scraping reaches the metrics port,
+- only a namespace labeled for scraping reaches the metrics port of each role,
 - the running installation can switch to [dual-sandbox workers](../deploy/k8s/dual-sandbox) and still run a command in a sandbox,
 - each worker zone reaches only its permitted targets.
 

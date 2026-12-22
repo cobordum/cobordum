@@ -1044,6 +1044,8 @@ async fn maintenance_alternates_incremental_and_full_audit_verification() {
             assert_eq!(report["audit_entries_checked"], 0);
         }
     }
+    let metrics = app.deps.metrics.render_prometheus();
+    assert!(metrics.contains("cobordum_audit_verification_failures_total 3\n"));
 }
 
 #[tokio::test]

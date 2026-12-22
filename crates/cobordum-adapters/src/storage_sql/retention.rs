@@ -8,7 +8,8 @@ use cobordum_domain::error::DomainResult;
 /// A grant and its receipt share their ID and must disappear together: a
 /// receipt is the evidence that its grant was used. Keep `running` grants,
 /// whose external effect has an unknown outcome, and every grant whose tool
-/// call has not finished. A finished call can never be claimed again.
+/// call has not finished. A finished call can never be claimed again. Include
+/// grants removed with their project, whose receipts would otherwise stay.
 pub(super) async fn execution_handoffs(
     backend: &SqlBackend,
     cutoff: DateTime<Utc>,
@@ -21,7 +22,7 @@ pub(super) async fn execution_handoffs(
                  AND id IN (
                     SELECT g.id FROM (
                         SELECT id, created_at, ", $tool, " AS tool_id FROM resources
-                        WHERE kind='execution_grant' AND deleted_at IS NULL
+                        WHERE kind='execution_grant'
                           AND state IN ('completed','rejected','canceled')
                           AND created_at < $1 AND updated_at < $1
                     ) AS g WHERE NOT EXISTS (

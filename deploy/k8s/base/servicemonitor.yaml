@@ -57,6 +57,12 @@ spec:
             severity: warning
           annotations:
             summary: "Elevated guardrail block rate detected"
+        - alert: CobordumAuditChainInvalid
+          expr: sum(increase(cobordum_audit_verification_failures_total[15m])) > 0
+          labels:
+            severity: critical
+          annotations:
+            summary: "Audit log verification failed: an entry or checkpoint was changed or removed"
         - alert: CobordumHighApiErrorRate
           expr: sum(rate(cobordum_http_requests_total{status=~"5.."}[5m])) / sum(rate(cobordum_http_requests_total[5m])) > 0.01
           for: 5m

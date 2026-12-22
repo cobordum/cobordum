@@ -162,7 +162,28 @@ impl AuditService {
         self.verify(true, true).await
     }
 
+    /// An invalid chain must reach the operator, whoever asked.
     async fn verify(
+        &self,
+        since_checkpoint: bool,
+        create_checkpoint: bool,
+    ) -> DomainResult<(AuditChainVerification, Option<AuditCheckpoint>)> {
+        let checked = self
+            .verify_chain(since_checkpoint, create_checkpoint)
+            .await?;
+        if !checked.0.valid {
+            let reason = checked.0.failure_reason.as_deref().unwrap_or_default();
+            tracing::error!(
+                sequence = checked.0.tip_sequence,
+                reason,
+                "audit chain verification failed"
+            );
+            self.deps.metrics.record_audit_verification_failure();
+        }
+        Ok(checked)
+    }
+
+    async fn verify_chain(
         &self,
         since_checkpoint: bool,
         create_checkpoint: bool,

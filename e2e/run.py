@@ -115,7 +115,7 @@ class Kind:
         return (*self.kubectl, "-n", "cobordum-e2e", "exec", "-i", target, "--")
 
     def suite(self, cases):
-        return self.drive(cases) and self.policies() and self.dual_sandbox()
+        return self.drive(cases) and self.metrics("api", "worker", "maintenance") and self.dual_sandbox()
 
     def drive(self, cases):
         return subprocess.run([*self.inside("driver"), "python", "-u", "-m", "e2e.suite", *cases],
@@ -125,17 +125,23 @@ class Kind:
         return subprocess.run([*(inside or self.inside("driver")), "python", "-c", PROBE, host, str(port)],
                               env=self.env, capture_output=True).returncode == 0
 
-    def policies(self):
-        """Metrics must be closed to other namespaces and open to a labeled one."""
-        metrics = ("cobordum-api-metrics.cobordum.svc.cluster.local", 9090)
-        closed = not self.reachable(*metrics) and self.reachable("172.30.77.2", 8000)
-        run(*self.kubectl, "label", "namespace", "cobordum-e2e", "cobordum.io/metrics-scrape=true",
-            env=self.env, stdout=subprocess.DEVNULL)
+    def metrics(self, *names):
+        """Metrics of every pod must be closed to other namespaces and open to a labeled one."""
+        listed = json.loads(subprocess.check_output(
+            [*self.kubectl, "-n", "cobordum", "get", "pods", "-o", "json", "-l",
+             f"app.kubernetes.io/name in ({','.join('cobordum-' + name for name in names)})"], env=self.env))
+        pods = {pod["status"]["podIP"]: pod["metadata"]["labels"]["app.kubernetes.io/name"]
+                for pod in listed["items"] if "deletionTimestamp" not in pod["metadata"]}
+        label = (*self.kubectl, "label", "namespace", "cobordum-e2e")
+        leaked = {pods[ip] for ip in pods if self.reachable(ip, 9090)}
+        run(*label, "cobordum.io/metrics-scrape=true", env=self.env, stdout=subprocess.DEVNULL)
         deadline = time.monotonic() + 20
-        while not (opened := self.reachable(*metrics)) and time.monotonic() < deadline:
+        while (missing := {pods[ip] for ip in pods if not self.reachable(ip, 9090)}) and time.monotonic() < deadline:
             time.sleep(1)
-        passed = closed and opened
-        print(f"{'ok  ' if passed else 'FAIL'} policies (metrics closed: {closed}, open to a scraper: {opened})")
+        run(*label, "cobordum.io/metrics-scrape-", env=self.env, stdout=subprocess.DEVNULL)
+        passed = set(pods.values()) == {f"cobordum-{name}" for name in names} and not leaked and not missing
+        print(f"{'ok  ' if passed else 'FAIL'} metrics ({len(pods)} pods of {', '.join(names)}; "
+              f"open to anyone: {sorted(leaked)}, closed to a scraper: {sorted(missing)})")
         return passed
 
     def dual_sandbox(self):
@@ -146,7 +152,7 @@ class Kind:
         run(*self.kubectl, "-n", "cobordum", "rollout", "restart", "deployment", env=self.env, stdout=subprocess.DEVNULL)
         self.settle("cobordum")
         print("dual sandbox:", flush=True)
-        return self.drive(["machines", "rauthy"]) and self.zones()
+        return self.drive(["machines", "rauthy"]) and self.metrics("llm-worker", "exec-worker") and self.zones()
 
     def zones(self):
         """Try each worker zone's network from a pod that carries its label."""
