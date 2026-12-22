@@ -63,6 +63,8 @@ const MAX_CONCURRENT_IPC_CONNS: usize = 32;
 /// Strict allowlist of shell tool names permitted for daemon `ProcessOffer` execution grants.
 const ALLOWED_SHELL_TOOLS: &[&str] = &["run_command", "start_process"];
 
+const DEFAULT_API_URL: &str = "http://localhost:8000/api/v1";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "cobordum-daemon",
@@ -73,7 +75,7 @@ struct DaemonCli {
     #[arg(
         long,
         env = "COBORDUM_API_URL",
-        default_value = "http://localhost:8000/api/v1"
+        default_value = DEFAULT_API_URL
     )]
     api_url: String,
 
@@ -93,8 +95,16 @@ struct DaemonCli {
     broker_pubkey_json: Option<String>,
 
     /// Require a cryptographically verified PQC ExecutionGrant + ExecutionIntent on every ProcessOffer.
-    #[arg(long, env = "COBORDUM_REQUIRE_PQC_GRANTS", default_value_t = false)]
-    require_pqc_grants: bool,
+    /// The installed setting applies if this is omitted. Turn it off with `--require-pqc-grants=false`.
+    #[arg(
+        long,
+        env = "COBORDUM_REQUIRE_PQC_GRANTS",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    require_pqc_grants: Option<bool>,
 
     #[command(subcommand)]
     command: Option<DaemonCommand>,
@@ -1773,6 +1783,25 @@ async fn call_tool(
     Ok(())
 }
 
+/// The API URL, grant requirement and broker key. What the caller omits comes
+/// from the installed configuration, so an upgrade cannot drop it silently.
+fn connection_settings(
+    cli: &DaemonCli,
+    saved: Option<&DaemonConfigFile>,
+) -> (String, bool, Option<String>) {
+    let api_url = saved
+        .filter(|_| cli.api_url == DEFAULT_API_URL)
+        .map_or(&cli.api_url, |saved| &saved.api_url);
+    (
+        api_url.clone(),
+        cli.require_pqc_grants
+            .unwrap_or_else(|| saved.is_some_and(|saved| saved.require_pqc_grants)),
+        cli.broker_pubkey_json
+            .clone()
+            .or_else(|| saved.and_then(|saved| saved.broker_pubkey_json.clone())),
+    )
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Subcommands print JSON on stdout.
@@ -1804,21 +1833,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or(
                     "COBORDUM_MACHINE_TOKEN (or installed config.json) is required to start daemon",
                 )?;
-            let api_url = if cli.api_url == "http://localhost:8000/api/v1" {
-                saved_cfg
-                    .as_ref()
-                    .map(|c| c.api_url.clone())
-                    .unwrap_or_else(|| cli.api_url.clone())
-            } else {
-                cli.api_url.clone()
-            };
-            let require_pqc_grants =
-                cli.require_pqc_grants || saved_cfg.as_ref().is_some_and(|c| c.require_pqc_grants);
-            let broker_pubkey_json = cli.broker_pubkey_json.clone().or_else(|| {
-                saved_cfg
-                    .as_ref()
-                    .and_then(|c| c.broker_pubkey_json.clone())
-            });
+            let (api_url, require_pqc_grants, broker_pubkey_json) =
+                connection_settings(&cli, saved_cfg.as_ref());
 
             run_daemon_loop(DaemonSessionConfig {
                 api_url,
@@ -1841,11 +1857,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .or_else(|| saved_cfg.as_ref().map(|c| c.machine_token.clone()))
                 .filter(|t| !t.trim().is_empty())
                 .ok_or("COBORDUM_MACHINE_TOKEN is required for install")?;
+            let (api_url, require_pqc_grants, broker_pubkey_json) =
+                connection_settings(&cli, saved_cfg.as_ref());
             let cfg = DaemonConfigFile {
-                api_url: cli.api_url.clone(),
+                api_url,
                 machine_token: token,
-                require_pqc_grants: cli.require_pqc_grants,
-                broker_pubkey_json: cli.broker_pubkey_json.clone(),
+                require_pqc_grants,
+                broker_pubkey_json,
                 ipc_socket: Some(ipc_socket.display().to_string()),
                 release_manifest_url,
             };
@@ -1858,6 +1876,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "config_file": config_path(&state_dir).display().to_string(),
                     "ipc_socket": ipc_socket.display().to_string(),
                     "api_url": cfg.api_url,
+                    "require_pqc_grants": cfg.require_pqc_grants,
                 })
             );
             if !no_start {
@@ -2291,6 +2310,35 @@ mod tests {
         };
         assert_eq!(ev2["state"], "killed");
         assert_eq!(ev2["exit_code"], -1);
+    }
+
+    #[test]
+    fn omitted_connection_settings_come_from_the_installed_config() {
+        let saved = DaemonConfigFile {
+            api_url: "https://cp.example/api/v1".to_owned(),
+            machine_token: "cbdm_tok".to_owned(),
+            require_pqc_grants: true,
+            broker_pubkey_json: Some("{}".to_owned()),
+            ipc_socket: None,
+            release_manifest_url: None,
+        };
+        let settings = |args: &[&str], saved| {
+            let cli = DaemonCli::try_parse_from(
+                [&["cobordum-daemon"], args, &["install", "--no-start"]].concat(),
+            )
+            .unwrap();
+            connection_settings(&cli, saved)
+        };
+        let installed = (saved.api_url.clone(), true, Some("{}".to_owned()));
+        assert_eq!(settings(&[], Some(&saved)), installed);
+        assert!(settings(&["--require-pqc-grants"], None).1);
+        assert_eq!(
+            settings(&[], None),
+            (DEFAULT_API_URL.to_owned(), false, None)
+        );
+        let changed = ["--api-url=https://new/api/v1", "--require-pqc-grants=false"];
+        let (api_url, required, _) = settings(&changed, Some(&saved));
+        assert_eq!((api_url.as_str(), required), ("https://new/api/v1", false));
     }
 
     #[test]

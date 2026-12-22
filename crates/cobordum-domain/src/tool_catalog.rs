@@ -33,7 +33,7 @@ pub fn builtin_tool_catalog() -> Vec<ToolCatalogEntry> {
     vec![
         entry(
             "run_command",
-            "Execute a shell command on an attached machine.",
+            "Execute a shell command on an attached machine. Its standard input stays open, so give commands their input files or redirect from /dev/null.",
             true,
             false,
             Capability::ShellExec,
