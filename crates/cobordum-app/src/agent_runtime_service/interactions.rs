@@ -97,7 +97,10 @@ const CUSTOM_TIMEOUT: &str = "Custom tool call timed out waiting for a result.";
 enum CancellationScope<'a> {
     FailedTurn(Uuid),
     Current(&'a AuthContext, Option<&'a ExternalActorParams>),
-    All,
+    /// `paused` if the agent waited for an answer until it was archived.
+    All {
+        paused: bool,
+    },
 }
 
 enum ResolvedAction {
@@ -308,9 +311,11 @@ impl AgentRuntimeService {
         running_commands: &BTreeSet<String>,
     ) -> DomainResult<Option<Option<AgentEvent>>> {
         changes.sort_unstable_by(|(a, _), (b, _)| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
-        let paused = changes.iter().any(|(prior, _)| {
-            prior.kind == KIND_AGENT && prior.payload["activity_state"] == "waiting_on_interaction"
-        });
+        let paused = matches!(scope, CancellationScope::All { paused: true })
+            || changes.iter().any(|(prior, _)| {
+                prior.kind == KIND_AGENT
+                    && prior.payload["activity_state"] == "waiting_on_interaction"
+            });
         let mut tx = match scope {
             CancellationScope::Current(ctx, _) => {
                 self.project_write(ctx, agent.org_id, agent.project_id, Action::AgentOperate)
@@ -387,7 +392,7 @@ impl AgentRuntimeService {
         let _guard = input_lock.lock().await;
         // Hold the admission lock through signaling and committing the
         // cancellation so a local drain cannot pick up discarded steering.
-        let discard_all = matches!(scope, CancellationScope::All);
+        let discard_all = matches!(scope, CancellationScope::All { .. });
         let explicit = !matches!(scope, CancellationScope::FailedTurn(_));
         let mut running_commands = BTreeSet::new();
         if let CancellationScope::Current(ctx, _) = scope {
@@ -534,7 +539,21 @@ impl AgentRuntimeService {
     }
 
     pub(super) async fn stop_turn(&self, agent: &mut AgentRecord) -> DomainResult<()> {
-        if let Some(latest) = self.cancel_batch(agent, CancellationScope::All).await?.0 {
+        self.stop_turn_of(agent, false).await
+    }
+
+    /// Clean up after the archive commit, which hides that the agent `paused`.
+    pub(super) async fn stop_archived_turn(
+        &self,
+        agent: &mut AgentRecord,
+        paused: bool,
+    ) -> DomainResult<()> {
+        self.stop_turn_of(agent, paused).await
+    }
+
+    async fn stop_turn_of(&self, agent: &mut AgentRecord, paused: bool) -> DomainResult<()> {
+        let scope = CancellationScope::All { paused };
+        if let Some(latest) = self.cancel_batch(agent, scope).await?.0 {
             *agent = latest;
         }
         Ok(())

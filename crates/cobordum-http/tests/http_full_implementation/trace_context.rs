@@ -281,13 +281,15 @@ async fn a_paused_turn_is_exported_once_its_question_is_answered() {
 }
 
 #[tokio::test]
-async fn a_paused_turn_is_exported_when_it_is_canceled() {
-    let (f, [_model, collector], agent, _, job) = paused_turn(Fixture::new().await, 0, 1).await;
-    f.post(&format!("agents/{agent}/cancel"), json!({}), 200)
-        .await;
-    f.await_job(TRACE_JOB, &job, "delivered", 1).await;
-    let sent = collector.received_requests().await.unwrap();
-    exported(&sent[0].body_json().unwrap());
+async fn a_paused_turn_is_exported_when_it_is_canceled_or_its_agent_archived() {
+    for action in ["cancel", "archive"] {
+        let (f, [_model, collector], agent, _, job) = paused_turn(Fixture::new().await, 0, 1).await;
+        f.post(&format!("agents/{agent}/{action}"), json!({}), 200)
+            .await;
+        f.await_job(TRACE_JOB, &job, "delivered", 1).await;
+        let sent = collector.received_requests().await.unwrap();
+        exported(&sent[0].body_json().unwrap());
+    }
 }
 
 #[tokio::test]
