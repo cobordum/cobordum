@@ -33,6 +33,8 @@ mod initial_machines;
 mod machine_environment;
 mod machine_provisioning;
 mod processes;
+
+pub mod daemon_relay;
 pub(crate) use initial_machines::KIND_INITIAL_MACHINES;
 mod turn_lease;
 mod turn_receipts;

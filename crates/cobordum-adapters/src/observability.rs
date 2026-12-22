@@ -12,7 +12,7 @@ use cobordum_domain::webhook::{
     OtelAuthKind, OtelExporter, OtelExporterEncoding, validate_header_value,
 };
 use cobordum_ports::observability::{
-    EmailPort, MetricsPort, OtelDeliveryPort, WebhookDeliveryPort,
+    EmailPort, GitHubRepositoryPage, MetricsPort, OtelDeliveryPort, WebhookDeliveryPort,
 };
 use hmac::{Hmac, KeyInit as _, Mac};
 use prometheus::{
@@ -524,7 +524,7 @@ impl WebhookDeliveryPort for HttpOutboundDeliveryAdapter {
         &self,
         url: &str,
         token: &str,
-    ) -> DomainResult<(Vec<serde_json::Value>, Option<u64>)> {
+    ) -> DomainResult<GitHubRepositoryPage> {
         let parsed = self.ssrf.validate_endpoint_url(url, "github_api")?;
         let client = self.client_for_url(&parsed, Duration::from_secs(15))?;
         let response = client
@@ -543,6 +543,12 @@ impl WebhookDeliveryPort for HttpOutboundDeliveryAdapter {
                 format!("GitHub API returned HTTP {}", response.status()),
             ));
         }
+        let has_next = response
+            .headers()
+            .get_all("link")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .any(|value| value.contains("rel=\"next\""));
         let body = crate::ssrf_http::read_bounded_response(response, 2 * 1024 * 1024)
             .await
             .map_err(|_| {
@@ -552,12 +558,30 @@ impl WebhookDeliveryPort for HttpOutboundDeliveryAdapter {
                 )
             })?;
         #[derive(serde::Deserialize)]
-        struct Page {
-            repositories: Vec<serde_json::Value>,
-            total_count: Option<u64>,
+        #[serde(untagged)]
+        enum Page {
+            Installation {
+                repositories: Vec<serde_json::Value>,
+                total_count: Option<u64>,
+            },
+            User(Vec<serde_json::Value>),
         }
         serde_json::from_slice::<Page>(&body)
-            .map(|p| (p.repositories, p.total_count))
+            .map(|page| match page {
+                Page::Installation {
+                    repositories,
+                    total_count,
+                } => GitHubRepositoryPage {
+                    repositories,
+                    total_count,
+                    has_next,
+                },
+                Page::User(repositories) => GitHubRepositoryPage {
+                    repositories,
+                    total_count: None,
+                    has_next,
+                },
+            })
             .map_err(|_| {
                 DomainError::new(
                     ErrorCode::UpstreamUnavailable,

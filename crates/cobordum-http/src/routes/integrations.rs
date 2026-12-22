@@ -772,24 +772,42 @@ pub(super) async fn list_github_repositories(
             .decrypt_project_accessible_secret(oid, pid, sid)
             .await?;
         let credentials = unpack_credentials(credentials);
-        if let Some(token) = ["installation_token", "access_token", "token"]
-            .iter()
-            .find_map(|k| credentials.get(*k).filter(|s| !s.trim().is_empty()))
+        if let Some((key, token)) = ["installation_token", "access_token", "token"]
+            .into_iter()
+            .find_map(|k| Some((k, credentials.get(k).filter(|s| !s.trim().is_empty())?)))
         {
             let api_base = itg.settings["api_base_url"]
                 .as_str()
                 .unwrap_or("https://api.github.com")
                 .trim_end_matches('/');
-            let url = format!(
-                "{api_base}/installation/repositories?per_page={REPOSITORIES_PER_PAGE}&page={page}"
-            );
-            let (repos, total) = app
+            // Only an App installation can use the installation endpoint. A
+            // personal token, or a compatible server such as Forgejo, lists
+            // the user's repositories. Forgejo calls the page size `limit`
+            // and may return fewer rows, so only its Link header marks the end.
+            let installation = key == "installation_token" || token.trim().starts_with("ghs_");
+            let url = if installation {
+                format!(
+                    "{api_base}/installation/repositories?per_page={REPOSITORIES_PER_PAGE}&page={page}"
+                )
+            } else {
+                format!(
+                    "{api_base}/user/repos?per_page={REPOSITORIES_PER_PAGE}&limit={REPOSITORIES_PER_PAGE}&page={page}"
+                )
+            };
+            let found = app
                 .deps
                 .webhook_delivery
                 .github_repositories(&url, token)
                 .await?;
-            let more = repos.len() == REPOSITORIES_PER_PAGE
-                && total.is_none_or(|n| n > offset + repos.len() as u64);
+            let repos = found.repositories;
+            let more = if installation {
+                repos.len() == REPOSITORIES_PER_PAGE
+                    && found
+                        .total_count
+                        .is_none_or(|n| n > offset + repos.len() as u64)
+            } else {
+                found.has_next
+            };
             return repository_response(&itg, page, &repos, more, GitHubRepository::from_provider);
         }
     }

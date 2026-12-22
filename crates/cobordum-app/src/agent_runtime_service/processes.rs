@@ -304,7 +304,6 @@ impl AgentRuntimeService {
             updated_at: now,
         };
         if let Some(machine) = target {
-            let dispatch = self.get_daemon_dispatch().await.ok_or_else(unavailable)?;
             let pool_name = if let Some(id) = machine.machine_pool_id {
                 self.deps
                     .resources
@@ -376,7 +375,7 @@ impl AgentRuntimeService {
             row.payload["source_turn_sequence"] = json!(agent.turn_counter);
             tx.insert(&row).await?;
             tx.commit().await?;
-            if let Err(err) = dispatch.dispatch_message(machine.id, runtime, offer).await {
+            if let Err(err) = self.send_to_daemon(machine.id, runtime, offer).await {
                 self.deps
                     .resources
                     .soft_delete_if_unchanged(&row, self.deps.clock.now())
@@ -516,7 +515,6 @@ impl AgentRuntimeService {
         let target = self
             .process_target(agent, compiled, Some(process.machine_id))
             .await?;
-        let dispatch = self.get_daemon_dispatch().await.ok_or_else(unavailable)?;
         let mut tx = self.deps.resources.begin_resource_write().await?;
         let runtime = session_for(&mut *tx, agent, &target, compiled).await?;
         if row.payload["runtime_id"] != runtime.encode() {
@@ -581,7 +579,7 @@ impl AgentRuntimeService {
         };
         tx.insert(&pending).await?;
         tx.commit().await?;
-        if let Err(err) = dispatch.dispatch_message(target.id, runtime, offer).await {
+        if let Err(err) = self.send_to_daemon(target.id, runtime, offer).await {
             self.deps
                 .resources
                 .soft_delete_if_unchanged(&pending, self.deps.clock.now())

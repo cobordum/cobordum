@@ -1097,6 +1097,64 @@ async fn invalid_manual_settings_never_advance_the_revision_or_store_a_secret() 
 }
 
 #[tokio::test]
+async fn ordinary_access_token_lists_user_repositories_across_short_pages() {
+    use wiremock::matchers::{header, query_param};
+    let f = Fixture::new().await;
+    let server = MockServer::start().await;
+    let page = |number: &str| {
+        Mock::given(method("GET"))
+            .and(path("/user/repos"))
+            .and(query_param("page", number))
+            .and(header("authorization", "Bearer personal"))
+    };
+    page("1")
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("link", "<http://forge/user/repos?page=2>; rel=\"next\"")
+                .set_body_json(json!([{"id":1,"name":"one","full_name":"ada/one"}])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    page("2")
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("link", "<http://forge/user/repos?page=1>; rel=\"prev\"")
+                .set_body_json(json!([{"id":2,"name":"two","full_name":"ada/two"}])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let row = f
+        .post(
+            "integrations",
+            json!({"name":"forge","kind":"github_pr"}),
+            201,
+        )
+        .await;
+    let prefix = format!("integrations/{}", row["id"].as_str().unwrap());
+    f.post(
+        &format!("{prefix}/setup"),
+        json!({"credentials":{"access_token":"personal"},"settings":{"api_base_url":server.uri()}}),
+        200,
+    )
+    .await;
+    let url = f.url(&format!("{prefix}/github-repositories"));
+    let get = |url: String| f.client.get(url).bearer_auth(&f.token).send();
+    let first: Value = get(url.clone()).await.unwrap().json().await.unwrap();
+    assert_eq!(first["data"], json!([{"id":1,"name":"one"}]), "{first}");
+    let next = first["next_cursor"].as_str().unwrap();
+    let second: Value = get(format!("{url}?cursor={next}"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(second["data"], json!([{"id":2,"name":"two"}]));
+    assert_eq!(second["next_cursor"], Value::Null);
+}
+
+#[tokio::test]
 async fn repository_cursor_is_scoped_to_the_integration_and_setup_revision() {
     let f = Fixture::new().await;
     let integration = f

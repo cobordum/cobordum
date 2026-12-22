@@ -368,7 +368,7 @@ Each instance maintains its own `0o700` state directory (`config.json` with `0o6
 
 ### Important Implementation Boundary: What `cobordum-daemon` Executes Today vs. `run_command`
 
-An agent with `machine_sources` runs commands over the selected machine's outbound WebSocket. The agent needs an active project grant, an online machine and a live connection in the same API process as the dispatching worker. Use `machine_id` when multiple targets are online or when dual sandbox grants are enabled. Missing, disabled and disconnected targets fail the request. The local execution option applies only to commands without `machine_id` or machine sources.
+An agent with `machine_sources` runs commands over the selected machine's outbound WebSocket. The agent needs an active project grant, an online machine and a live connection to any API process of the installation. Workers reach that process through the shared database. Use `machine_id` when multiple targets are online or when dual sandbox grants are enabled. Missing, disabled and disconnected targets fail the request. The local execution option applies only to commands without `machine_id` or machine sources.
 
 1. The daemon bootstraps, registers a runtime and connects to `GET /api/v1/daemon/runtimes/{runtimeID}/socket`. A replacement registration invalidates earlier sessions.
 2. `run_command` sends a `ProcessOffer`. The daemon accepts after spawn and returns a final report with output and exit status. The command deadline is 30 seconds. Set `wait_ms` from 0 to 30,000 to choose how long the tool waits before returning the process ID and current state.

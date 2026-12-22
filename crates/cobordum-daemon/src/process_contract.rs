@@ -18,6 +18,7 @@ use cobordum_adapters::rate_limit::InMemoryGcraRateLimiter;
 use cobordum_adapters::storage_sql::UnifiedSqlStore;
 use cobordum_adapters::web_access::HttpWebAccessAdapter;
 use cobordum_app::Application;
+use cobordum_app::agent_runtime_service::daemon_relay::KIND_DAEMON_DISPATCH;
 use cobordum_app::agent_runtime_service::{
     AgentRecord, KIND_PROCESS, KIND_PROCESS_ACTION, KIND_TOOL_CALL, ToolCallRecord,
 };
@@ -431,6 +432,155 @@ async fn agent_stdin_and_stop_round_trip_through_real_daemon() {
 #[tokio::test]
 async fn dual_sandbox_forwards_existing_grant_to_strict_daemon() {
     exercise(SandboxIsolationMode::DualSandbox).await;
+}
+
+/// A worker without a socket of its own. It shares only the database with
+/// the API process, so it also proves that a lost wakeup is recovered.
+async fn worker_beside_api(dir: &Path) -> (Fixture, Fixture, DaemonSessionConfig) {
+    let url = format!("sqlite://{}?mode=rwc", dir.join("shared.db").display());
+    let (api, cfg) = fixture_with_database(SandboxIsolationMode::Direct, dir, &url).await;
+    let (app, script) = scripted_app(SandboxIsolationMode::Direct, &url).await;
+    let worker = Fixture {
+        app,
+        script,
+        ctx: api.ctx.clone(),
+        agent: api.agent.clone(),
+        machine: api.machine,
+    };
+    (api, worker, cfg)
+}
+
+#[tokio::test]
+async fn worker_process_reaches_a_daemon_connected_to_another_process() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_api, worker, cfg) = worker_beside_api(tmp.path()).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let supervisor = ProcessSupervisor::new();
+    let verifier = Arc::new(Mutex::new(BrokerPqcVerifier::empty()));
+    let slot = Arc::new(Mutex::new(None));
+    let calls = Arc::new(Mutex::new(HashMap::new()));
+    let (shutdown, mut shutdown_rx) = watch::channel(false);
+    let daemon = run_single_ws_session(
+        &cfg,
+        &client,
+        &verifier,
+        &supervisor,
+        &slot,
+        &calls,
+        &mut shutdown_rx,
+    );
+    let controller = async {
+        while !global_daemon_ws_hub().is_machine_connected(worker.machine) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let run = json!({"command": "read -r word && printf '%s' \"$word\"", "cwd": tmp.path(), "wait_ms": 100});
+        let started = worker.call("run_command", run.clone()).await;
+        assert_eq!(
+            started.outcome,
+            Some(ToolCallOutcome::Succeeded),
+            "{started:?}"
+        );
+        let id = worker.process("running").await["id"].clone();
+        let write = worker
+            .call(
+                "write_process",
+                json!({"process_id": id, "data": "relayed\n"}),
+            )
+            .await;
+        assert_eq!(write.outcome, Some(ToolCallOutcome::Succeeded), "{write:?}");
+        assert_eq!(worker.process("exited").await["output_buffer"], "relayed");
+        worker.call("run_command", run).await;
+        let id = worker.process("running").await["id"].clone();
+        let stop = worker
+            .call(
+                "stop_process",
+                json!({"process_id": id, "mode": "terminate"}),
+            )
+            .await;
+        assert_eq!(stop.outcome, Some(ToolCallOutcome::Succeeded), "{stop:?}");
+        assert_eq!(worker.process("killed").await["id"], id);
+        shutdown.send(true).unwrap();
+    };
+    let (result, _) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(daemon, controller)
+    })
+    .await
+    .unwrap();
+    assert!(result.unwrap());
+    let left = worker
+        .app
+        .deps
+        .resources
+        .list(KIND_DAEMON_DISPATCH, None, None, None, true)
+        .await
+        .unwrap();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[tokio::test]
+async fn unclaimed_relay_is_withdrawn_sealed_and_never_reaches_a_replacement() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (api, worker, cfg) = worker_beside_api(tmp.path()).await;
+    let runtime = register(&cfg).await;
+    let resources = &api.app.deps.resources;
+    // Connected according to the database, but its socket owner is stuck.
+    let row = resources
+        .get("daemon_runtime", &runtime.encode())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut connected = row.clone();
+    connected.payload["socket_connected"] = json!(true);
+    assert!(
+        resources
+            .compare_and_write(vec![(Some(row), connected)])
+            .await
+            .unwrap()
+    );
+    let observe = async {
+        loop {
+            let rows = resources
+                .list(KIND_DAEMON_DISPATCH, None, None, None, false)
+                .await
+                .unwrap();
+            if let Some(row) = rows.into_iter().next() {
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let request = json!({"command": "printf private-marker", "cwd": tmp.path(), "wait_ms": 0});
+    let (attempt, stored) = tokio::join!(worker.call("run_command", request), observe);
+    assert_eq!(attempt.outcome, Some(ToolCallOutcome::Failed));
+    assert_eq!(stored.parent_id, Some(runtime.encode()));
+    assert!(!stored.payload.to_string().contains("private-marker"));
+    let claim = |id| api.app.agent_runtime.claim_daemon_message(api.machine, id);
+    assert!(claim(runtime).await.unwrap().is_none());
+
+    // Late delivery and delivery to another session are both refused.
+    resources.upsert(stored.clone()).await.unwrap();
+    assert!(
+        claim(PublicId::new(IdKind::DaemonRuntime))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    resources
+        .hard_delete(KIND_DAEMON_DISPATCH, &stored.id)
+        .await
+        .unwrap();
+    let mut late = stored.clone();
+    late.created_at -= chrono::Duration::minutes(1);
+    resources.upsert(late).await.unwrap();
+    assert!(claim(runtime).await.unwrap().is_none());
+    api.app.platform.run_maintenance_cycle().await.unwrap();
+    assert!(
+        resources
+            .list(KIND_DAEMON_DISPATCH, None, None, None, true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]

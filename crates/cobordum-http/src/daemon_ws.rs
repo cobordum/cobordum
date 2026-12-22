@@ -18,14 +18,17 @@ use cobordum_domain::machine::{
 };
 use cobordum_domain::public_id::{IdKind, PublicId};
 use cobordum_domain::rbac::AuthContext;
+use cobordum_ports::event_bus::WorkerControlSignal;
 use cobordum_ports::machine_provider::DaemonDispatchPort;
 use cobordum_ports::storage::StoredResource;
 use dashmap::DashMap;
+use futures::StreamExt;
 use serde_json::json;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::mpsc;
 
 pub const KIND_DAEMON_SKILL_INSTALL: &str = "daemon_skill_install";
+const RELAY_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_PROCESS_OUTPUT_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
 /// In-process real-time hub tracking active Machine Daemon WebSocket sessions so control-plane
@@ -173,6 +176,33 @@ pub async fn daemon_runtime_socket(
     Ok(ws
         .max_message_size(DAEMON_MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| handle_daemon_socket(app, ctx, rt_id, socket, shutdown)))
+}
+
+/// Send what other processes stored for this session. False closes the socket.
+async fn forward_relayed_messages(
+    app: &Application,
+    machine_id: PublicId,
+    runtime_id: PublicId,
+    socket: &mut WebSocket,
+) -> bool {
+    loop {
+        match app
+            .agent_runtime
+            .claim_daemon_message(machine_id, runtime_id)
+            .await
+        {
+            Ok(Some(msg)) => {
+                if !send_ws_message(socket, &msg).await {
+                    return false;
+                }
+            }
+            Ok(None) => return true,
+            Err(err) => {
+                tracing::warn!(%runtime_id, code = ?err.code, "relayed daemon message unavailable");
+                return true;
+            }
+        }
+    }
 }
 
 async fn send_ws_message(socket: &mut WebSocket, msg: &DaemonWsMessage) -> bool {
@@ -341,10 +371,26 @@ async fn handle_daemon_socket(
     app.deps.metrics.inc_active_daemon_sockets();
 
     let mut explicitly_ended = false;
+    let mut wakeups = match app.deps.event_bus.subscribe_control().await {
+        Ok(stream) => stream,
+        Err(err) => {
+            tracing::warn!(%runtime_id, error = %err, "daemon wakeups unavailable, polling instead");
+            Box::pin(futures::stream::pending())
+        }
+    };
+
+    // Recovers a lost wakeup well within the time that a sender waits.
+    let mut relay_poll = tokio::time::interval(RELAY_POLL_INTERVAL);
+    relay_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
             _ = crate::wait_for_shutdown(&mut shutdown) => break,
+            _ = relay_poll.tick() => {
+                if !forward_relayed_messages(&app, machine_id, runtime_id, &mut socket).await {
+                    break;
+                }
+            }
             outbound = out_rx.recv() => {
                 match outbound {
                     Some(msg) => {
@@ -355,6 +401,12 @@ async fn handle_daemon_socket(
                         }
                     }
                     None => break,
+                }
+            }
+            Some(signal) = wakeups.next() => {
+                if matches!(signal, WorkerControlSignal::WakeDaemon { machine_id: id } if id == machine_id)
+                    && !forward_relayed_messages(&app, machine_id, runtime_id, &mut socket).await {
+                    break;
                 }
             }
             incoming = socket.recv() => {

@@ -798,6 +798,7 @@ impl PlatformService {
     }
 
     async fn maint_expire_daemon_runtimes(&self, now: DateTime<Utc>) -> DomainResult<usize> {
+        self.runtime.purge_daemon_messages(now).await?;
         let stale_before =
             now - chrono::Duration::seconds(cobordum_domain::machine::DAEMON_LEASE_SECONDS);
         let mut rows = StateRows::new(self.deps.resources.as_ref(), KIND_DAEMON_RUNTIME, "online");

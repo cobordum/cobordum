@@ -96,15 +96,9 @@ impl AgentRuntimeService {
     }
 
     pub(super) async fn stop_processes(&self, requests: Vec<Termination>) {
-        if requests.is_empty() {
-            return;
-        }
-        let Some(dispatch) = self.get_daemon_dispatch().await else {
-            return;
-        };
         for request in requests {
-            if let Err(e) = dispatch
-                .dispatch_message(
+            if let Err(e) = self
+                .send_to_daemon(
                     request.machine,
                     request.runtime,
                     DaemonWsMessage::ProcessTerminate {
