@@ -13,7 +13,7 @@
 //! - Real bounded local Unix domain socket IPC bridge for `cobordum-daemon call <tool> [input]`
 
 use chrono::{DateTime, Utc};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use cobordum_adapters::crypto_pqc::HybridPqcSigner;
 use cobordum_domain::machine::{
     DAEMON_MAX_FILE_DOWNLOAD_BYTES, DAEMON_MAX_MESSAGE_BYTES, DaemonWsMessage, ProcessAction,
@@ -1805,7 +1805,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .try_init();
-    let cli = DaemonCli::parse();
+    let args = DaemonCli::command().get_matches();
+    let cli = DaemonCli::from_arg_matches(&args)?;
     let command = cli
         .command
         .clone()
@@ -1883,7 +1884,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .and_then(|c| c.ipc_socket.as_ref())
                     .map_or_else(|| state_dir.join("daemon.sock"), PathBuf::from);
                 instance::stop(&state_dir, &running_socket).await?;
-                let pid = instance::spawn_installed(&state_dir).await?;
+                let pid = instance::spawn_installed(&state_dir, Vec::new()).await?;
                 println!(
                     "{}",
                     serde_json::json!({
@@ -1904,15 +1905,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         DaemonCommand::Restart => {
-            let _ = instance::stop(&state_dir, &ipc_socket).await?;
-            if load_config_file(&state_dir).is_none() && cli.machine_token.is_none() {
+            // The running daemon listens where its configuration says.
+            instance::stop(&state_dir, &ipc_socket).await?;
+            let installed = load_config_file(&state_dir).is_some();
+            if !installed && cli.machine_token.is_none() {
                 return Err(format!(
                     "no daemon config found at '{}'; run `cobordum-daemon install` first",
                     config_path(&state_dir).display()
                 )
                 .into());
             }
-            let pid = instance::spawn_detached(&state_dir, cli.machine_token.as_deref()).await?;
+            let flags = instance::given_flags(&args);
+            let pid = if installed {
+                instance::spawn_installed(&state_dir, flags).await?
+            } else {
+                instance::spawn_detached(&state_dir, flags).await?
+            };
             println!(
                 "{}",
                 serde_json::json!({

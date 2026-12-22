@@ -120,6 +120,22 @@ fn the_installed_daemon_ignores_variables_that_a_flag_overrode() {
     assert!(output.status.success(), "{output:?}");
     eventually("the daemon listens on the saved socket", || flag.exists());
     assert!(!inherited.exists());
+
+    let restart = |socket: Option<&Path>| {
+        let mut command = daemon(dir);
+        command.env("COBORDUM_DAEMON_IPC_SOCK", &inherited);
+        if let Some(socket) = socket {
+            command.arg("--ipc-socket").arg(socket);
+        }
+        let output = command.arg("restart").output().unwrap();
+        assert_eq!(json(&output)["status"], "restarted");
+    };
+    restart(None);
+    eventually("a restart keeps the saved socket", || flag.exists());
+    assert!(!inherited.exists());
+    let other = dir.join("other.sock");
+    restart(Some(&other));
+    eventually("a restart applies its flags", || other.exists());
 }
 
 #[test]

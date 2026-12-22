@@ -117,7 +117,7 @@ Unlike `cobordum`, these top-level `cobordum-daemon` CLI flags are **not** globa
 | 1 | `install` | `[--release-manifest-url <URL>] [--no-start]` | Persists atomic `0o600` `config.json` in `--state-dir` and starts the daemon in the background (unless `--no-start`). A daemon already running in that directory is stopped first. Fails if the new daemon does not come up. |
 | 2 | `start` *(alias: `run`)* | `[--no-service]` | Runs the outbound HTTPS + WebSocket daemon loop, heartbeat monitor, bounded child-process supervisor, and Unix IPC listener (default subcommand when none is specified). Fails if a daemon already runs in the same `--state-dir`. |
 | 3 | `stop` | — | Stops the daemon that owns `--state-dir` and cleans up the PID file and IPC socket. A stale PID file is ignored. |
-| 4 | `restart` | — | Stops the running daemon and spawns a fresh background instance using persisted config (passing token via env, never argv). |
+| 4 | `restart` | — | Stops the running daemon and spawns a fresh background instance using persisted config. Connection flags given to `restart` apply to that instance only; `COBORDUM_*` variables do not (the token is passed via env, never argv). |
 | 5 | `status` | — | Prints JSON status (`status`, `pid`, `configured`, `api_url`, `ipc_socket`, `ipc_socket_exists`, `state_dir`). |
 | 6 | `uninstall` | `--yes` *(required)* | Stops the daemon and removes `config.json`, PID file, IPC socket, and local `skills/` cache. |
 | 7 | `call` | `<TOOL> [INPUT_JSON]` | Sends a programmatic `ToolCallOffer` over the running daemon's local Unix IPC socket (reads optional `COBORDUM_PROCESS_ID` env var; defaults `INPUT_JSON` to `{}`) and prints the resulting `ToolCallReport`. |

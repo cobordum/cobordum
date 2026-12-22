@@ -217,32 +217,51 @@ fn remove_leftovers(state_dir: &Path, ipc_socket: &Path) {
 }
 
 /// Start a detached daemon and report success only once it owns `state_dir`.
-/// Start with exactly the settings that `install` saved. A flag can have
-/// overridden a variable that the new process would inherit.
-pub(super) async fn spawn_installed(state_dir: &Path) -> Result<u32, Box<dyn std::error::Error>> {
+/// Start with the settings that `install` saved, apart from the given flags.
+/// Inherited variables could differ from both, so the new process gets none.
+pub(super) async fn spawn_installed(
+    state_dir: &Path,
+    flags: Vec<Setting>,
+) -> Result<u32, Box<dyn std::error::Error>> {
     let mut cmd = std::process::Command::new(std::env::current_exe()?);
-    for variable in [
-        "COBORDUM_API_URL",
-        "COBORDUM_MACHINE_TOKEN",
-        "COBORDUM_DAEMON_IPC_SOCK",
-        "COBORDUM_BROKER_PUBKEY_JSON",
-        "COBORDUM_REQUIRE_PQC_GRANTS",
-    ] {
+    for (_, variable) in SETTINGS {
         cmd.env_remove(variable);
     }
+    cmd.envs(flags);
     spawn(cmd, state_dir).await
 }
 
+/// Without saved settings, the new process also inherits the variables.
 pub(super) async fn spawn_detached(
     state_dir: &Path,
-    machine_token: Option<&str>,
+    flags: Vec<Setting>,
 ) -> Result<u32, Box<dyn std::error::Error>> {
     let mut cmd = std::process::Command::new(std::env::current_exe()?);
-    // Pass token via environment variable rather than CLI argv so it is never visible in `ps`.
-    if let Some(token) = machine_token {
-        cmd.env("COBORDUM_MACHINE_TOKEN", token);
-    }
+    cmd.envs(flags);
     spawn(cmd, state_dir).await
+}
+
+/// The variable and value of one connection setting.
+pub(super) type Setting = (&'static str, std::ffi::OsString);
+
+/// Each connection flag and its variable.
+const SETTINGS: [(&str, &str); 5] = [
+    ("api_url", "COBORDUM_API_URL"),
+    ("machine_token", "COBORDUM_MACHINE_TOKEN"),
+    ("ipc_socket", "COBORDUM_DAEMON_IPC_SOCK"),
+    ("broker_pubkey_json", "COBORDUM_BROKER_PUBKEY_JSON"),
+    ("require_pqc_grants", "COBORDUM_REQUIRE_PQC_GRANTS"),
+];
+
+/// The connection flags of this command line. A new process gets them as
+/// variables, so that the token never shows up in `ps`.
+pub(super) fn given_flags(args: &clap::ArgMatches) -> Vec<Setting> {
+    let given = |id| args.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
+    SETTINGS
+        .into_iter()
+        .filter(|(id, _)| given(id))
+        .filter_map(|(id, variable)| Some((variable, args.get_raw(id)?.next()?.to_owned())))
+        .collect()
 }
 
 async fn spawn(
