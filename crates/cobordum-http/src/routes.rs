@@ -443,20 +443,34 @@ fn caller_trace(headers: &HeaderMap) -> Option<cobordum_domain::webhook::TracePa
     cobordum_domain::webhook::TraceParent::parse(value)
 }
 
+/// Metric series are never freed. A client chooses both the method and the
+/// path, so only values from a fixed set may become labels.
+fn metric_method(method: &Method) -> &'static str {
+    match method.as_str() {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "PATCH" => "PATCH",
+        "DELETE" => "DELETE",
+        "OPTIONS" => "OPTIONS",
+        _ => "OTHER",
+    }
+}
+
 /// Global HTTP observability middleware: propagates W3C `traceparent` and records Prometheus
-/// request count + latency histograms for every matched route.
+/// request count + latency histograms per matched route. Unknown paths share one label.
 async fn http_observability_middleware(
     State(app): State<Application>,
     req: Request,
     next: Next,
 ) -> Response {
     let start = Instant::now();
-    let method = req.method().as_str().to_owned();
+    let method = metric_method(req.method());
     let route = req
         .extensions()
         .get::<MatchedPath>()
-        .map(|m| m.as_str().to_owned())
-        .unwrap_or_else(|| req.uri().path().to_owned());
+        .map_or_else(|| "unmatched".to_owned(), |m| m.as_str().to_owned());
     let traceparent = caller_trace(req.headers())
         .map(|parent| parent.to_string())
         .unwrap_or_else(|| {
@@ -475,7 +489,7 @@ async fn http_observability_middleware(
     let status = resp.status().as_u16();
     app.deps
         .metrics
-        .record_http_request(&method, &route, status, start.elapsed().as_secs_f64());
+        .record_http_request(method, &route, status, start.elapsed().as_secs_f64());
     if let Ok(hv) = HeaderValue::from_str(&traceparent) {
         resp.headers_mut()
             .insert(HeaderName::from_static("traceparent"), hv);

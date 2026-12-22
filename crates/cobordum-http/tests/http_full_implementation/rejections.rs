@@ -94,3 +94,26 @@ async fn v1_extractor_errors_use_the_public_error_shape_without_echoing_input() 
             .starts_with("text/plain")
     );
 }
+
+#[tokio::test]
+async fn client_chosen_paths_and_methods_never_become_metric_labels() {
+    let (addr, app) = spawn_server(true).await;
+    let client = Client::new();
+    for path in ["/scan-one", "/api/v1/scan-two"] {
+        let missing = client
+            .get(format!("http://{addr}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), 404);
+    }
+    let method = reqwest::Method::from_bytes(b"SCANNER").unwrap();
+    client
+        .request(method, format!("http://{addr}/healthz"))
+        .send()
+        .await
+        .unwrap();
+    let text = app.deps.metrics.render_prometheus();
+    assert!(text.contains("route=\"unmatched\"") && text.contains("method=\"OTHER\""));
+    assert!(!text.contains("scan-") && !text.contains("SCANNER"));
+}

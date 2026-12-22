@@ -296,7 +296,7 @@ Prometheus metrics are **never** exposed on the public `:8000` API router. Cobor
 
 | Route | Content-Type | Purpose |
 |---|---|---|
-| `GET /metrics` | `text/plain; version=0.0.4; charset=utf-8` | Prometheus scrape endpoint (HTTP request counters/histograms, active SSE stream gauge, execution metrics). Scraped by `deploy/k8s/base/servicemonitor.yaml`. |
+| `GET /metrics` | `text/plain; version=0.0.4; charset=utf-8` | Prometheus scrape endpoint (HTTP request counters/histograms, active SSE stream gauge, execution metrics). Requests without a matching route share `route="unmatched"`, and nonstandard methods share `method="OTHER"`. Scraped by `deploy/k8s/base/servicemonitor.yaml`. |
 | `GET /healthz` | `application/json` | Liveness probe (`{"status":"ok"}`, `Cache-Control: no-store`). |
 | `GET /readyz` | `application/json` | Readiness probe verifying database connectivity and reporting `sandbox_mode`, `pqc_signer`, and `pqc_kem`. |
 
