@@ -517,6 +517,91 @@ async fn router_scope_scorer_and_judge_are_all_metered() {
 }
 
 #[tokio::test]
+async fn a_verdict_only_selects_an_edge_that_it_matches_alone() {
+    // The router always answers with the index of the last listed edge.
+    async fn route(edges: &str) -> (Vec<String>, Vec<String>) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(|request: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let text = body["messages"].to_string();
+                let answer = if text.contains("blueprint router") {
+                    format!(
+                        "{{\"edge_index\":{}}}",
+                        text.matches("target='").count() - 1
+                    )
+                } else {
+                    "Looks fine.\nVERDICT: approved".to_owned()
+                };
+                ollama_chat_response("worker", &answer, 1, 1)
+            })
+            .mount(&server)
+            .await;
+        let (_, app, ctx, _, org, project) =
+            boot_test_server(SandboxIsolationMode::Direct, &server.uri()).await;
+        let fixture = Fixture {
+            server,
+            app,
+            ctx,
+            org,
+            project,
+        };
+        let bundle = factory(&format!(
+            r#"
+blueprint:
+  worker: foreman
+  start: {{to: review}}
+  stages:
+    review:
+      worker: foreman
+      prompt: Review
+      to: [{edges}]
+    revise: {{worker: foreman, prompt: Revise, to: end}}
+    ship: {{worker: foreman, prompt: Ship, to: end}}
+"#
+        ));
+        let report = fixture
+            .run(&bundle, OpenFactoryRunRequest::default())
+            .await
+            .unwrap();
+        let routers = fixture
+            .calls()
+            .await
+            .iter()
+            .filter_map(|call| {
+                let text = call["messages"].as_array()?.last()?["content"].as_str()?;
+                Some(text.split_once("Candidate outgoing edges")?.1.to_owned())
+            })
+            .collect();
+        (
+            report.stages.into_iter().map(|s| s.stage).collect(),
+            routers,
+        )
+    }
+
+    // Both conditions contain the word. Only a router can tell them apart.
+    let (stages, routers) = route(
+        r#"{stage: revise, when: "changes are not approved"}, {stage: end, when: "work is rejected"}, {stage: ship, when: "approved"}"#,
+    )
+    .await;
+    assert_eq!(stages, ["review", "ship"]);
+    assert_eq!(routers.len(), 1);
+    assert!(routers[0].contains("target='revise'") && routers[0].contains("target='ship'"));
+    assert!(!routers[0].contains("target='end'"));
+
+    // One match, or several that agree on the target, need no model call.
+    for edges in [
+        r#"{stage: revise, when: "work is rejected"}, {stage: ship, when: "approved"}"#,
+        r#"{stage: ship, when: "approved"}, {stage: ship, when: "approved with remarks"}, {stage: revise, when: "rejected"}"#,
+    ] {
+        let (stages, routers) = route(edges).await;
+        assert_eq!(stages, ["review", "ship"], "{edges}");
+        assert!(routers.is_empty(), "{edges}");
+    }
+}
+
+#[tokio::test]
 async fn failed_judges_and_invalid_labels_never_become_passes() {
     let fixture = Fixture::new().await;
     let scored = scorer(factory(""), "scopeMode: task", "scorer");

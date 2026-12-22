@@ -496,44 +496,46 @@ impl OpenFactoryService {
 
         // 3. Explicit `VERDICT: <token>` line (case-insensitive, LAST `VERDICT:` line wins so
         //    rubric prose earlier in the message never causes false branch matches!).
+        let mut matches: Vec<&CompiledBlueprintEdge> = Vec::new();
         if let Some(verdict_token) = last_verdict(stage_output) {
             let lower_verdict = verdict_token.to_ascii_lowercase();
-            if let Some(edge) = eligible_edges.iter().find(|edge| {
-                edge.when.as_deref().is_some_and(|expr| {
-                    deterministic_verdict_matches(expr, &edge.target_stage, &lower_verdict)
+            matches = eligible_edges
+                .iter()
+                .copied()
+                .filter(|edge| {
+                    edge.when.as_deref().is_some_and(|expr| {
+                        deterministic_verdict_matches(expr, &edge.target_stage, &lower_verdict)
+                    })
                 })
-            }) {
-                return Ok(edge.target_stage.clone());
-            }
+                .collect();
         }
 
         // 4. Deterministic keyword match in exact declared edge order
-        let lower_out = stage_output.to_ascii_lowercase();
-        let mut keyword_matches: Vec<&CompiledBlueprintEdge> = Vec::new();
-        for edge in &eligible_edges {
-            match edge.when.as_deref() {
-                None if keyword_matches.is_empty() => return Ok(edge.target_stage.clone()),
-                None => break,
-                Some(when_expr) => {
-                    if deterministic_when_matches(when_expr, &edge.target_stage, &lower_out) {
-                        keyword_matches.push(edge);
+        if matches.is_empty() {
+            let lower_out = stage_output.to_ascii_lowercase();
+            for edge in &eligible_edges {
+                match edge.when.as_deref() {
+                    None if matches.is_empty() => return Ok(edge.target_stage.clone()),
+                    None => break,
+                    Some(when_expr) => {
+                        if deterministic_when_matches(when_expr, &edge.target_stage, &lower_out) {
+                            matches.push(edge);
+                        }
                     }
                 }
             }
         }
-        if keyword_matches.len() == 1 {
-            return Ok(keyword_matches[0].target_stage.clone());
-        }
 
-        // 5. Ask the scope's worker to resolve an ambiguous choice. An invalid
-        // response must never select an arbitrary outgoing branch.
-        let candidates: Vec<&CompiledBlueprintEdge> = if !keyword_matches.is_empty() {
-            keyword_matches
-        } else {
+        // 5. Ask the scope's worker to resolve an ambiguous choice. Words
+        // cannot tell "approved" from "not approved". An invalid response
+        // must never select an arbitrary outgoing branch.
+        let candidates = if matches.is_empty() {
             eligible_edges
+        } else {
+            matches
         };
-        if candidates.len() == 1 {
-            return Ok(candidates[0].target_stage.clone());
+        if let Some(target) = only_target(&candidates) {
+            return Ok(target.to_owned());
         }
 
         self.ask_worker_to_choose_edge(
@@ -619,6 +621,14 @@ impl OpenFactoryService {
             ))
         })
     }
+}
+
+/// Several edges to one stage leave nothing to choose.
+fn only_target<'a>(edges: &[&'a CompiledBlueprintEdge]) -> Option<&'a str> {
+    let (first, rest) = edges.split_first()?;
+    rest.iter()
+        .all(|edge| edge.target_stage == first.target_stage)
+        .then_some(&first.target_stage)
 }
 
 #[cfg(test)]
