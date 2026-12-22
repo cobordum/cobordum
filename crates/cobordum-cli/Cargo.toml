@@ -38,4 +38,5 @@ hmac.workspace = true
 regex.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
+uuid.workspace = true
 wiremock.workspace = true

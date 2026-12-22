@@ -1899,6 +1899,9 @@ mod tool_outputs;
 #[path = "tool_update_delivery.rs"]
 mod tool_update_delivery;
 
+#[path = "lease_recovery.rs"]
+mod lease_recovery;
+
 #[tokio::test]
 async fn always_deny_takes_precedence_over_a_guardrail_approval_request() {
     for mode in [
