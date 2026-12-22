@@ -488,7 +488,32 @@ async fn session_server(rejection: ResponseTemplate) -> MockServer {
         .with_priority(10)
         .mount(&server)
         .await;
+    Mock::given(method("DELETE"))
+        .and(session())
+        .respond_with(ResponseTemplate::new(405))
+        .mount(&server)
+        .await;
     server
+}
+
+#[tokio::test]
+async fn a_session_ends_after_its_call() {
+    let server = session_server(ResponseTemplate::new(400)).await;
+    let auth = Some("Bearer t0ken");
+    client()
+        .call_tool(&server.uri(), auth, "echo", json!({}))
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        let requests = server.received_requests().await.unwrap();
+        if let Some(end) = requests.iter().find(|r| r.method.as_str() == "DELETE") {
+            assert_eq!(end.headers["mcp-session-id"], "s1");
+            assert_eq!(end.headers["authorization"], "Bearer t0ken");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the session was left open");
 }
 
 #[tokio::test]
@@ -505,6 +530,7 @@ async fn tools_of_a_session_server_can_be_listed_and_called() {
             let requests = server.received_requests().await.unwrap();
             requests
                 .iter()
+                .filter(|r| r.method.as_str() == "POST")
                 .map(|r| r.body_json::<Value>().unwrap()["method"].clone())
                 .collect::<Vec<_>>()
         };

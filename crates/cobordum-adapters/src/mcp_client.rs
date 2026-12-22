@@ -86,9 +86,27 @@ struct Operation<'a> {
     endpoint: url::Url,
     auth: Option<&'a str>,
     protocol: &'static str,
-    session: Option<String>,
+    session: Option<Session>,
     next_id: u64,
     remaining_bytes: usize,
+}
+
+/// A server can keep a session until its client ends it. This also covers a
+/// call that was canceled or timed out.
+struct Session {
+    id: String,
+    end: Option<reqwest::RequestBuilder>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(request) = self.end.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            // Servers without this feature answer 405.
+            runtime.spawn(request.timeout(Duration::from_secs(5)).send());
+        }
+    }
 }
 
 impl StreamableHttpMcpClient {
@@ -182,7 +200,7 @@ impl Operation<'_> {
             request = request.header(reqwest::header::AUTHORIZATION, private_header(auth)?);
         }
         if let Some(session) = &self.session {
-            request = request.header("Mcp-Session-Id", private_header(session)?);
+            request = request.header("Mcp-Session-Id", private_header(&session.id)?);
         }
         let response = request
             .json(&body)
@@ -193,13 +211,21 @@ impl Operation<'_> {
             && response.status().is_success()
             && let Some(sid) = response.headers().get("Mcp-Session-Id")
         {
-            self.session = Some(
-                sid.to_str()
-                    .ok()
-                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
-                    .ok_or_else(|| upstream("invalid MCP session id"))?
-                    .to_owned(),
-            );
+            let id = sid
+                .to_str()
+                .ok()
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
+                .ok_or_else(|| upstream("invalid MCP session id"))?
+                .to_owned();
+            let mut end = self
+                .client
+                .delete(self.endpoint.clone())
+                .header("Mcp-Protocol-Version", self.protocol)
+                .header("Mcp-Session-Id", private_header(&id)?);
+            if let Some(auth) = self.auth {
+                end = end.header(reqwest::header::AUTHORIZATION, private_header(auth)?);
+            }
+            self.session = Some(Session { id, end: Some(end) });
         }
         let result = response::read_reply(response, id, &mut self.remaining_bytes, method).await?;
         if let Some(auth) = self.auth {
