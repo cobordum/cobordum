@@ -367,6 +367,9 @@ async fn cancellation_promptly_stops_a_waiting_tool() {
                     .unwrap();
                 json!({"agent_id": peer.id, "wait_ms": 30_000})
             }
+            "run_command" if cfg!(windows) => {
+                json!({"command": "ping -n 26 127.0.0.1 >NUL 2>&1"})
+            }
             "run_command" => json!({"command": "sleep 25"}),
             _ => {
                 let now = app.deps.clock.now();
