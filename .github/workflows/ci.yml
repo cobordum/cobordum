@@ -165,12 +165,45 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  e2e:
+    name: "End-to-End (Compose & kind)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      KIND_VERSION: v0.33.0
+      KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # The suite builds its helper images from the local Cobordum image.
+          driver: docker
+
+      - name: Install kind (verified)
+        run: |
+          set -euo pipefail
+          curl -fsSLo "${RUNNER_TEMP}/kind" "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          echo "${KIND_SHA256}  ${RUNNER_TEMP}/kind" | sha256sum --check --strict
+          chmod +x "${RUNNER_TEMP}/kind"
+
+      - name: Build the image and run the suite on Docker Compose
+        run: python3 e2e/run.py
+
+      - name: Run the suite with the shipped manifests on kind
+        run: KIND="${RUNNER_TEMP}/kind" python3 e2e/run.py --kubernetes --image cobordum:e2e
+
   ci-gate:
     name: "CI Evidence Gate"
     env:
       BINARY_TARGETS: x86_64-unknown-linux-gnu,aarch64-apple-darwin,x86_64-pc-windows-msvc
     runs-on: ubuntu-24.04
-    needs: [verify, binary-smoke-pr, docker-smoke-pr]
+    needs: [verify, binary-smoke-pr, docker-smoke-pr, e2e]
     if: always()
     timeout-minutes: 10
     permissions:
