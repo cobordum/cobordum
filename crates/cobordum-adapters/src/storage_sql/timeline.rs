@@ -74,6 +74,33 @@ pub(super) async fn events(
     window.finish(rows, |e| e.sequence)
 }
 
+pub(super) const LATEST_CHECKPOINT: &str = "SELECT payload FROM agent_events
+    WHERE agent_id=$1 AND event_kind='context_checkpoint'
+    ORDER BY sequence DESC LIMIT 1";
+
+/// A dedicated index finds the row, or its absence, without walking the log.
+pub(super) async fn latest_checkpoint(
+    backend: &SqlBackend,
+    agent: PublicId,
+) -> DomainResult<Option<AgentEvent>> {
+    let payload: Option<String> = match backend {
+        SqlBackend::Sqlite(p) => {
+            sqlx::query_scalar(LATEST_CHECKPOINT)
+                .bind(agent.encode())
+                .fetch_optional(p)
+                .await
+        }
+        SqlBackend::Postgres(p) => {
+            sqlx::query_scalar(LATEST_CHECKPOINT)
+                .bind(agent.encode())
+                .fetch_optional(p)
+                .await
+        }
+    }
+    .map_err(db_error)?;
+    payload.map(|p| decode(&p, agent, None)).transpose()
+}
+
 pub(super) async fn turns(
     backend: &SqlBackend,
     agent: PublicId,

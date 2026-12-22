@@ -123,7 +123,27 @@ pub(super) async fn memory_transactions(a: &Store, b: &Store) {
     right.unwrap();
     let (bytes, _) = b.read_file(id, path).await.unwrap().unwrap();
     assert!(matches!(bytes.as_ref(), b"ab" | b"ba"));
-    assert_eq!(a.purge_store(id).await.unwrap(), 0);
+    // A tombstone from an older release can still own files.
+    let mut leftovers = Vec::new();
+    for _ in 0..2 {
+        let old = PublicId::new(IdKind::MemoryStore);
+        let mut rec = a.get("memory_store", &id.encode()).await.unwrap().unwrap();
+        rec.id = old.encode();
+        rec.payload["id"] = json!(old);
+        a.upsert(rec).await.unwrap();
+        for path in ["notes/a.md", "notes/b.md"] {
+            a.write_file_cas(old, path, write(b"old", None), now)
+                .await
+                .unwrap();
+        }
+        assert!(a.soft_delete("memory_store", &old.encode()).await.unwrap());
+        leftovers.push(old);
+    }
+    assert_eq!(a.purge_deleted_stores().await.unwrap(), 4);
+    assert_eq!(b.purge_deleted_stores().await.unwrap(), 0);
+    for old in leftovers {
+        assert!(b.list_files(old, None).await.unwrap().is_empty());
+    }
     let too_large = MemoryFileWrite {
         content: Bytes::from(vec![0; MAX_MEMORY_FILE_BYTES]),
         ..append(b"")

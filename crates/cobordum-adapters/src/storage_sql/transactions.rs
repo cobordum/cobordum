@@ -16,6 +16,13 @@ pub(super) enum WriteTx {
 }
 
 pub(super) fn db_error(e: sqlx::Error) -> DomainError {
+    // PostgreSQL cannot store NUL in a text column and SQLite can. Report it
+    // as the caller's input wherever a value was not already rejected.
+    if let sqlx::Error::Database(db) = &e
+        && db.code().as_deref() == Some("22021")
+    {
+        return DomainError::validation("text contains characters the database cannot store");
+    }
     DomainError::internal(e.to_string())
 }
 

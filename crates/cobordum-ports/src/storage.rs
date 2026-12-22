@@ -107,6 +107,14 @@ pub trait ResourceWritePort: Send {
         kind: &str,
         filter: ResourceFilter<'_>,
     ) -> DomainResult<Vec<StoredResource>>;
+    /// Live actors in this exact scope that may have this external ID, in ID
+    /// order. The caller must compare the complete identity of each candidate.
+    async fn actors_by_external_id(
+        &mut self,
+        org: PublicId,
+        project: PublicId,
+        external_id: &str,
+    ) -> DomainResult<Vec<StoredResource>>;
     /// Under the agent lock, return live unfinished calls from every
     /// turn and completed calls from this turn, in ID order. Staged
     /// updates are visible. A missing state is conservatively unfinished.
@@ -576,6 +584,26 @@ pub trait ResourceStorePort: Send + Sync {
         parent_id: Option<&str>,
         include_deleted: bool,
     ) -> DomainResult<Vec<StoredResource>>;
+    /// Live usage records of one organization created at or after an inclusive
+    /// bound, oldest first. Without a bound this is the entire history.
+    async fn usage_since(
+        &self,
+        org: PublicId,
+        since: Option<DateTime<Utc>>,
+    ) -> DomainResult<Vec<StoredResource>>;
+    /// Remove finished execution grants last changed before the cutoff, each
+    /// together with its receipt. Keep running grants and any grant whose tool
+    /// call could still claim it. Visit the oldest `limit` eligible grants and
+    /// return the number of removed rows.
+    async fn purge_execution_handoffs(
+        &self,
+        cutoff: DateTime<Utc>,
+        limit: u32,
+    ) -> DomainResult<u64>;
+    /// Remove up to `limit` daemon report receipts older than the cutoff whose
+    /// process has ended or no longer exists. Receipts of a process that still
+    /// admits reports are its only replay protection and must remain.
+    async fn purge_process_reports(&self, cutoff: DateTime<Utc>, limit: u32) -> DomainResult<u64>;
     async fn soft_delete(&self, kind: &str, id: &str) -> DomainResult<bool>;
     /// Soft-delete only the exact live record that maintenance inspected.
     async fn soft_delete_if_unchanged(
@@ -652,6 +680,12 @@ pub trait AgentEventStorePort: Send + Sync {
         turn_id: Option<PublicId>,
         window: EventWindow,
     ) -> DomainResult<EventPage>;
+
+    /// The newest context checkpoint of this agent, without reading the log.
+    async fn latest_context_checkpoint(
+        &self,
+        agent_id: PublicId,
+    ) -> DomainResult<Option<AgentEvent>>;
 
     /// Model turns are identified by their opening input. Standalone control
     /// records remain available through page_events.
@@ -773,8 +807,9 @@ pub trait MemoryFileStorePort: Send + Sync {
         expected_digest: Option<&str>,
         now: DateTime<Utc>,
     ) -> DomainResult<()>;
-    /// Maintenance for old tombstones. Must never purge a live store.
-    async fn purge_store(&self, store_id: PublicId) -> DomainResult<usize>;
+    /// Remove files left behind by stores deleted in older releases, in one
+    /// statement. Must never purge a live store. Return the number of files.
+    async fn purge_deleted_stores(&self) -> DomainResult<u64>;
 }
 
 /// Segregated Tamper-Evident Audit Ledger port (append-only SHA3-256 hash chain + PQC checkpoints).

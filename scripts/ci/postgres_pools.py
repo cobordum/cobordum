@@ -26,6 +26,7 @@ REQUIRED = frozenset({
     "integrations::durable_webhook::postgres_event_and_delivery_visible_across_independent_pools",
     "memory::memory_transactions_across_independent_pools",
     "storage_consistency::cron_contracts::cron_transactions_across_independent_pools",
+    "storage_sql::tests::postgres_scoped_reads_use_their_indexes_across_pools",
 })
 
 

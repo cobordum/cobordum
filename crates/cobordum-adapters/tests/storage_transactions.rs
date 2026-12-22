@@ -11,7 +11,8 @@ use cobordum_domain::events::{AgentEvent, AgentEventKind, AgentEventPayload};
 use cobordum_domain::execution::AgentInputKind;
 use cobordum_domain::public_id::{IdKind, PublicId};
 use cobordum_ports::storage::{
-    AgentEventStorePort, AuditLogPort, ResourceStorePort, RuntimeLeaseStatus, StoredResource,
+    AgentEventStorePort, AuditLogPort, ResourceFilter, ResourceStorePort, RuntimeLeaseStatus,
+    StoredResource,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -20,8 +21,12 @@ use uuid::Uuid;
 mod budgets;
 #[path = "storage_transactions/legacy_payload.rs"]
 mod legacy_payload;
+#[path = "storage_transactions/lookups.rs"]
+mod lookups;
 #[path = "storage_transactions/memory.rs"]
 mod memory;
+#[path = "storage_transactions/retention.rs"]
+mod retention;
 #[path = "storage_transactions/timeline.rs"]
 mod timeline;
 
@@ -169,6 +174,13 @@ async fn storage_contracts(url: &str) {
     pending_inputs(&a, &b).await;
     retained_inputs(&a, &b).await;
     continuation_controls(&a, &b).await;
+    lookups::scoped_lists(&a, &b).await;
+    lookups::usage_window(&a, &b).await;
+    lookups::actor_identities(&a, &b).await;
+    lookups::latest_checkpoint(&a, &b).await;
+    lookups::unstorable_text(&a).await;
+    retention::execution_handoffs(&a, &b).await;
+    retention::process_reports(&a, &b).await;
     timeline::migration(&a, &b, url).await;
 }
 

@@ -307,10 +307,20 @@ impl MemoryFileStorePort for UnifiedSqlStore {
         tx.commit().await
     }
 
-    async fn purge_store(&self, store_id: PublicId) -> DomainResult<usize> {
-        let mut tx = WriteTx::begin(&self.backend).await?;
-        let count = tx.purge_deleted(&store_id.encode()).await?;
-        tx.commit().await?;
-        Ok(count)
+    async fn purge_deleted_stores(&self) -> DomainResult<u64> {
+        const PURGE: &str = "DELETE FROM memory_files WHERE store_id IN (
+            SELECT id FROM resources WHERE kind='memory_store' AND deleted_at IS NOT NULL)";
+        Ok(match &self.backend {
+            SqlBackend::Sqlite(p) => sqlx::query(PURGE)
+                .execute(p)
+                .await
+                .map_err(db_error)?
+                .rows_affected(),
+            SqlBackend::Postgres(p) => sqlx::query(PURGE)
+                .execute(p)
+                .await
+                .map_err(db_error)?
+                .rows_affected(),
+        })
     }
 }

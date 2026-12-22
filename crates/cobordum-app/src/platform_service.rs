@@ -51,7 +51,7 @@ use crate::auth_org_service::{
 };
 use crate::context::AppDeps;
 use crate::secret_skill_memory_service::{
-    KIND_MEMORY_STORE, KIND_SECRET, KIND_SECRET_GRANT, KIND_SKILL_GRANT, SecretSkillMemoryService,
+    KIND_SECRET, KIND_SECRET_GRANT, KIND_SKILL_GRANT, SecretSkillMemoryService,
 };
 use chrono::{DateTime, Utc};
 use cobordum_domain::agent_config::ConfigSourceFormat;
@@ -638,7 +638,7 @@ impl PlatformService {
         let cleaned_integration_states = self.maint_cleanup_integration_states(now).await?;
         let (cleaned_completed_inbox, cleaned_deleted_inbox) =
             self.maint_cleanup_inbox(now).await?;
-        let purged_memory_files = self.maint_cleanup_memory_files().await?;
+        let purged_memory_files = self.deps.memory_files.purge_deleted_stores().await?;
         let provisioned_machines = self.maint_provision_pool_machines().await?;
         self.maint_reclaim_interrupted_allocations(now).await?;
         let cleaned_pool_machines = self.maint_remove_pool_machines("deleting", now).await?;
@@ -1112,22 +1112,5 @@ impl PlatformService {
             }
         }
         Ok(recovered)
-    }
-
-    async fn maint_cleanup_memory_files(&self) -> DomainResult<usize> {
-        let rows = self
-            .deps
-            .resources
-            .list(KIND_MEMORY_STORE, None, None, None, true)
-            .await?;
-        let mut purged_total = 0usize;
-        for rec in rows {
-            if rec.deleted_at.is_some()
-                && let Ok(store_id) = PublicId::parse(IdKind::MemoryStore, &rec.id)
-            {
-                purged_total += self.deps.memory_files.purge_store(store_id).await?;
-            }
-        }
-        Ok(purged_total)
     }
 }
