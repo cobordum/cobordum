@@ -284,6 +284,56 @@ async fn an_unusable_completed_response_reports_its_usage() {
             "{fmt:?} {stream}"
         );
     }
+    let tail = json!({"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}});
+    let ollama = json!({"message":{"content":"hi"},"done":true,"done_reason":"new_reason",
+        "prompt_eval_count":7,"eval_count":3})
+    .to_string();
+    for (fmt, stream, wire) in [
+        (
+            Chat,
+            false,
+            chat(json!({"finish_reason":"eos","message":{"content":"hi"}})).to_string(),
+        ),
+        (
+            Chat,
+            true,
+            sse(&[
+                json!({"choices":[{"finish_reason":"eos","delta":{"content":"hi"}}]}),
+                tail,
+            ]) + "data: [DONE]\n\n",
+        ),
+        (
+            Responses,
+            false,
+            json!({"status":"completed","usage":tokens}).to_string(),
+        ),
+        (
+            Messages,
+            false,
+            json!({"stop_reason":"new_reason","content":[],"usage":tokens}).to_string(),
+        ),
+        (
+            Messages,
+            true,
+            sse(&[
+                json!({"type":"message_start","message":{"usage":{"input_tokens":7}}}),
+                json!({"type":"message_delta","delta":{"stop_reason":"new_reason"},
+                    "usage":{"output_tokens":3}}),
+                json!({"type":"message_stop"}),
+            ]),
+        ),
+        (Ollama, false, ollama.clone()),
+        (Ollama, true, ollama),
+    ] {
+        let error = invoke(fmt, stream, wire).await.unwrap_err();
+        let usage = error.billed_usage.expect("reported usage");
+        let total = (usage.input_tokens_total, usage.output_tokens_total);
+        assert_eq!(total, (7, 3), "{fmt:?} {stream}");
+    }
+    let full = json!({"stop_reason":"model_context_window_exceeded",
+        "content":[{"type":"text","text":"partial"}],"usage":tokens});
+    let cut = invoke(Messages, false, full.to_string()).await.unwrap();
+    assert_eq!(cut.stop_reason, ModelOutputStopReason::MaxTokens);
     let failed = invoke(Chat, false, "{}").await.unwrap_err();
     assert!(failed.billed_usage.is_none());
 }

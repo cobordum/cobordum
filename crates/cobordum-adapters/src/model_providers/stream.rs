@@ -1,7 +1,7 @@
 //! Byte-bounded NDJSON and SSE decoders. Only protocol terminal events end
 //! a successful stream, a transport EOF cannot complete an outstanding call.
 use super::protocol::{
-    Draft, PendingCall, billed, calls_in, chat_choice, chat_reason, messages_reason,
+    Draft, PendingCall, billed, calls_in, chat_choice, chat_reason, messages_reason, ollama_usage,
     reject_provider_error, responses_snapshot, responses_usage, string, upstream,
 };
 use super::*;
@@ -134,7 +134,8 @@ pub(super) async fn parse_ollama_ndjson_stream(
             saw_message = true;
         }
         if chunk["done"] == true {
-            stop = Some(draft.ollama_stop(&chunk)?);
+            let reason = draft.ollama_stop(&chunk);
+            stop = Some(reason.map_err(|e| billed(e, ollama_usage(&chunk)))?);
             return Ok(false);
         }
         Ok(true)
@@ -167,7 +168,8 @@ pub(super) async fn parse_openai_chat_sse_stream(
             return Err(upstream("chat choice after finish_reason"));
         }
         if !choice["finish_reason"].is_null() {
-            reason = Some(chat_reason(choice["finish_reason"].as_str())?);
+            // The usage follows, even if the reason is unsupported.
+            reason = Some(chat_reason(choice["finish_reason"].as_str()));
         }
         let delta = &choice["delta"];
         draft.chat_content(delta);
@@ -193,10 +195,11 @@ pub(super) async fn parse_openai_chat_sse_stream(
         Ok(true)
     })
     .await?;
-    draft.finish(
-        req,
-        reason.ok_or_else(|| upstream("chat stream missing finish_reason"))?,
-    )
+    let usage = draft.usage.clone();
+    reason
+        .unwrap_or_else(|| Err(upstream("chat stream missing finish_reason")))
+        .and_then(|reason| draft.finish(req, reason))
+        .map_err(|e| billed(e, usage))
 }
 
 pub(super) async fn parse_anthropic_sse_stream(
@@ -275,7 +278,7 @@ pub(super) async fn parse_anthropic_sse_stream(
                     if reason.is_some() {
                         return Err(upstream("duplicate messages stop_reason"));
                     }
-                    reason = Some(messages_reason(event["delta"]["stop_reason"].as_str())?);
+                    reason = Some(messages_reason(event["delta"]["stop_reason"].as_str()));
                 }
                 apply_messages_usage(&mut draft.usage, &event["usage"]);
             }
@@ -285,14 +288,20 @@ pub(super) async fn parse_anthropic_sse_stream(
         Ok(true)
     })
     .await?;
-    let reason = reason.ok_or_else(|| upstream("messages stream missing stop_reason"))?;
+    let usage = draft.usage.clone();
+    let reason = reason
+        .unwrap_or_else(|| Err(upstream("messages stream missing stop_reason")))
+        .map_err(|e| billed(e, usage.clone()))?;
     if !active.is_empty()
         && matches!(
             reason,
             ModelOutputStopReason::ToolUse | ModelOutputStopReason::EndTurn
         )
     {
-        return Err(upstream("messages stream contains unclosed content blocks"));
+        return Err(billed(
+            upstream("messages stream contains unclosed content blocks"),
+            usage,
+        ));
     }
     draft.finish(req, reason)
 }
