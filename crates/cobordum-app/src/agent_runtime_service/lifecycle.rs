@@ -35,9 +35,9 @@ pub struct LiveConfigResult {
 }
 
 pub(super) struct Termination {
-    machine: PublicId,
-    runtime: PublicId,
-    process: PublicId,
+    pub(super) machine: PublicId,
+    pub(super) runtime: PublicId,
+    pub(super) process: PublicId,
 }
 
 pub(super) async fn terminations(

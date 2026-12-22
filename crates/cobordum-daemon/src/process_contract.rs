@@ -538,19 +538,7 @@ async fn unclaimed_relay_is_withdrawn_sealed_and_never_reaches_a_replacement() {
     let runtime = register(&cfg).await;
     let resources = &api.app.deps.resources;
     // Connected according to the database, but its socket owner is stuck.
-    let row = resources
-        .get("daemon_runtime", &runtime.encode())
-        .await
-        .unwrap()
-        .unwrap();
-    let mut connected = row.clone();
-    connected.payload["socket_connected"] = json!(true);
-    assert!(
-        resources
-            .compare_and_write(vec![(Some(row), connected)])
-            .await
-            .unwrap()
-    );
+    connect(&api, runtime).await;
     let observe = async {
         loop {
             let rows = resources
@@ -594,6 +582,96 @@ async fn unclaimed_relay_is_withdrawn_sealed_and_never_reaches_a_replacement() {
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+/// The stop of a cancellation can reach the daemon before the command it stops.
+#[tokio::test]
+async fn a_command_offered_after_its_cancellation_is_stopped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (api, worker, cfg) = worker_beside_api(tmp.path()).await;
+    let runtime = register(&cfg).await;
+    let resources = &api.app.deps.resources;
+    connect(&api, runtime).await;
+    *worker.script.0.lock().await = Some(ModelToolCallRequest {
+        provider_call_id: "late".into(),
+        name: "run_command".into(),
+        arguments: json!({"command": "true", "cwd": tmp.path(), "wait_ms": 0}),
+    });
+    let text = "run".to_owned();
+    let turn = worker.app.agent_runtime.send_input(
+        &worker.ctx,
+        worker.agent.org_id,
+        worker.agent.project_id,
+        worker.agent.id,
+        vec![ContentBlock::Text {
+            text,
+            metadata: None,
+        }],
+        AgentInputDeliveryMode::Queued,
+        None,
+        true,
+    );
+    let claim = async || {
+        loop {
+            let message = api
+                .app
+                .agent_runtime
+                .claim_daemon_message(api.machine, runtime)
+                .await
+                .unwrap();
+            if let Some(message) = message {
+                return message;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let daemon = async {
+        let calls = async || {
+            resources
+                .list(KIND_TOOL_CALL, None, None, None, false)
+                .await
+                .unwrap()
+        };
+        while resources
+            .list(KIND_DAEMON_DISPATCH, None, None, None, false)
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut call = calls().await.remove(0);
+        call.state = Some("canceled".into());
+        resources.upsert(call).await.unwrap();
+        let DaemonWsMessage::ProcessOffer { process_id, .. } = claim().await else {
+            panic!("expected the offer");
+        };
+        let stop = claim().await;
+        assert!(
+            matches!(stop, DaemonWsMessage::ProcessTerminate { process_id: id } if id == process_id)
+        );
+    };
+    let both = async { tokio::join!(turn, daemon) };
+    let _ = tokio::time::timeout(Duration::from_secs(30), both)
+        .await
+        .unwrap();
+}
+
+async fn connect(f: &Fixture, runtime: PublicId) {
+    let resources = &f.app.deps.resources;
+    let row = resources
+        .get("daemon_runtime", &runtime.encode())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut connected = row.clone();
+    connected.payload["socket_connected"] = json!(true);
+    assert!(
+        resources
+            .compare_and_write(vec![(Some(row), connected)])
+            .await
+            .unwrap()
     );
 }
 

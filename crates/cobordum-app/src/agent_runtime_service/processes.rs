@@ -382,6 +382,23 @@ impl AgentRuntimeService {
                     .await?;
                 return Err(err);
             }
+            // A cancellation after the commit can send its stop before the
+            // offer. The daemon ignored that one, so send another.
+            let running = self
+                .deps
+                .resources
+                .get(KIND_TOOL_CALL, &tc.id.encode())
+                .await?
+                .is_some_and(|row| row.state.as_deref() == Some("running"));
+            if !running {
+                self.stop_processes(vec![super::lifecycle::Termination {
+                    machine: machine.id,
+                    runtime,
+                    process: process_id,
+                }])
+                .await;
+                return Err(DomainError::conflict("tool call canceled"));
+            }
             let deadline = Instant::now() + Duration::from_millis(wait_ms.unwrap_or(1_000));
             // Only this wait stops on cancellation. The daemon owns the
             // process, and the cancel request terminates it separately.
