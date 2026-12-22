@@ -567,11 +567,14 @@ impl UnifiedSqlStore {
                     // Even for an existing index, IF NOT EXISTS locks out all
                     // writers of the table. A starting replica could then
                     // deadlock with a running turn.
-                    let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-                        .bind(created_object(sql)?)
-                        .fetch_one(&mut **t)
-                        .await
-                        .map_err(db_error)?;
+                    let exists: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_class WHERE relname = $1
+                            AND relnamespace = current_schema()::regnamespace)",
+                    )
+                    .bind(created_object(sql)?)
+                    .fetch_one(&mut **t)
+                    .await
+                    .map_err(db_error)?;
                     if !exists {
                         sqlx::query(sql).execute(&mut **t).await.map_err(db_error)?;
                     }
@@ -2177,9 +2180,26 @@ mod tests {
         .expect("start waits for a writer")
         .unwrap();
         writer.rollback().await.unwrap();
-        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        // Tables of another schema in the search path belong to someone else.
+        let second = format!("{schema}_second");
+        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {second}")))
             .execute(&admin)
             .await
             .unwrap();
+        let mut url = url::Url::parse(&base).unwrap();
+        url.query_pairs_mut()
+            .append_pair("options[search_path]", &format!("{second},{schema}"));
+        let store = UnifiedSqlStore::connect(url.as_str()).await.unwrap();
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM resources")
+            .fetch_one(store.pg_pool().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+        sqlx::query(AssertSqlSafe(format!(
+            "DROP SCHEMA {second}, {schema} CASCADE"
+        )))
+        .execute(&admin)
+        .await
+        .unwrap();
     }
 }
