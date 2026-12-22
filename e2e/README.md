@@ -34,3 +34,5 @@ The third-party services run in a separate namespace. An [explicit egress policy
 In Compose, all containers share one private network without published ports. Each run uses its own Compose project and removes its containers and volumes afterwards. The nested Engine needs a privileged container, so use a Docker host that you trust with that. The credentials in this directory are public fixtures. Never reuse them.
 
 The model is a scripted mock in the test driver. Use `make e2e-ollama` to test against a real model.
+
+On GitHub, the optional `e2e.yml` workflow runs both. Start it by hand, or add the `e2e` label to a pull request. It never blocks the CI gate.

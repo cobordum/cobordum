@@ -218,9 +218,10 @@ flowchart LR
 - **`verify`** (calls `_reusable-verify.yml` with `artifact-prefix: pr-evidence`): runs `evidence-selftest`, `rust-quality`, `formal-proofs`, `infra-contracts`, `postgres-integration` (against digest-pinned `postgres:17-alpine`), and `security`.
 - **`binary-smoke-pr`**: 3-OS native matrix (`x86_64-unknown-linux-gnu` on `ubuntu-24.04`, `aarch64-apple-darwin` on `macos-15`, `x86_64-pc-windows-msvc` on `windows-2025`), running `cargo clippy -D warnings`, `cargo test`, building `cobordum` + `cobordum-daemon`, and running `collect_binary_smoke.py`.
 - **`docker-smoke-pr`**: builds `cobordum:pr-smoke` (`linux/amd64`, **`push: false`**), scans with Trivy (`vuln,secret`), and runs `collect_container_evidence.py` (distroless no-shell, non-root UID `65532`, Postgres 17 E2E, metrics port isolation `404` on `:8000`, fail-closed `audit-verify`, graceful `SIGTERM` exit `0`).
-- **`e2e`**: runs the [end-to-end suite](../../e2e/README.md) against Rauthy, OpenObserve, Forgejo and a Docker Engine, first on Docker Compose and then with the shipped manifests on kind. It produces no evidence file, but the gate requires the job to succeed.
 - **`CI Evidence Gate` (`ci-gate`)**: downloads all `pr-evidence-suite-*` JSONs, aggregates `evidence-manifest.json` (`--mode pr`) via `collect_evidence.py`, renders `SUMMARY.md`, uploads the 30-day bundle, and fails closed via `verify_evidence.py` + verifying every upstream job succeeded.
 - **`pr-evidence-comment`**: same-repo PRs only (`head.repo.full_name == github.repository`); creates or updates a sticky PR comment anchored by `<!-- cobordum-ci-evidence -->`.
+
+The optional `.github/workflows/e2e.yml` runs the [end-to-end suite](../../e2e/README.md) against Rauthy, OpenObserve, Forgejo and a Docker Engine, first on Docker Compose and then with the shipped manifests on kind. It is slow, so it runs only when started by hand or when a pull request has the `e2e` label. The CI gate does not depend on it.
 
 #### 2. Continuous Delivery & Releases (`.github/workflows/cd-release.yml`)
 - **Triggers**: pushes to `main` (rolling pre-release tag **`edge`**, version `<cargo_ver>-edge.<short_sha>`) and semver tags **`vX.Y.Z[-prerelease]`** (immutable release; `preflight` fails closed if tag version does not match `Cargo.toml` `[workspace.package].version`).
