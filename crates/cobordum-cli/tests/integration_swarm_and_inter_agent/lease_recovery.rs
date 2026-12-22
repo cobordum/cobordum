@@ -157,3 +157,49 @@ async fn failed_lease_release_keeps_the_committed_turn_result() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn synchronous_send_to_a_busy_agent_is_queued_without_an_error() {
+    let app = scripted_app(|_| text_resp("done")).await;
+    let (ctx, _, org, project) = setup_user_org_project(&app).await;
+    let (agent, _) = launch(&app, &ctx, org, project, "", None).await;
+    // The owner already consumed its input, so ours is at the queue head.
+    let lease = app
+        .deps
+        .events
+        .try_acquire_runtime_lock(agent.id, "other", 90)
+        .await
+        .unwrap()
+        .unwrap();
+    let (input, summary) = app
+        .agent_runtime
+        .send_input(
+            &ctx,
+            org,
+            project,
+            agent.id,
+            new_msg("follow-up"),
+            AgentInputDeliveryMode::Queued,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(summary.is_none());
+    assert_eq!(input.state, AgentInputState::Received);
+    let queued = inputs(&app, "received").await;
+    assert_eq!(queued.iter().map(|i| i.id).collect::<Vec<_>>(), [input.id]);
+    // Worker entry points still report the conflict.
+    let error = app
+        .agent_runtime
+        .run_agent_turn(agent.id, input)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    app.deps
+        .events
+        .release_runtime_lock(agent.id, lease)
+        .await
+        .unwrap();
+    assert_eq!(run_next(&app, agent.id).await.final_response, "done");
+}

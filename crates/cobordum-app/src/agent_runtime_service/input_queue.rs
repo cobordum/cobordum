@@ -149,7 +149,7 @@ impl AgentRuntimeService {
             ));
         }
         let input_lock = self.get_input_lock(agent_id).await;
-        let (input, inserted, paused) = {
+        let (mut input, inserted, paused) = {
             let _guard = input_lock.lock().await;
             let agent = self.get_agent_internal(agent_id).await?;
             let input = self.content_input(
@@ -184,7 +184,20 @@ impl AgentRuntimeService {
             if execute_synchronously {
                 if let Some(head) = self.next_runnable_input(agent_id).await? {
                     if head.id == input.id {
-                        summary = Some(self.run_inline_turn(agent_id, input.clone()).await?);
+                        summary = self.try_inline_turn(agent_id, input.clone()).await?;
+                        if summary.is_none() {
+                            // The message is saved and runs after the current
+                            // turn. An error would make the client send it twice.
+                            self.dispatch_async(input.clone()).await;
+                            if let Some(row) = self
+                                .deps
+                                .resources
+                                .get(KIND_AGENT_INPUT, &input.id.encode())
+                                .await?
+                            {
+                                input = configuration::decode(&row)?;
+                            }
+                        }
                     } else {
                         self.dispatch_async(head).await;
                     }

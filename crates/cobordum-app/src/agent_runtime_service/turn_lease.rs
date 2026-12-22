@@ -77,18 +77,21 @@ where
 }
 
 impl TurnLease {
+    /// Returns `None` while another worker owns the agent.
     async fn acquire(
         service: &AgentRuntimeService,
         agent_id: PublicId,
         worker_id: &str,
-    ) -> DomainResult<(Self, watch::Receiver<bool>)> {
+    ) -> DomainResult<Option<(Self, watch::Receiver<bool>)>> {
         let acquired = tokio::time::Instant::now();
-        let lock_id = service
+        let Some(lock_id) = service
             .deps
             .events
             .try_acquire_runtime_lock(agent_id, worker_id, DEFAULT_LEASE_DURATION_SECONDS)
             .await?
-            .ok_or_else(|| DomainError::conflict("agent is currently locked by another worker"))?;
+        else {
+            return Ok(None);
+        };
         let lease = Self {
             service: service.clone(),
             agent_id,
@@ -102,7 +105,7 @@ impl TurnLease {
             .lock()
             .await
             .insert(agent_id, Cancellation { lock_id, tx });
-        Ok((lease, rx))
+        Ok(Some((lease, rx)))
     }
 
     async fn renew_until_lost(&self) -> DomainError {
@@ -150,6 +153,10 @@ impl Drop for TurnLease {
             });
         }
     }
+}
+
+fn busy() -> DomainError {
+    DomainError::conflict("agent is currently locked by another worker")
 }
 
 impl AgentRuntimeService {
@@ -244,7 +251,11 @@ impl AgentRuntimeService {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = DomainResult<TurnRunSummary>> + Send + '_>,
     > {
-        Box::pin(self.execute_turn(agent_id, opening_input, true, None))
+        Box::pin(async move {
+            self.execute_turn(agent_id, opening_input, true, None)
+                .await?
+                .ok_or_else(busy)
+        })
     }
 
     /// Finish an admitted turn during shutdown, leaving the next queue
@@ -257,7 +268,8 @@ impl AgentRuntimeService {
         shutdown: &watch::Receiver<bool>,
     ) -> DomainResult<TurnRunSummary> {
         self.execute_turn(agent_id, input, true, Some(shutdown))
-            .await
+            .await?
+            .ok_or_else(busy)
     }
 
     pub(crate) async fn run_inline_turn(
@@ -265,6 +277,18 @@ impl AgentRuntimeService {
         agent_id: PublicId,
         input: AgentInputRecord,
     ) -> DomainResult<TurnRunSummary> {
+        self.try_inline_turn(agent_id, input)
+            .await?
+            .ok_or_else(busy)
+    }
+
+    /// Returns `None` if another worker owns the agent. Nothing was consumed
+    /// and the stored input remains queued behind that worker's turn.
+    pub(super) async fn try_inline_turn(
+        &self,
+        agent_id: PublicId,
+        input: AgentInputRecord,
+    ) -> DomainResult<Option<TurnRunSummary>> {
         // A synchronous API request may execute its own input, but queued
         // follow-up work remains the responsibility of the worker role.
         self.execute_turn(agent_id, input, !self.deps.config.queue_only_async, None)
@@ -277,7 +301,7 @@ impl AgentRuntimeService {
         opening_input: AgentInputRecord,
         drain: bool,
         shutdown: Option<&watch::Receiver<bool>>,
-    ) -> DomainResult<TurnRunSummary> {
+    ) -> DomainResult<Option<TurnRunSummary>> {
         let worker_id = format!("worker-{}", self.deps.ids.next_uuid());
         let mut next = opening_input;
         let mut first_result = None;
@@ -288,12 +312,14 @@ impl AgentRuntimeService {
         loop {
             if shutdown.is_some_and(|stop| *stop.borrow()) {
                 return first_result
-                    .unwrap_or_else(|| Err(DomainError::conflict("worker is stopping")));
+                    .unwrap_or_else(|| Err(DomainError::conflict("worker is stopping")))
+                    .map(Some);
             }
             let (lease, mut cancel) = match TurnLease::acquire(self, agent_id, &worker_id).await {
-                Ok(lease) => lease,
-                Err(_) if first_result.is_some() => break,
-                Err(error) => return Err(error),
+                Ok(Some(lease)) => lease,
+                Ok(None) if first_result.is_none() => return Ok(None),
+                Err(error) if first_result.is_none() => return Err(error),
+                _ => break,
             };
             let current = next.id;
             let result = tokio::select! {
@@ -326,7 +352,9 @@ impl AgentRuntimeService {
             }
             next = input;
         }
-        first_result.unwrap_or_else(|| Err(DomainError::internal("opening execution was skipped")))
+        first_result
+            .unwrap_or_else(|| Err(DomainError::internal("opening execution was skipped")))
+            .map(Some)
     }
 
     async fn run_agent_turn_locked(
@@ -368,7 +396,9 @@ impl AgentRuntimeService {
         F: Future<Output = DomainResult<(AgentRecord, AgentInputRecord)>> + Send,
     {
         let owner = format!("inline-{}", self.deps.ids.next_uuid());
-        let (lease, mut cancel) = TurnLease::acquire(self, agent_id, &owner).await?;
+        let (lease, mut cancel) = TurnLease::acquire(self, agent_id, &owner)
+            .await?
+            .ok_or_else(busy)?;
         let result = tokio::select! {
             biased;
             error = lease.renew_until_lost() => return Err(error),

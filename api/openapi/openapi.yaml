@@ -18581,7 +18581,7 @@ components:
         sync:
           type: boolean
           default: false
-          description: Return a turn summary if this submission can run immediately.
+          description: Return a turn summary if this submission can run immediately. If the agent is busy, the saved input stays queued and the response has no summary.
         content_blocks:
           type: array
           minItems: 1
