@@ -265,6 +265,9 @@ pub struct AgentRuntimeService {
     spawn_locks: Arc<Mutex<BTreeMap<PublicId, Weak<Mutex<()>>>>>,
     /// Per-agent weak async locks serializing input backlog checks, enqueues, and cancellations.
     input_locks: Arc<Mutex<BTreeMap<PublicId, Weak<Mutex<()>>>>>,
+    /// Work that must finish without its caller holds a receiver. Shutdown
+    /// waits for the last one to drop.
+    detached: Arc<watch::Sender<()>>,
     /// Optional real-time WebSocket daemon dispatch hub (attached by HTTP/CLI runtime when active).
     daemon_dispatch: Arc<tokio::sync::RwLock<Option<Arc<dyn DaemonDispatchPort>>>>,
 }
@@ -290,6 +293,7 @@ impl AgentRuntimeService {
             cancel_signals: Arc::new(Mutex::new(BTreeMap::new())),
             spawn_locks: Arc::new(Mutex::new(BTreeMap::new())),
             input_locks: Arc::new(Mutex::new(BTreeMap::new())),
+            detached: Arc::new(watch::channel(()).0),
             daemon_dispatch: Arc::new(tokio::sync::RwLock::new(None)),
         }
     }
@@ -297,6 +301,12 @@ impl AgentRuntimeService {
     pub async fn attach_daemon_dispatch(&self, dispatch: Arc<dyn DaemonDispatchPort>) {
         let mut guard = self.daemon_dispatch.write().await;
         *guard = Some(dispatch);
+    }
+
+    /// Finish work accepted from callers that may have disconnected. Stop
+    /// accepting requests first and bound the wait.
+    pub async fn wait_for_detached(&self) {
+        self.detached.closed().await;
     }
 
     async fn get_daemon_dispatch(&self) -> Option<Arc<dyn DaemonDispatchPort>> {

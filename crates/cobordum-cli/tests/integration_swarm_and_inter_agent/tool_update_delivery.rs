@@ -6,7 +6,7 @@ use cobordum_domain::webhook::{WebhookEventType, WebhookScopeType};
 use cobordum_ports::event_bus::{EventBusPort, WorkerControlSignal};
 use cobordum_ports::storage::StoredResource;
 use futures::stream::BoxStream;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const JOB: &str = "webhook_delivery";
@@ -14,6 +14,7 @@ const JOB: &str = "webhook_delivery";
 struct Interrupt {
     at: ToolCallState,
     seen: mpsc::UnboundedSender<ToolCallUpdateEvent>,
+    resume: Arc<Notify>,
 }
 
 #[async_trait]
@@ -23,7 +24,7 @@ impl EventBusPort for Interrupt {
             && update.state == self.at
         {
             self.seen.send(update).unwrap();
-            std::future::pending::<()>().await;
+            self.resume.notified().await;
         }
         Ok(())
     }
@@ -59,7 +60,8 @@ async fn interrupted_publisher_leaves_one_job_for_each_tool_transition() {
             |_| async { Ok(tool_call_resp("ticket", "lookup_ticket", json!({"id":7}))) },
             |deps| {
                 deps.config.queue_only_async = true;
-                deps.event_bus = Arc::new(Interrupt { at, seen });
+                let resume = Arc::default();
+                deps.event_bus = Arc::new(Interrupt { at, seen, resume });
             },
         )
         .await;
@@ -160,4 +162,56 @@ async fn interrupted_publisher_leaves_one_job_for_each_tool_transition() {
         let body: serde_json::Value = sent[0].body_json().unwrap();
         assert_eq!(body["state"], at.as_str());
     }
+}
+
+#[tokio::test]
+async fn approved_tool_finishes_after_its_caller_disconnects() {
+    let (seen, mut updates) = mpsc::unbounded_channel();
+    let resume = Arc::new(Notify::new());
+    let bus = Interrupt {
+        at: ToolCallState::Running,
+        seen,
+        resume: resume.clone(),
+    };
+    let app = build_app_with_async_mock_configured(
+        SandboxIsolationMode::Direct,
+        |req| async move {
+            Ok(if req.messages.len() == 1 {
+                tool_call_resp("clock", "get_current_time", json!({}))
+            } else {
+                text_resp("done")
+            })
+        },
+        |deps| {
+            deps.config.queue_only_async = true;
+            deps.event_bus = Arc::new(bus);
+        },
+    )
+    .await;
+    let (ctx, _, org, project) = setup_user_org_project(&app).await;
+    let (agent, run) = launch(&app, &ctx, org, project, APPROVAL, Some("time")).await;
+    let form = run.unwrap().paused_on_interaction.unwrap();
+    // The answer has committed, but the tool has not started yet.
+    let update = tokio::select! {
+        result = app.agent_runtime.resolve_interaction(
+            &ctx, org, project, agent.id, form, approve(),
+        ) => panic!("not suspended: {result:?}"),
+        update = updates.recv() => update.unwrap(),
+    };
+    let detached = app.agent_runtime.wait_for_detached();
+    tokio::pin!(detached);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut detached)
+            .await
+            .is_err()
+    );
+    resume.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), detached)
+        .await
+        .unwrap();
+    let call = tool(&app, update.tool_call_id).await;
+    assert_eq!(call.state, ToolCallState::Completed);
+    assert_eq!(call.outcome, Some(ToolCallOutcome::Succeeded));
+    assert_eq!(inputs(&app, "received").await.len(), 1);
+    assert_eq!(run_next(&app, agent.id).await.final_response, "done");
 }

@@ -6702,7 +6702,8 @@ paths:
       description: >-
         Answers an open permission prompt or question so the paused agent resumes, and returns the
         resolved interaction. Send one answer per question with zero-based option_indices;
-        permission prompts use 0 for Allow and 1 for Deny.
+        permission prompts use 0 for Allow and 1 for Deny. An approved platform tool finishes even if
+        the client disconnects.
       security:
         - bearerAuth: []
         - browserSessionCookie: []

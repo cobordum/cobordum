@@ -1103,8 +1103,42 @@ impl AgentRuntimeService {
         .await
     }
 
+    /// An accepted answer is durable and may already have started a tool, so
+    /// it must outlive an HTTP client, webhook sender or MCP caller that gives
+    /// up. Connected callers still receive the outcome.
     #[allow(clippy::too_many_arguments)]
     pub async fn resolve_interaction_as(
+        &self,
+        ctx: &AuthContext,
+        org_id: PublicId,
+        project_id: PublicId,
+        agent_id: PublicId,
+        interaction_id: PublicId,
+        resolution: InteractionResolution,
+        external: Option<ExternalActorParams>,
+    ) -> DomainResult<AgentInteraction> {
+        let (service, ctx) = (self.clone(), ctx.clone());
+        let ticket = self.detached.subscribe();
+        tokio::spawn(async move {
+            let _ticket = ticket;
+            service
+                .resolve_owned_interaction(
+                    &ctx,
+                    org_id,
+                    project_id,
+                    agent_id,
+                    interaction_id,
+                    resolution,
+                    external,
+                )
+                .await
+        })
+        .await
+        .map_err(|_| DomainError::internal("interaction task stopped unexpectedly"))?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_owned_interaction(
         &self,
         ctx: &AuthContext,
         org_id: PublicId,

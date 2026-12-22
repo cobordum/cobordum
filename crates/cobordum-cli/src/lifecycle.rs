@@ -52,6 +52,7 @@ impl HttpListeners {
         let router = cobordum_http::build_router(app.clone()).layer(axum::Extension(
             cobordum_http::ServerShutdown(stop.subscribe()),
         ));
+        let runtime = app.agent_runtime.clone();
         let metrics_router = cobordum_http::build_metrics_router(app);
         tracing::info!(
             listen_addr = ?self.api.local_addr().ok(),
@@ -69,6 +70,8 @@ impl HttpListeners {
             tokio::try_join!(api, metrics)
                 .map_err(|e| DomainError::internal(format!("HTTP server error: {e}")))?;
             stop.closed().await;
+            // An approved tool can still be running for a client that left.
+            runtime.wait_for_detached().await;
             Ok(())
         };
         tokio::pin!(servers);

@@ -491,3 +491,154 @@ async fn role_metrics_are_off_by_default_and_a_taken_port_is_not_fatal() {
     let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
     assert!(bind_role_metrics(taken.local_addr().ok()).await.is_none());
 }
+
+#[tokio::test]
+async fn http_shutdown_waits_for_an_approved_tool_whose_client_left() {
+    use cobordum_domain::error::ErrorCode;
+    use cobordum_ports::mcp::{McpCallResult, McpClientPort, RemoteMcpTool};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Gate {
+        entered: Notify,
+        release: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl McpClientPort for Gate {
+        async fn discover_tools(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> DomainResult<Vec<RemoteMcpTool>> {
+            Err(DomainError::new(ErrorCode::UpstreamUnavailable, "offline"))
+        }
+        async fn call_tool(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &str,
+            _: serde_json::Value,
+        ) -> DomainResult<McpCallResult> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(McpCallResult {
+                is_error: false,
+                content: vec![json!({"type":"text","text":"found"})],
+            })
+        }
+    }
+
+    let model = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model":"sample","message":{"role":"assistant","content":"","tool_calls":[{
+                "id":"call","function":{"name":"mcp__test__lookup","arguments":{}}
+            }]},
+            "done":true,"done_reason":"stop","prompt_eval_count":10,"eval_count":2
+        })))
+        .expect(1)
+        .mount(&model)
+        .await;
+    let deps = compose("sqlite::memory:", RuntimeRole::Api, "api")
+        .await
+        .deps;
+    let mut deps = Arc::try_unwrap(deps).unwrap();
+    let gate = Arc::new(Gate::default());
+    deps.mcp_client = gate.clone();
+    deps.config.remote_exec_zone_b = false;
+    let app = Application::new(Arc::new(deps));
+    let (ctx, org, project) = bootstrap_local_cli_workspace(&app).await.unwrap();
+    let (_, pat) = app.auth_org.create_pat(&ctx, "approver").await.unwrap();
+    app.platform
+        .create_model_provider_config(
+            &ctx,
+            org,
+            "approval-test",
+            ModelApiFormat::OllamaNative,
+            ModelApiVariant::Default,
+            &model.uri(),
+            "none",
+            None,
+        )
+        .await
+        .unwrap();
+    let config = app
+        .agent_runtime
+        .create_agent_config(
+            &ctx,
+            org,
+            project,
+            "instruction: test\nmodel: {provider_config: approval-test, name: sample}\nmcp: {test: {url: 'http://127.0.0.1:8080', tools: {lookup: {enabled: true, permission: {mode: always_ask}}}}}",
+            ConfigSourceFormat::Yaml,
+        )
+        .await
+        .unwrap();
+    let (agent, summary) = app
+        .agent_runtime
+        .launch_agent(
+            &ctx,
+            org,
+            project,
+            config.id,
+            None,
+            None,
+            Some("lookup".into()),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    let form = summary.unwrap().paused_on_interaction.unwrap();
+    let local = "127.0.0.1:0".parse().unwrap();
+    let listeners = HttpListeners::bind(local, local).await.unwrap();
+    let url = format!(
+        "http://{}/api/v1/orgs/{org}/projects/{project}/agents/{}/interactions/{form}/resolve",
+        listeners.api.local_addr().unwrap(),
+        agent.id
+    );
+    let (stop, mut rx) = watch::channel(false);
+    let mut server =
+        tokio::spawn(listeners.serve(app.clone(), async move { wait_for_shutdown(&mut rx).await }));
+    let request = reqwest::Client::new()
+        .post(url)
+        .bearer_auth(pat)
+        .json(&json!({"answers":[{"option_indices":[0]}]}))
+        .send();
+    tokio::select! {
+        response = request => panic!("approval returned early: {response:?}"),
+        () = gate.entered.notified() => {}
+        () = tokio::time::sleep(Duration::from_secs(5)) => panic!("tool was not started"),
+    }
+    stop.send(true).unwrap();
+    assert!(
+        timeout(Duration::from_millis(300), &mut server)
+            .await
+            .is_err()
+    );
+    gate.release.notify_one();
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let calls = app
+        .deps
+        .resources
+        .list("tool_call", None, None, Some(&agent.id.encode()), false)
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].payload["outcome"], "succeeded");
+    assert_eq!(
+        app.deps
+            .resources
+            .list_by_state(KIND_AGENT_INPUT, "received", 2)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
