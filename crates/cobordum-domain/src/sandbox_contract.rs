@@ -462,13 +462,27 @@ impl ExecutionResultReceipt {
 
 /// Redacts all `exec_only` secrets from execution output before crossing back into the LLM Sandbox.
 pub fn redact_exec_secrets(text: &str, secrets: &[String]) -> (String, usize) {
+    // Tool results are JSON, and a text in them can be JSON again.
+    let escaped = |text: &String| {
+        let quoted = serde_json::Value::from(text.as_str()).to_string();
+        quoted[1..quoted.len() - 1].to_owned()
+    };
+    let mut forms = BTreeSet::new();
+    for secret in secrets.iter().filter(|secret| secret.len() >= 4) {
+        let once = escaped(secret);
+        forms.extend([escaped(&once), once, secret.clone()]);
+    }
+    // One secret can contain another. Removing the short one first would leave
+    // the rest of the long one readable.
+    let mut forms: Vec<_> = forms.into_iter().collect();
+    forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
     let mut output = text.to_owned();
     let mut count = 0usize;
-    for secret in secrets {
-        if secret.len() >= 4 && output.contains(secret.as_str()) {
-            let matches = output.matches(secret.as_str()).count();
+    for form in forms {
+        let matches = output.matches(&form).count();
+        if matches > 0 {
             count += matches;
-            output = output.replace(secret.as_str(), "[REDACTED_EXEC_SECRET]");
+            output = output.replace(&form, "[REDACTED_EXEC_SECRET]");
         }
     }
     (output, count)
@@ -478,6 +492,24 @@ pub fn redact_exec_secrets(text: &str, secrets: &[String]) -> (String, usize) {
 mod tests {
     use super::*;
     use crate::public_id::IdKind;
+
+    #[test]
+    fn redaction_covers_escaped_and_overlapping_secrets() {
+        let odd = "p4ss\"wo\\rd\nend";
+        let inner = serde_json::json!({ "key": odd }).to_string();
+        let result = serde_json::json!([{ "text": odd }, { "text": inner }]).to_string();
+        let (text, count) = redact_exec_secrets(&result, &[odd.to_owned()]);
+        assert_eq!(count, 2);
+        assert!(!text.contains("p4ss") && !text.contains("end"), "{text}");
+        assert!(serde_json::from_str::<serde_json::Value>(&text).is_ok());
+
+        let secrets = ["admin".to_owned(), "admin-S3cret!".to_owned()];
+        let (text, _) = redact_exec_secrets("pw=admin-S3cret! user=admin", &secrets);
+        assert_eq!(
+            text,
+            "pw=[REDACTED_EXEC_SECRET] user=[REDACTED_EXEC_SECRET]"
+        );
+    }
 
     fn sample_contract(agent_id: PublicId) -> SandboxContract {
         SandboxContract {
