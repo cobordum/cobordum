@@ -77,7 +77,7 @@ When `--url` (or `COBORDUM_URL`) is omitted, `cobordum run`, `cobordum swarm run
 | `COBORDUM_LLM_PROVIDER_KEYS_JSON` | Zone A optional | Static JSON map (`secret_id -> value` or key/value object) exposing only LLM provider keys to Zone A (`llm-worker`). |
 | `COBORDUM_LLM_SECRET_ENCRYPTION_KEYS` / `_ACTIVE_KEY_ID` | Zone A optional | Dedicated KEK ring for Zone A (`llm-worker`) scoped strictly to generic LLM provider secrets. |
 | `COBORDUM_SKILL_DOWNLOAD_SIGNING_KEY` | Yes (`dev=0`) | >=32-byte HMAC key (raw or base64) signing skill archive download tokens. |
-| `COBORDUM_ALLOW_LOCAL_HOST_EXEC` | Optional (`0`) | Set `1`/`true` to allow local worker-host `run_command` execution (ignored in Zone A / `audit-verify`). |
+| `COBORDUM_ALLOW_LOCAL_HOST_EXEC` | Optional (`0`) | Set `1`/`true` to allow local worker-host `run_command` execution (ignored in Zone A / `audit-verify`). A background job that still holds the output open 2 seconds after the command exits is stopped. |
 | `COBORDUM_DOCKER_POOLS_ENABLED` | Optional (`0`) | Set `1` to enable the `docker` machine pool provider. |
 | `COBORDUM_ALLOW_SIMULATED_PROVIDERS` | Dev only (`0`) | Requires `COBORDUM_ALLOW_INSECURE_DEV_DEFAULTS=1`; enables `mode: local_simulated` machine pools. |
 | `COBORDUM_PRIVATE_ENDPOINT_CIDRS` | Optional | Comma-separated CIDR allowlist for internal/private endpoints under SSRF protection. |
@@ -120,7 +120,7 @@ Unlike `cobordum`, these top-level `cobordum-daemon` CLI flags are **not** globa
 | 6 | `uninstall` | `--yes` *(required)* | Stops the daemon and removes `config.json`, PID file, IPC socket, and local `skills/` cache. |
 | 7 | `call` | `<TOOL> [INPUT_JSON]` | Sends a programmatic `ToolCallOffer` over the running daemon's local Unix IPC socket (reads optional `COBORDUM_PROCESS_ID` env var; defaults `INPUT_JSON` to `{}`) and prints the resulting `ToolCallReport`. |
 
-One daemon runs per state directory. It holds a kernel lock on `daemon.lock` until it exits, even after a crash. Do not delete that file while a daemon runs. Subcommands print JSON on stdout. All logs go to stderr, also for a daemon in the foreground.
+One daemon runs per state directory. It holds a kernel lock on `daemon.lock` until it exits or crashes. Do not delete that file while a daemon runs. Subcommands print JSON on stdout. All logs go to stderr, also for a daemon in the foreground.
 
 ### Daemon HTTP protocol
 

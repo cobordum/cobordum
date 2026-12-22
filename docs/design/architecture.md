@@ -262,9 +262,9 @@ Remote machines connect **outbound** to `GET /api/v1/daemon/runtimes/{runtimeID}
 | Max WebSocket frame size | `DAEMON_MAX_MESSAGE_BYTES = 1_048_576` (1 MiB), enforced on both `WebSocketUpgrade::max_message_size` and daemon parser. |
 | Max file upload size | `DAEMON_MAX_FILE_UPLOAD_BYTES = 10 * 1024 * 1024` (10 MiB). |
 | Max file download size | `DAEMON_MAX_FILE_DOWNLOAD_BYTES = 48 * 1024 * 1024` (48 MiB). |
-| Process output buffer cap | `MAX_DAEMON_OUTPUT_BYTES = 1_048_576` (1 MiB on daemon, draining to EOF); `MAX_PROCESS_OUTPUT_BUFFER_BYTES = 2 * 1024 * 1024` (2 MiB on server `ProcessRecord`). |
-| Heartbeat & reconnect | `DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000` (10s) with `HeartbeatAck` staleness detection; exponential reconnect backoff `1s..=30s`; dedicated non-blocking WS writer task (`WS_OUTBOX_CAPACITY = 256`, `WS_SEND_TIMEOUT_SECS = 15`). |
-| Local state & IPC socket | `~/.cobordum-daemon` (`0o700` dir, atomic `0o600` config + PID file) and Unix domain socket `<state_dir>/daemon.sock` (`MAX_CONCURRENT_IPC_CONNS = 32`, `IPC_READ_TIMEOUT_SECS = 10`, `IPC_CALL_TIMEOUT_SECS = 120`) for `cobordum-daemon call <tool> [input]`. |
+| Process output buffer cap | `MAX_DAEMON_OUTPUT_BYTES = 1_048_576` (1 MiB on daemon, draining to EOF or until 2s after the command exits); `MAX_PROCESS_OUTPUT_BUFFER_BYTES = 2 * 1024 * 1024` (2 MiB on server `ProcessRecord`). |
+| Heartbeat & reconnect | `DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000` (10s) with `HeartbeatAck` staleness detection; exponential reconnect backoff `1s..=30s`; 30s WebSocket handshake timeout; dedicated non-blocking WS writer task (`WS_OUTBOX_CAPACITY = 256`, `WS_SEND_TIMEOUT_SECS = 15`). |
+| Local state & IPC socket | `~/.cobordum-daemon` (`0o700` dir, atomic `0o600` config + `daemon.lock` + PID file) and Unix domain socket `<state_dir>/daemon.sock` (`MAX_CONCURRENT_IPC_CONNS = 32`, `IPC_READ_TIMEOUT_SECS = 10`, `IPC_CALL_TIMEOUT_SECS = 120`) for `cobordum-daemon call <tool> [input]`. |
 | Server session hub | `DaemonWsHub` (`DashMap<PublicId, Sender<DaemonWsMessage>>` + `by_machine` index) bridged into `AgentRuntimeService` via `GlobalDaemonWsDispatch` (`DaemonDispatchPort`). Prevents stale disconnects from clobbering newer reconnected runtimes via both in-memory `remove_if` and durable `active_runtime_id` checks. |
 
 ### Complete 18-Message Wire Protocol (`DaemonWsMessage`)

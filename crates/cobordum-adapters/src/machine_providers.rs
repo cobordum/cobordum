@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::time::Duration;
 mod child;
-pub use child::{SupervisedChild, read_bounded_pipe};
+pub use child::{Captured, PIPE_GRACE, PipeCapture, SupervisedChild};
 
 /// Hard output ceiling (1 MiB) for local isolated command execution so a noisy child can never OOM the host.
 pub const MAX_LOCAL_EXEC_OUTPUT_BYTES: usize = 1_048_576;
@@ -998,42 +998,37 @@ impl TokioLocalExecAdapter {
 
         let mut child = SupervisedChild::spawn(&mut cmd)
             .map_err(|e| DomainError::internal(format!("command spawn failed: {e}")))?;
-        let stdout_pipe = child
-            .take_stdout()
-            .ok_or_else(|| DomainError::internal("failed to capture child stdout"))?;
-        let stderr_pipe = child
-            .take_stderr()
-            .ok_or_else(|| DomainError::internal("failed to capture child stderr"))?;
+        let stdout = PipeCapture::start(child.take_stdout(), MAX_LOCAL_EXEC_OUTPUT_BYTES);
+        let stderr = PipeCapture::start(child.take_stderr(), MAX_LOCAL_EXEC_OUTPUT_BYTES / 4);
 
         let timeout = Duration::from_secs(timeout_secs.clamp(1, 300));
-        let exec_fut = async {
-            let (out_res, err_res) = tokio::join!(
-                read_bounded_pipe(stdout_pipe, MAX_LOCAL_EXEC_OUTPUT_BYTES),
-                read_bounded_pipe(stderr_pipe, MAX_LOCAL_EXEC_OUTPUT_BYTES / 4),
-            );
-            let (stdout_bytes, out_trunc) = out_res?;
-            let (stderr_bytes, err_trunc) = err_res?;
-            let status = child.wait().await?;
-            Ok::<_, std::io::Error>((status, stdout_bytes, out_trunc, stderr_bytes, err_trunc))
-        };
+        // The command decides when it is done, not whoever inherited its pipes.
+        match tokio::time::timeout(timeout, child.exited()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = child.terminate().await;
+                return Err(DomainError::internal(format!("command exec failed: {e}")));
+            }
+            Err(_) => {
+                let _ = child.terminate().await;
+                return Err(DomainError::internal(format!(
+                    "command timed out after {timeout_secs}s"
+                )));
+            }
+        }
+        let grace = tokio::time::Instant::now() + PIPE_GRACE;
+        let (out, err) = tokio::join!(stdout.finish(grace), stderr.finish(grace));
+        if out.open || err.open {
+            // Nobody can stop a leftover job after this call returns.
+            child.kill_group();
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| DomainError::internal(format!("command exec failed: {e}")))?;
 
-        let (status, stdout_bytes, out_trunc, stderr_bytes, err_trunc) =
-            match tokio::time::timeout(timeout, exec_fut).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(e)) => {
-                    let _ = child.terminate().await;
-                    return Err(DomainError::internal(format!("command exec failed: {e}")));
-                }
-                Err(_) => {
-                    let _ = child.terminate().await;
-                    return Err(DomainError::internal(format!(
-                        "command timed out after {timeout_secs}s"
-                    )));
-                }
-            };
-
-        let stdout = String::from_utf8_lossy(&stdout_bytes).replace('\0', "\u{2400}");
-        let stderr = String::from_utf8_lossy(&stderr_bytes).replace('\0', "\u{2400}");
+        let stdout = String::from_utf8_lossy(&out.bytes).replace('\0', "\u{2400}");
+        let stderr = String::from_utf8_lossy(&err.bytes).replace('\0', "\u{2400}");
         let mut combined = if stderr.is_empty() {
             stdout
         } else {
@@ -1046,8 +1041,12 @@ impl TokioLocalExecAdapter {
             }
             combined.truncate(end);
             combined.push_str("\n[output truncated at 1 MiB]");
-        } else if out_trunc || err_trunc {
+        } else if out.truncated || err.truncated {
             combined.push_str("\n[output truncated at 1 MiB]");
+        }
+        if out.open || err.open {
+            combined
+                .push_str("\n[background processes still held the output open and were stopped]");
         }
         Ok((status.code().unwrap_or(-1), combined))
     }
@@ -1351,6 +1350,44 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert!(out2.contains(&expected_name));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_exec_returns_when_the_command_exits_and_stops_its_background_job() {
+        let started = std::time::Instant::now();
+        let (code, out) = TokioLocalExecAdapter
+            .run_command(
+                PublicId::new(IdKind::Agent),
+                "sh",
+                "sleep 30 & echo started $!; exit 3",
+                20,
+            )
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(code, 3);
+        let job = out
+            .strip_prefix("started ")
+            .and_then(|rest| rest.lines().next())
+            .unwrap();
+        assert!(out.contains("were stopped"), "{out}");
+        let alive = || {
+            std::process::Command::new("kill")
+                .args(["-0", job])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        // Its adoptive parent reaps it a moment later.
+        for _ in 0..50 {
+            if !alive() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("background job {job} is still running");
     }
 
     #[tokio::test]

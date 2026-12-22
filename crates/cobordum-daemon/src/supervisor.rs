@@ -2,7 +2,7 @@
 //! ProcessAccept follows a successful spawn. Only a wait result establishes
 //! the final exit status, independently of any control acknowledgements.
 use super::*;
-use cobordum_adapters::machine_providers::{SupervisedChild, read_bounded_pipe};
+use cobordum_adapters::machine_providers::{PIPE_GRACE, PipeCapture, SupervisedChild};
 use serde_json::json;
 use std::process::ExitStatus;
 
@@ -150,26 +150,8 @@ async fn supervise(
     mut actions: mpsc::Receiver<Control>,
 ) -> (&'static str, i32, String) {
     let mut stdin = child.take_stdin();
-    let stdout = child.take_stdout();
-    let stderr = child.take_stderr();
-    let mut output = tokio::spawn(async move {
-        let (out, err) = tokio::join!(
-            read_pipe(stdout, MAX_DAEMON_OUTPUT_BYTES),
-            read_pipe(stderr, MAX_DAEMON_OUTPUT_BYTES / 4),
-        );
-        let mut text = String::from_utf8_lossy(&out.0).replace('\0', "␀");
-        if !err.0.is_empty() {
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str("[stderr]\n");
-            text.push_str(&String::from_utf8_lossy(&err.0).replace('\0', "␀"));
-        }
-        if out.1 || err.1 {
-            text.push_str("\n[output truncated]");
-        }
-        text
-    });
+    let stdout = PipeCapture::start(child.take_stdout(), MAX_DAEMON_OUTPUT_BYTES);
+    let stderr = PipeCapture::start(child.take_stderr(), MAX_DAEMON_OUTPUT_BYTES / 4);
     let deadline = Instant::now() + Duration::from_secs(timeout);
     let mut reason = None;
     let status = loop {
@@ -226,13 +208,22 @@ async fn supervise(
             ("failed", -1)
         }
     };
-    let mut text = match tokio::time::timeout(Duration::from_secs(2), &mut output).await {
-        Ok(Ok(text)) => text,
-        _ => {
-            output.abort();
-            "[output unavailable]".into()
+    let grace = Instant::now() + PIPE_GRACE;
+    let (out, err) = tokio::join!(stdout.finish(grace), stderr.finish(grace));
+    let mut text = String::from_utf8_lossy(&out.bytes).replace('\0', "␀");
+    if !err.bytes.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
         }
-    };
+        text.push_str("[stderr]\n");
+        text.push_str(&String::from_utf8_lossy(&err.bytes).replace('\0', "␀"));
+    }
+    if out.truncated || err.truncated {
+        text.push_str("\n[output truncated]");
+    }
+    if out.open || err.open {
+        text.push_str("\n[output may be incomplete: a background process still holds it open]");
+    }
     if let Some(reason) = reason {
         if !text.is_empty() {
             text.push('\n');
@@ -240,18 +231,6 @@ async fn supervise(
         text.push_str(&reason);
     }
     (state, code, text)
-}
-
-async fn read_pipe(
-    pipe: Option<impl tokio::io::AsyncRead + Unpin>,
-    limit: usize,
-) -> (Vec<u8>, bool) {
-    match pipe {
-        Some(pipe) => read_bounded_pipe(pipe, limit)
-            .await
-            .unwrap_or_else(|_| (Vec::new(), true)),
-        None => (Vec::new(), false),
-    }
 }
 
 /// Account for the exact tagged envelope and JSON escapes, including
@@ -320,6 +299,31 @@ mod tests {
         let (_tx, actions) = mpsc::channel(1);
         let (state, code, _) = supervise(child, 5, canceled, actions).await;
         assert_eq!((state, code), ("exited", 1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_survives_a_background_job_that_keeps_the_pipe_open() {
+        let mut command = build_process_command(
+            &json!({"command": "echo started; echo problem >&2; sleep 10 & exit 4"}),
+            None,
+            None,
+            false,
+            PublicId::new(IdKind::Process),
+            Path::new("daemon.sock"),
+        )
+        .unwrap();
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let child = SupervisedChild::spawn(&mut command).unwrap();
+        let (_cancel, canceled) = watch::channel(false);
+        let (_tx, actions) = mpsc::channel(1);
+        let started = Instant::now();
+        let (state, code, output) = supervise(child, 30, canceled, actions).await;
+        assert!(started.elapsed() < Duration::from_secs(8));
+        assert_eq!((state, code), ("exited", 4));
+        assert!(output.starts_with("started\n"), "{output}");
+        assert!(output.contains("[stderr]\nproblem"), "{output}");
+        assert!(output.contains("may be incomplete"), "{output}");
     }
 
     #[tokio::test]
