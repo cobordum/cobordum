@@ -243,6 +243,7 @@ async fn scripted_app(mode: SandboxIsolationMode, url: &str) -> (Application, Ar
         pqc_kem: Arc::new(HybridPqcKem::generate().unwrap()),
         secret_crypto: Arc::new(Aes256GcmEnvelopeCrypto::dev_default().unwrap()),
         password_hasher: Arc::new(Argon2idPasswordHasher),
+        identity_provider: None,
         model_provider: script.clone(),
         machine_provider: Arc::new(UnifiedMachinePoolProvider::new(ssrf.clone()).unwrap()),
         local_exec: script.clone(),

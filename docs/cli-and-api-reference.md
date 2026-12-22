@@ -82,7 +82,10 @@ When `--url` (or `COBORDUM_URL`) is omitted, `cobordum run`, `cobordum swarm run
 | `COBORDUM_ALLOW_SIMULATED_PROVIDERS` | Dev only (`0`) | Requires `COBORDUM_ALLOW_INSECURE_DEV_DEFAULTS=1`; enables `mode: local_simulated` machine pools. |
 | `COBORDUM_PRIVATE_ENDPOINT_CIDRS` | Optional | Comma-separated allowlist for internal/private endpoints under SSRF protection. An item is an IP or CIDR with an optional port (`10.0.1.0/24:11434`, `[fd12::/48]:11434`), or `http://hostname:port` to permit plain HTTP to that exact name and port. A hostname also needs the CIDR of each address it resolves to. For example, `http://ollama:11434,10.0.0.0/8:11434`. |
 | `COBORDUM_OAUTH_ALLOWED_REDIRECT_ORIGINS` | Optional | Comma-separated `https://` allowlist origins for OAuth 2.0 PKCE `redirect_uri`. |
-| `COBORDUM_OIDC_ISSUER` / `COBORDUM_OIDC_NAME` | Optional | Advertise an external OIDC SSO connector via `GET /api/auth/connectors`. This only publishes the issuer for a client or proxy that handles SSO itself. Cobordum has no sign-in exchange for it. |
+| `COBORDUM_OIDC_ISSUER` / `COBORDUM_OIDC_NAME` | Optional | Issuer URL and display name of an OIDC provider, listed by `GET /api/auth/connectors`. Without a client ID they are only advertised, for a client or proxy that handles sign-in itself. |
+| `COBORDUM_OIDC_CLIENT_ID` / `COBORDUM_OIDC_CLIENT_SECRET` | Optional | Enable [sign-in through that provider](#sign-in-through-an-identity-provider-oidc). Omit the secret for a public client. Only `serve` and `api` read them. |
+| `COBORDUM_OIDC_ALLOWED_DOMAINS` | Optional | Comma-separated email domains that may sign in through the provider, such as `example.com`. Subdomains are separate. |
+| `COBORDUM_OIDC_SIGNUP` | Optional (`1`) | Set `0` to admit only users who already have an account. |
 | `COBORDUM_EMAIL_WEBHOOK_URL`, `COBORDUM_EMAIL_FROM`, `COBORDUM_EMAIL_API_KEY` | Optional | HTTP email delivery adapter (defaults to console logger if unset). |
 | `COBORDUM_LOG_EMAIL_BODIES` | Local development only | Set `1` to log the full console email body, including verification and reset links. Tokens are redacted by default. |
 | `OLLAMA_BASE_URL` | Optional | Default Ollama base URL (`http://127.0.0.1:11434`). |
@@ -158,6 +161,20 @@ cobordum_<kind>_v1_<43-char-base62-secret>_<6-char-crc32-base62>
 - **Cookies:** `POST /api/auth/login` and `POST /api/auth/email/verify` set `__Host-cobordum_session` (`HttpOnly; SameSite=Lax; Path=/; Secure` on HTTPS/production; plain `cobordum_session` only on local HTTP dev) plus `cobordum_csrf`.
 - **CSRF Header:** Every mutating request (`POST`, `PUT`, `PATCH`, `DELETE`) authenticated by browser session cookie **must** send the matching **`X-Cobordum-CSRF`** header.
 
+### Sign-In Through an Identity Provider (OIDC)
+
+Register Cobordum at the provider as a web application that uses the authorization code flow, with the redirect URI `<COBORDUM_PUBLIC_URL>/api/auth/oidc/callback`. Then set `COBORDUM_OIDC_ISSUER`, `COBORDUM_OIDC_CLIENT_ID` and, unless the client is public, `COBORDUM_OIDC_CLIENT_SECRET`. `GET /api/auth/connectors` then lists the provider with a `sign_in_url`.
+
+| Route | Purpose |
+|---|---|
+| `GET /api/auth/oidc/start?return_to=/path` | Redirects the browser to the provider. `return_to` is optional and must be a path on this server. |
+| `GET /api/auth/oidc/callback` | Verifies the answer, sets the same cookies as a password login and redirects to `return_to`. Without `return_to` it returns the same JSON as `POST /api/auth/login`. |
+
+- **Accounts.** The provider's issuer and subject identify a user, not the email address. The first sign-in needs an address that the provider marks as verified (`email_verified`). It links the existing account with that address, or creates one unless `COBORDUM_OIDC_SIGNUP=0`. An account holds one identity. If the provider gives the address to a different user, that user is refused. So is a user whom the provider deleted and created again.
+- **Who may sign in.** Anyone whom the provider lets in, unless `COBORDUM_OIDC_ALLOWED_DOMAINS` is set. Set it for a public provider such as Google. Every sign-in then needs a verified address in one of these exact domains.
+- **Ending access.** Disabling a user at the provider prevents new sign-ins. An existing browser session lasts up to 24 hours. Personal access tokens stay valid until you revoke them, and an account that also has a password can still use it. An account created through the provider has no password, and a password reset does not add one.
+- **Provider requirements.** Discovery, PKCE with S256, and ID tokens signed with RS256, ES256 or EdDSA. Endpoints follow the same [private address rules](#server--runtime-environment-variables) as other outbound requests. If the ID token has no address, Cobordum reads it from the userinfo endpoint.
+
 ### Per-Principal GCRA Rate Limits
 
 Enforced on every authenticated API request:
@@ -167,7 +184,7 @@ Enforced on every authenticated API request:
 | **Read** (`GET`, `HEAD`, `OPTIONS`) | `100,000` requests | `3,600s` (1 hour) | `1,000` |
 | **Mutating** (`POST`, `PUT`, `PATCH`, `DELETE`) | `50,000` requests | `3,600s` (1 hour) | `1,000` |
 
-Auth endpoints apply tighter per-identity GCRA buckets (`auth_signup`: 5/min, `auth_login`: 10/min, `auth_password_reset_request`: 5/min, `auth_device_code`: 30/min). Email buckets use the normalized address, so case and Unicode variants of one account share a limit. Each API process also accepts at most 600 signups and 1,200 device codes per minute in total. A device code request rejects a `client_id` or `scope` longer than 2,048 bytes. An accepted password reset request returns 202 before the account is looked up. Check the API logs for `password reset request failed` if messages do not arrive. On-demand audit verification allows 6 requests per minute for each organization, and one API process runs one verification at a time.
+Auth endpoints apply tighter per-identity GCRA buckets (`auth_signup`: 5/min, `auth_login`: 10/min, `auth_password_reset_request`: 5/min, `auth_device_code`: 30/min). Email buckets use the normalized address, so case and Unicode variants of one account share a limit. Each API process also accepts at most 600 signups, 1,200 device codes, and 600 starts and 600 callbacks of OIDC sign-ins per minute in total. A device code request rejects a `client_id` or `scope` longer than 2,048 bytes. An accepted password reset request returns 202 before the account is looked up. Check the API logs for `password reset request failed` if messages do not arrive. On-demand audit verification allows 6 requests per minute for each organization, and one API process runs one verification at a time.
 
 ### Retrying an agent input
 

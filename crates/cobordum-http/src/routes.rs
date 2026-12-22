@@ -20,6 +20,7 @@ use self::agents::*;
 use self::controls::*;
 mod identity;
 mod mcp;
+mod oidc;
 use self::mcp::{mcp_endpoint, mcp_server_card};
 mod mcp_client;
 use self::mcp_client::*;
@@ -398,6 +399,8 @@ pub fn build_router(app: Application) -> Router {
         .route("/api/auth/device/verify", post(auth_device_verify))
         .route("/api/auth/device/token", post(auth_device_token))
         .route("/api/auth/connectors", get(auth_connectors))
+        .route("/api/auth/oidc/start", get(oidc::start))
+        .route("/api/auth/oidc/callback", get(oidc::callback))
         .route("/api/auth/userinfo", get(auth_userinfo).post(auth_userinfo))
         .route("/api/mcp-oauth/callback", get(mcp_oauth_callback))
         // ---- Inbound Integration Webhooks ----
@@ -1312,34 +1315,45 @@ async fn auth_device_token(
     Ok(Json(resp))
 }
 
-fn session_cookie_response(
-    app: &Application,
-    tokens: cobordum_app::auth_org_service::AuthSessionTokens,
-) -> impl IntoResponse + use<> {
-    let is_secure = !app.deps.config.allow_insecure_dev_defaults
-        || app.deps.config.public_url.starts_with("https://");
-    let secure_attr = if is_secure { "; Secure" } else { "" };
-    let session_cookie_name = if is_secure {
-        "__Host-cobordum_session"
+/// The name and attributes of a cookie that no other origin can set over HTTPS.
+fn cookie_name(app: &Application, name: &str) -> (String, &'static str) {
+    if !app.deps.config.allow_insecure_dev_defaults
+        || app.deps.config.public_url.starts_with("https://")
+    {
+        (format!("__Host-{name}"), "; Secure")
     } else {
-        "cobordum_session"
-    };
+        (name.to_owned(), "")
+    }
+}
+
+fn session_cookies(
+    app: &Application,
+    tokens: &cobordum_app::auth_org_service::AuthSessionTokens,
+) -> HeaderMap {
+    let (name, secure) = cookie_name(app, "cobordum_session");
     let mut headers = HeaderMap::new();
     if let Ok(v) = HeaderValue::from_str(&format!(
-        "{session_cookie_name}={}; HttpOnly; SameSite=Lax; Path=/{secure_attr}",
+        "{name}={}; HttpOnly; SameSite=Lax; Path=/{secure}",
         tokens.session_token
     )) {
         headers.append(header::SET_COOKIE, v);
     }
     if let Ok(v) = HeaderValue::from_str(&format!(
-        "cobordum_csrf={}; SameSite=Lax; Path=/{secure_attr}",
+        "cobordum_csrf={}; SameSite=Lax; Path=/{secure}",
         tokens.csrf_token
     )) {
         headers.append(header::SET_COOKIE, v);
     }
+    headers
+}
+
+fn session_cookie_response(
+    app: &Application,
+    tokens: cobordum_app::auth_org_service::AuthSessionTokens,
+) -> impl IntoResponse + use<> {
     (
         StatusCode::OK,
-        headers,
+        session_cookies(app, &tokens),
         Json(serde_json::json!({
             "user": tokens.user,
             "csrf_token": tokens.csrf_token,
@@ -1412,16 +1426,18 @@ async fn auth_connectors(State(app): State<Application>) -> ApiResult<Json<serde
         }),
     ];
 
-    if let Ok(issuer) = std::env::var("COBORDUM_OIDC_ISSUER")
-        && !issuer.trim().is_empty()
-    {
-        connectors.push(serde_json::json!({
+    if let Some(oidc) = &app.deps.config.oidc {
+        let mut connector = serde_json::json!({
             "id": "oidc_env",
             "kind": "oidc",
-            "display_name": std::env::var("COBORDUM_OIDC_NAME").unwrap_or_else(|_| "OIDC SSO".to_owned()),
-            "issuer": issuer.trim(),
+            "display_name": oidc.name,
+            "issuer": oidc.issuer,
             "enabled": true,
-        }));
+        });
+        if oidc.sign_in.is_some() {
+            connector["sign_in_url"] = serde_json::json!(format!("{iss}/api/auth/oidc/start"));
+        }
+        connectors.push(connector);
     }
 
     if let Ok(rows) = app

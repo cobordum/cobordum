@@ -105,6 +105,7 @@ async fn spawn_server_with(
         pqc_kem: Arc::new(HybridPqcKem::generate().unwrap()),
         secret_crypto: Arc::new(Aes256GcmEnvelopeCrypto::dev_default().unwrap()),
         password_hasher: Arc::new(Argon2idPasswordHasher),
+        identity_provider: None,
         model_provider: Arc::new(ReqwestModelProvider::new(ssrf.clone()).unwrap()),
         machine_provider: Arc::new(UnifiedMachinePoolProvider::new(ssrf.clone()).unwrap()),
         local_exec: Arc::new(TokioLocalExecAdapter),
@@ -2191,6 +2192,9 @@ mod storage_consistency;
 
 #[path = "http_full_implementation/access.rs"]
 mod access;
+
+#[path = "http_full_implementation/oidc.rs"]
+mod oidc;
 
 #[path = "http_full_implementation/audit_atomicity.rs"]
 mod audit_atomicity;

@@ -4,6 +4,7 @@ use cobordum_domain::ssrf::SsrfPolicy;
 use cobordum_ports::clock::{ClockPort, IdGeneratorPort};
 use cobordum_ports::crypto::{PasswordHasherPort, PqcKemPort, PqcSignerPort, SecretEnvelopePort};
 use cobordum_ports::event_bus::EventBusPort;
+use cobordum_ports::identity_provider::IdentityProviderPort;
 use cobordum_ports::machine_provider::{LocalExecPort, MachinePoolProviderPort};
 use cobordum_ports::mcp::{McpClientPort, McpRegistryPort};
 use cobordum_ports::model_provider::ModelProviderPort;
@@ -18,6 +19,24 @@ use cobordum_ports::storage::{
 use cobordum_ports::web_access::WebAccessPort;
 use std::sync::Arc;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcSettings {
+    pub issuer: String,
+    /// Shown to people who choose how to sign in.
+    pub name: String,
+    /// Without it, the issuer is only advertised to other clients.
+    pub sign_in: Option<OidcSignIn>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcSignIn {
+    pub client_id: String,
+    /// Lowercase email domains. Empty permits every user of the provider.
+    pub allowed_domains: Vec<String>,
+    /// Create an account for a user who has none.
+    pub signup_enabled: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub public_url: String,
@@ -26,6 +45,7 @@ pub struct AppConfig {
     pub docker_pools_enabled: bool,
     pub signup_enabled: bool,
     pub password_reset_enabled: bool,
+    pub oidc: Option<OidcSettings>,
     pub sandbox_mode: SandboxIsolationMode,
     pub default_guardrails: GuardrailPolicy,
     pub ssrf_policy: SsrfPolicy,
@@ -51,6 +71,7 @@ impl Default for AppConfig {
             docker_pools_enabled: false,
             signup_enabled: true,
             password_reset_enabled: true,
+            oidc: None,
             sandbox_mode: SandboxIsolationMode::Direct,
             default_guardrails: GuardrailPolicy::default(),
             ssrf_policy: SsrfPolicy {
@@ -85,6 +106,7 @@ pub struct AppDeps {
     pub pqc_kem: Arc<dyn PqcKemPort>,
     pub secret_crypto: Arc<dyn SecretEnvelopePort>,
     pub password_hasher: Arc<dyn PasswordHasherPort>,
+    pub identity_provider: Option<Arc<dyn IdentityProviderPort>>,
     pub model_provider: Arc<dyn ModelProviderPort>,
     pub machine_provider: Arc<dyn MachinePoolProviderPort>,
     pub local_exec: Arc<dyn LocalExecPort>,

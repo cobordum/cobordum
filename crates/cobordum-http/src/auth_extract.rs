@@ -133,9 +133,18 @@ async fn check_api_rate_limit(
     Ok(())
 }
 
-/// Logout and request authentication must select the same cookie. Accept
-/// the plain cookie only for local HTTP development, even when it comes first.
+/// Logout and request authentication must select the same cookie.
 pub(crate) fn session_cookie<'a>(app: &Application, headers: &'a HeaderMap) -> Option<&'a str> {
+    cookie(app, headers, "cobordum_session")
+}
+
+/// Accept the plain cookie only for local HTTP development, even when it
+/// comes first. Only the prefixed one is certain to come from this origin.
+pub(crate) fn cookie<'a>(
+    app: &Application,
+    headers: &'a HeaderMap,
+    wanted: &str,
+) -> Option<&'a str> {
     let allow_plain = app.deps.config.allow_insecure_dev_defaults
         && !app.deps.config.public_url.starts_with("https://");
     let mut plain = None;
@@ -151,10 +160,10 @@ pub(crate) fn session_cookie<'a>(app: &Application, headers: &'a HeaderMap) -> O
             if value.is_empty() {
                 continue;
             }
-            if name == "__Host-cobordum_session" {
+            if name.strip_prefix("__Host-") == Some(wanted) {
                 return Some(value);
             }
-            if allow_plain && name == "cobordum_session" && plain.is_none() {
+            if allow_plain && name == wanted && plain.is_none() {
                 plain = Some(value);
             }
         }

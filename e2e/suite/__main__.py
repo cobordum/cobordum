@@ -11,7 +11,7 @@ import yaml
 
 from . import API, FORGEJO, OPENOBSERVE, PASSWORD, RAUTHY, ROOT, USER, Harness, eventually, request
 
-CASES = ("rauthy", "openobserve", "forgejo", "machines")
+CASES = ("rauthy", "sign_in", "openobserve", "forgejo", "machines")
 
 
 def timed(name, spec):

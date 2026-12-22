@@ -134,6 +134,7 @@ where
         pqc_kem: Arc::new(HybridPqcKem::generate().unwrap()),
         secret_crypto: Arc::new(Aes256GcmEnvelopeCrypto::dev_default().unwrap()),
         password_hasher: Arc::new(Argon2idPasswordHasher),
+        identity_provider: None,
         model_provider: Arc::new(AsyncScriptedModelProvider {
             handler: Box::new(move |req| Box::pin(handler(req))),
         }),
@@ -244,6 +245,7 @@ async fn build_app_with_mock(
         pqc_kem: Arc::new(HybridPqcKem::generate().unwrap()),
         secret_crypto: Arc::new(Aes256GcmEnvelopeCrypto::dev_default().unwrap()),
         password_hasher: Arc::new(Argon2idPasswordHasher),
+        identity_provider: None,
         model_provider: Arc::new(ScriptedModelProvider {
             handler: Box::new(handler),
         }),
@@ -1745,6 +1747,7 @@ async fn c1_in_flight_archive_cancels_turn_and_never_resurrects_zombie_agent() {
         pqc_kem: Arc::new(HybridPqcKem::generate().unwrap()),
         secret_crypto: Arc::new(Aes256GcmEnvelopeCrypto::dev_default().unwrap()),
         password_hasher: Arc::new(Argon2idPasswordHasher),
+        identity_provider: None,
         model_provider: Arc::new(SlowModelProvider {
             entered: Arc::clone(&entered),
         }),
@@ -1896,6 +1899,7 @@ async fn c2_dual_sandbox_prevents_taint_laundering_across_spawn_agent() {
         pqc_kem: Arc::new(HybridPqcKem::generate().unwrap()),
         secret_crypto: Arc::new(Aes256GcmEnvelopeCrypto::dev_default().unwrap()),
         password_hasher: Arc::new(Argon2idPasswordHasher),
+        identity_provider: None,
         model_provider: Arc::new(ScriptedModelProvider {
             handler: Box::new(|req| {
                 if req.system_instruction.contains("ROLE:TAINTED_CHILD") {
@@ -2349,6 +2353,7 @@ async fn round2_taint_depends_on_upgrade_only_sandbox_and_archive_interaction_ca
         pqc_kem: Arc::new(HybridPqcKem::generate().unwrap()),
         secret_crypto: Arc::new(Aes256GcmEnvelopeCrypto::dev_default().unwrap()),
         password_hasher: Arc::new(Argon2idPasswordHasher),
+        identity_provider: None,
         model_provider: Arc::new(ScriptedModelProvider {
             handler: Box::new(|req| {
                 if req.system_instruction.contains("ROLE:UPSTREAM_WEB") {
@@ -2939,6 +2944,7 @@ async fn round3_h3_nonblocking_worker_event_bus_cancel_interrupts_slow_turn_prom
         pqc_kem: Arc::new(HybridPqcKem::generate().unwrap()),
         secret_crypto: Arc::new(Aes256GcmEnvelopeCrypto::dev_default().unwrap()),
         password_hasher: Arc::new(Argon2idPasswordHasher),
+        identity_provider: None,
         model_provider: Arc::new(FiveSecSlowModel {
             entered: Arc::clone(&entered),
         }),
@@ -3833,6 +3839,7 @@ async fn taint_propagates_across_send_agent_message_and_read_agent_in_dual_sandb
         pqc_kem: Arc::new(HybridPqcKem::generate().unwrap()),
         secret_crypto: Arc::new(Aes256GcmEnvelopeCrypto::dev_default().unwrap()),
         password_hasher: Arc::new(Argon2idPasswordHasher),
+        identity_provider: None,
         model_provider: Arc::new(ScriptedModelProvider {
             handler: Box::new(move |req| {
                 let user_text = req

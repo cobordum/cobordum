@@ -4,10 +4,17 @@ use tokio::sync::Semaphore;
 /// Each check fills 19 MiB of memory and a CPU core, so bound them per process.
 /// Only existing accounts get here, and each has its own attempt limit.
 static PASSWORD_CHECKS: Semaphore = Semaphore::const_new(4);
+const PASSWORD_SESSION: Duration = Duration::days(30);
 const PASSWORD_CHECK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Every rejected sign-in takes at least this long. It must exceed a password
 /// check, or the response time reveals which addresses are registered.
 const REJECTED_LOGIN_TIME: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn has_password(credential: &StoredResource) -> bool {
+    credential.payload["password_hash"]
+        .as_str()
+        .is_some_and(|hash| !hash.is_empty())
+}
 
 impl AuthOrgService {
     async fn check_password(&self, password: &str, hash: String) -> DomainResult<bool> {
@@ -127,6 +134,15 @@ impl AuthOrgService {
         {
             return Ok(None);
         }
+        // An account of an identity provider must not gain a password that
+        // keeps working after the provider has disabled its user.
+        if !tx
+            .lock(KIND_CREDENTIAL, &user_rec.id)
+            .await?
+            .is_some_and(|credential| has_password(&credential))
+        {
+            return Ok(None);
+        }
         tx.insert(&StoredResource {
             id: token_hash,
             org_id: None,
@@ -196,6 +212,7 @@ impl AuthOrgService {
         let credential = tx
             .lock(KIND_CREDENTIAL, &user_id_s)
             .await?
+            .filter(has_password)
             .ok_or_else(invalid)?;
         let now = self.deps.clock.now();
         let mut updated = credential.clone();
@@ -269,37 +286,10 @@ impl AuthOrgService {
         if let Some(row) = verification {
             self.consume_code(&mut *tx, row).await?;
         }
-        tx.insert_unique_name(&StoredResource {
-            id: user_id.encode(),
-            org_id: None,
-            project_id: None,
-            parent_id: None,
-            kind: KIND_USER.to_owned(),
-            name: Some(email.clone()),
-            state: Some("active".to_owned()),
-            payload: serde_json::to_value(&user)
-                .map_err(|e| DomainError::internal(e.to_string()))?,
-            created_at: now,
-            updated_at: now,
-            deleted_at: None,
-        })
-        .await?;
-        tx.insert(&StoredResource {
-            id: user_id.encode(),
-            org_id: None,
-            project_id: None,
-            parent_id: None,
-            kind: KIND_CREDENTIAL.to_owned(),
-            name: Some(email),
-            state: Some("active".to_owned()),
-            payload: serde_json::json!({"password_hash": pw_hash}),
-            created_at: now,
-            updated_at: now,
-            deleted_at: None,
-        })
-        .await?;
-
-        let tokens = self.issue_browser_session(&mut *tx, user).await?;
+        self.insert_user(&mut *tx, &user, Some(pw_hash)).await?;
+        let tokens = self
+            .issue_browser_session(&mut *tx, user, PASSWORD_SESSION)
+            .await?;
         let entry = self.audit.succeeded(
             None,
             None,
@@ -311,6 +301,35 @@ impl AuthOrgService {
         );
         self.audit.commit_with_audit(tx, vec![entry]).await?;
         Ok(tokens)
+    }
+
+    /// Without a password, only another way to sign in opens the account.
+    pub(super) async fn insert_user(
+        &self,
+        tx: &mut dyn ResourceWritePort,
+        user: &User,
+        password_hash: Option<String>,
+    ) -> DomainResult<()> {
+        let row = |kind: &str, payload| StoredResource {
+            id: user.id.encode(),
+            org_id: None,
+            project_id: None,
+            parent_id: None,
+            kind: kind.to_owned(),
+            name: Some(user.email.clone()),
+            state: Some("active".to_owned()),
+            payload,
+            created_at: user.created_at,
+            updated_at: user.updated_at,
+            deleted_at: None,
+        };
+        tx.insert_unique_name(&row(KIND_USER, serialize(user)?))
+            .await?;
+        let credential = match password_hash {
+            Some(hash) => serde_json::json!({"password_hash": hash}),
+            None => serde_json::json!({}),
+        };
+        tx.insert(&row(KIND_CREDENTIAL, credential)).await
     }
 
     /// An unknown address costs one lookup and no password check. Otherwise
@@ -375,7 +394,9 @@ impl AuthOrgService {
             return Err(invalid());
         }
         let user: User = deserialize(&account)?;
-        let tokens = self.issue_browser_session(&mut *tx, user.clone()).await?;
+        let tokens = self
+            .issue_browser_session(&mut *tx, user.clone(), PASSWORD_SESSION)
+            .await?;
         let entry = self.audit.succeeded(
             None,
             None,
@@ -389,10 +410,11 @@ impl AuthOrgService {
         Ok(tokens)
     }
 
-    async fn issue_browser_session(
+    pub(super) async fn issue_browser_session(
         &self,
         tx: &mut dyn ResourceWritePort,
         user: User,
+        lifetime: Duration,
     ) -> DomainResult<AuthSessionTokens> {
         let now = self.deps.clock.now();
         let session_token = hex::encode(self.deps.ids.random_bytes(32));
@@ -410,7 +432,7 @@ impl AuthOrgService {
             payload: serde_json::json!({
                 "user_id": user.id.encode(),
                 "csrf_token_hash": csrf_hash,
-                "expires_at": (now + Duration::days(30)).to_rfc3339(),
+                "expires_at": (now + lifetime).to_rfc3339(),
             }),
             created_at: now,
             updated_at: now,

@@ -6,6 +6,7 @@ pub mod clock;
 pub mod crypto;
 pub mod event_bus;
 pub mod factory_tree;
+pub mod identity_provider;
 pub mod machine_provider;
 pub mod mcp;
 pub mod model_provider;
