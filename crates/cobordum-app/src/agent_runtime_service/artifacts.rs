@@ -17,7 +17,25 @@ pub struct ArtifactRecord {
     pub filename: Option<String>,
     pub digest: String,
     pub size_bytes: usize,
+    /// Reading the artifact passes this on to the reader. Older artifacts did
+    /// not record it.
+    #[serde(default = "unrecorded_taint")]
+    pub taint: TaintLevel,
     pub created_at: DateTime<Utc>,
+}
+
+fn unrecorded_taint() -> TaintLevel {
+    TaintLevel::Untrusted
+}
+
+/// Results of these tools always contain content from outside.
+pub(super) fn source_taint(tool: &str) -> TaintLevel {
+    match capability_for_tool(tool) {
+        Capability::WebRead | Capability::McpCall | Capability::IntegrationRead => {
+            TaintLevel::Untrusted
+        }
+        _ => TaintLevel::Trusted,
+    }
 }
 
 fn missing() -> DomainError {
@@ -79,12 +97,15 @@ impl AgentRuntimeService {
             content_type,
             filename,
             bytes,
+            TaintLevel::Trusted,
         )
         .await
     }
 
     /// The caller reserves a fresh ID before creating a preview or signing a
     /// receipt. The immutable blob and metadata inserts reject any collision.
+    /// The content is at least as tainted as the agent that produced it.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn stage_artifact_with_id(
         &self,
         tx: &mut dyn ResourceWritePort,
@@ -93,6 +114,7 @@ impl AgentRuntimeService {
         content_type: &str,
         filename: Option<String>,
         bytes: Bytes,
+        taint: TaintLevel,
     ) -> DomainResult<ArtifactRecord> {
         if id.kind() != IdKind::Artifact {
             return Err(DomainError::validation("invalid artifact identity"));
@@ -113,6 +135,7 @@ impl AgentRuntimeService {
             filename,
             digest,
             size_bytes,
+            taint: agent.taint_level.join(taint),
             created_at: now,
         };
         tx.insert(&StoredResource {

@@ -10,6 +10,7 @@ pub(super) struct PendingArtifact {
     pub id: PublicId,
     bytes: Bytes,
     content_type: &'static str,
+    taint: TaintLevel,
 }
 
 impl PendingArtifact {
@@ -30,6 +31,7 @@ impl PendingArtifact {
                 id,
                 bytes: Bytes::from(text),
                 content_type,
+                taint: TaintLevel::Trusted,
             },
         )
     }
@@ -53,6 +55,7 @@ impl PendingArtifact {
             self.content_type,
             Some(format!("{tool}-output.{extension}")),
             self.bytes,
+            self.taint.join(artifacts::source_taint(tool)),
         )
         .await?;
         Ok(())
@@ -202,7 +205,8 @@ impl ToolOutput {
             structured = None;
         }
         let (text, spill) = if text.len() > limit {
-            let (preview, spill) = PendingArtifact::new(text, "text/plain", limit);
+            let (preview, mut spill) = PendingArtifact::new(text, "text/plain", limit);
+            spill.taint = level;
             (preview, Some(spill))
         } else {
             (text, None)

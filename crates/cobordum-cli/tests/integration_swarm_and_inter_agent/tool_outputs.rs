@@ -174,6 +174,12 @@ async fn check_read(mode: SandboxIsolationMode, approved: bool, remote: bool) {
         .await
         .unwrap();
     assert_eq!(updated.taint_level, TaintLevel::Untrusted);
+    let saved = app
+        .agent_runtime
+        .get_artifact(oid, pid, agent.id, artifact)
+        .await
+        .unwrap();
+    assert_eq!(saved.taint, TaintLevel::Untrusted);
     if let Some(receipt) = receipt {
         assert_eq!(receipt.artifact_ids, vec![artifact]);
         assert!(receipt.output_text.contains(&artifact.encode()));
@@ -194,6 +200,78 @@ async fn immediate_and_approved_dual() {
 async fn immediate_and_approved_remote() {
     check_read(SandboxIsolationMode::DualSandbox, false, true).await;
     check_read(SandboxIsolationMode::DualSandbox, true, true).await;
+}
+
+#[tokio::test]
+async fn an_artifact_passes_its_taint_to_every_agent_that_reads_it() {
+    let app = build_app_with_async_mock_configured(
+        SandboxIsolationMode::Direct,
+        |req| async move {
+            let results = req
+                .messages
+                .iter()
+                .filter(|m| matches!(m, ModelChatMessage::Tool { .. }))
+                .count();
+            let Some(ModelChatMessage::User { content }) = req.messages.first() else {
+                panic!("expected the request first")
+            };
+            let (tool, input) = content.split_once(' ').unwrap();
+            Ok(match results {
+                0 => tool_call_resp("read", tool, serde_json::from_str(input).unwrap()),
+                1 => tool_call_resp("run", "run_command", json!({"command":"true"})),
+                _ => text_resp("done"),
+            })
+        },
+        |_| {},
+    )
+    .await;
+    let (ctx, _, oid, pid) = setup_user_org_project(&app).await;
+    let tools = "tools:\n  run_command: {permission: {mode: always_allow}}";
+    let (writer, _) = launch(&app, &ctx, oid, pid, tools, None).await;
+    let resources = &app.deps.resources;
+    for (recorded, tainted) in [
+        (Some("trusted"), false),
+        (Some("untrusted"), true),
+        // Written before artifacts recorded their taint.
+        (None, true),
+    ] {
+        let mut row = resources
+            .get("agent", &writer.id.encode())
+            .await
+            .unwrap()
+            .unwrap();
+        row.payload["taint_level"] = json!(recorded.unwrap_or("trusted"));
+        resources.upsert(row).await.unwrap();
+        let artifact = app
+            .agent_runtime
+            .store_artifact(oid, pid, writer.id, "text/plain", None, "needle".into())
+            .await
+            .unwrap();
+        let path = format!("/artifacts/{}", artifact.id);
+        if recorded.is_none() {
+            let mut row = resources
+                .get(KIND_ARTIFACT, &artifact.id.encode())
+                .await
+                .unwrap()
+                .unwrap();
+            row.payload.as_object_mut().unwrap().remove("taint");
+            resources.upsert(row).await.unwrap();
+        }
+        for message in [
+            format!("storage_read {}", json!({"path":path})),
+            format!("storage_search {}", json!({"path":path,"args":["needle"]})),
+        ] {
+            let (reader, summary) = launch(&app, &ctx, oid, pid, tools, Some(&message)).await;
+            let paused = summary.unwrap().paused_on_interaction;
+            assert_eq!(paused.is_some(), tainted, "{recorded:?} {message}");
+            let reader = app
+                .agent_runtime
+                .get_agent_internal(reader.id)
+                .await
+                .unwrap();
+            assert_eq!(reader.taint_level == TaintLevel::Untrusted, tainted);
+        }
+    }
 }
 
 #[tokio::test]

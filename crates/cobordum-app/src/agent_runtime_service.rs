@@ -89,7 +89,7 @@ use cobordum_domain::swarm::{
     authorize_inter_agent_action, check_spawn_quota, classify_agent_relation,
     collect_descendant_ids, is_descendant_of, merge_sandbox_mode,
 };
-use cobordum_domain::tool_catalog::{builtin_tool, capability_for_tool};
+use cobordum_domain::tool_catalog::{builtin_tool, capability_for_tool, tool_metric_label};
 use cobordum_ports::event_bus::WorkerControlSignal;
 use cobordum_ports::machine_provider::{DaemonDispatchPort, ProvisionRequest};
 use cobordum_ports::mcp::RemoteMcpTool;
@@ -1604,16 +1604,11 @@ impl AgentRuntimeService {
                 // Persist taint in the same commit as the result, including
                 // the worker's observation of an untrusted external failure.
                 current_taint = current_taint.join(output.taint);
-                if matches!(
-                    capability_for_tool(&tc.name),
-                    Capability::WebRead | Capability::McpCall | Capability::IntegrationRead
-                ) {
-                    current_taint = current_taint.join(TaintLevel::Untrusted);
-                }
+                current_taint = current_taint.join(artifacts::source_taint(&tc.name));
                 agent.taint_level = agent.taint_level.join(current_taint);
 
                 self.deps.metrics.record_tool_call(
-                    &tc.name,
+                    tool_metric_label(&tc.name),
                     &format!("{outcome:?}"),
                     start.elapsed().as_secs_f64(),
                 );
@@ -1961,7 +1956,7 @@ impl AgentRuntimeService {
                     .get("limit_chars")
                     .and_then(serde_json::Value::as_u64)
                     .map(|n| n as usize);
-                let (full_text, digest) = if let Some(rest) = path.strip_prefix("/memory/") {
+                let (full_text, digest, taint) = if let Some(rest) = path.strip_prefix("/memory/") {
                     let Some((store_name, rel_path)) = rest.split_once('/') else {
                         return Err(DomainError::validation(
                             "invalid /memory/<store>/<file> path",
@@ -1988,14 +1983,17 @@ impl AgentRuntimeService {
                         .secret_skill_memory
                         .read_memory_file(store.id, rel_path)
                         .await?;
-                    (String::from_utf8_lossy(&bytes).into_owned(), digest)
+                    // A tainted agent needs human approval to write memory.
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    (text, digest, TaintLevel::Trusted)
                 } else if let Some(art_id_str) = path.strip_prefix("/artifacts/") {
                     let art_id = PublicId::parse(IdKind::Artifact, art_id_str)?;
                     let art = self
                         .project_artifact(agent.org_id, agent.project_id, None, art_id)
                         .await?;
                     let bytes = self.artifact_content(&art).await?;
-                    (String::from_utf8_lossy(&bytes).into_owned(), art.digest)
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    (text, art.digest, art.taint)
                 } else {
                     return Err(DomainError::validation(
                         "storage_read path must start with /memory/ or /artifacts/",
@@ -2009,7 +2007,7 @@ impl AgentRuntimeService {
                     limit_chars,
                 );
                 let val = serde_json::json!({"path": path, "digest": digest, "content": sliced});
-                Ok((sliced, Some(val), TaintLevel::Trusted))
+                Ok((sliced, Some(val), taint))
             }
             "storage_write" => {
                 let path = tc
@@ -2130,6 +2128,7 @@ impl AgentRuntimeService {
                     .map(|ms| ms.name.as_str())
                     .collect();
                 let mut matches = Vec::new();
+                let mut taint = TaintLevel::Trusted;
                 if path == "/artifacts" || path.starts_with("/artifacts/") {
                     let re_str = if case_i {
                         format!("(?i){pattern}")
@@ -2167,6 +2166,7 @@ impl AgentRuntimeService {
                                     continue;
                                 }
                                 if re.is_match(line) {
+                                    taint = taint.join(art.taint);
                                     matches.push(serde_json::json!({
                                         "path": format!("/artifacts/{aid}"),
                                         "line": line_no,
@@ -2276,7 +2276,7 @@ impl AgentRuntimeService {
                     ));
                 }
                 let val = serde_json::json!({"matches": matches});
-                Ok((val.to_string(), Some(val), TaintLevel::Trusted))
+                Ok((val.to_string(), Some(val), taint))
             }
             "web_search" | "web_fetch" => {
                 self.external_call(agent.id, tc.id, self.dispatch_web(tc))

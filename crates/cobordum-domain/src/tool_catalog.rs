@@ -415,6 +415,18 @@ pub fn builtin_tool(name: &str) -> Option<&'static ToolCatalogEntry> {
     builtin_tools().iter().find(|t| t.name == name)
 }
 
+/// A metric label for any tool name. The model chooses names and metric series
+/// are never freed, so only names from the catalog are used as they are.
+pub fn tool_metric_label(name: &str) -> &'static str {
+    if name.starts_with("mcp__") {
+        return "mcp";
+    }
+    if name.starts_with("int__") {
+        return "integration";
+    }
+    builtin_tool(name).map_or("other", |tool| tool.name)
+}
+
 /// Maps any tool name (built-in, MCP, integration, or custom) to its Dual-Sandbox Capability.
 pub fn capability_for_tool(name: &str) -> Capability {
     if name.starts_with("mcp__") {
@@ -433,6 +445,18 @@ pub fn capability_for_tool(name: &str) -> Capability {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metric_labels_come_only_from_the_catalog() {
+        for (name, label) in [
+            ("web_fetch", "web_fetch"),
+            ("mcp__server__any", "mcp"),
+            ("int__slack__read", "integration"),
+            ("t_8213", "other"),
+        ] {
+            assert_eq!(tool_metric_label(name), label);
+        }
+    }
 
     #[test]
     fn contains_all_33_builtin_tools() {
