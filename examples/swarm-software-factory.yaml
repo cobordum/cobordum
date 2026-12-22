@@ -23,8 +23,9 @@ agents:
   architect:
     role: architect
     initial_message: >-
-      Draft a concise technical specification and acceptance criteria for the requested feature,
-      and write it to /memory/factory-workspace/spec.md.
+      Feature: add an idempotency-key header check to POST /orders, with unit and integration
+      tests. Draft a concise technical specification and acceptance criteria for it, and write
+      them to /memory/factory-workspace/spec.md.
     config:
       version: v1
       instruction: >-

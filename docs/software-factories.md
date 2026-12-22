@@ -121,9 +121,7 @@ cobordum swarm validate examples/swarm-software-factory.yaml --json
 cobordum swarm validate examples/swarm-modular-factory.yaml --json
 
 # 2. Run locally (ephemeral SQLite + local Ollama)
-cobordum swarm run examples/swarm-software-factory.yaml \
-  --ephemeral \
-  -m "Add an idempotency-key header check to POST /orders with unit and integration tests."
+cobordum swarm run examples/swarm-software-factory.yaml --ephemeral
 
 # 3. Run the modular factory locally
 cobordum swarm run examples/swarm-modular-factory.yaml --ephemeral
@@ -134,9 +132,10 @@ cobordum swarm run examples/swarm-software-factory.yaml \
   --token "${COBORDUM_TOKEN}" \
   --org "${COBORDUM_ORG}" \
   --project "${COBORDUM_PROJECT}" \
-  -m "Implement rate-limited webhook retry backoff." \
   --json
 ```
+
+To build another feature, change the `initial_message` of the `architect` in a copy of the manifest. The `-m` option reaches only the `entrypoint`, which is the release coordinator here and runs last.
 
 > A factory agent with machine sources sends `run_command` to a granted, connected daemon. Untargeted commands without machine sources require explicit host execution via `--allow-local-exec` or `COBORDUM_ALLOW_LOCAL_HOST_EXEC=1`. The same approval and guardrail checks apply to both paths. See [Multiple Installations & Machines](./multi-installation.md#important-implementation-boundary-what-cobordum-daemon-executes-today-vs-run_command).
 
@@ -434,7 +433,7 @@ curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/projects/${COBORDU
   }'
 ```
 
-Every learning cycle enforces strict formal safety invariants: bounded recursion depth (`1..=5`), mandatory eval gating (`require_eval_gate: true`), zero permission weakening (no newly added tools, re-enabled disabled tools, weakened permission modes, new writable memory stores, or new MCP servers), automatic rollback on any regression or contract violation, and distilled lessons written to `/memory/<lesson_memory_store>/lessons/gen-<N>.md`. For the full eval suite creation schema, assertion kinds, and learning-cycle lifecycle, see [Evals & Self-Recursive Learning](./evals-and-learning.md).
+Every learning cycle enforces strict formal safety invariants: bounded recursion depth (`1..=5`), mandatory eval gating (`require_eval_gate: true`), zero permission weakening (no newly added tools, re-enabled disabled tools, weakened permission modes, new writable memory stores, or new MCP servers), automatic rollback on any regression or contract violation, and distilled lessons written to `/memory/<lesson_memory_store>/lessons/<cycle_id>/gen-<N>.md` unless they derive from untrusted content. For the full eval suite creation schema, assertion kinds, and learning-cycle lifecycle, see [Evals & Self-Recursive Learning](./evals-and-learning.md).
 
 ---
 

@@ -163,7 +163,7 @@ SUITE_ID=$(curl -sS -X POST \
         "assertions": [
           {"kind": "tool_invoked", "tool_name": "get_current_time"},
           {"kind": "tool_not_invoked", "tool_name": "run_command"},
-          {"kind": "max_tokens", "max_total_tokens": 4096}
+          {"kind": "max_tokens", "max_total_tokens": 16384}
         ]
       }
     ]
