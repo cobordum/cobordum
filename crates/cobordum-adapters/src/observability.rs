@@ -273,6 +273,7 @@ struct LogSecretRegexes {
     bearer: Regex,
     cobordum_tokens: Regex,
     provider_keys: Regex,
+    /// `key=value`, and JSON members even inside an escaped JSON string.
     kv_secrets: Regex,
 }
 
@@ -281,13 +282,17 @@ fn log_secret_regexes() -> Option<&'static LogSecretRegexes> {
     CELL.get_or_init(|| {
         Some(LogSecretRegexes {
             bearer: Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._\-~+/=]{8,}").ok()?,
-            cobordum_tokens: Regex::new(r"\bcbd[a-z]?_[A-Za-z0-9_\-]{6,}").ok()?,
+            // Lenient on length: diagnostics can hold a truncated token.
+            cobordum_tokens: Regex::new(
+                r"cobordum_(?:pat|org|daemon|oauth)_v[0-9]+_[A-Za-z0-9_]{6,}|\bcbd[a-z]?_[A-Za-z0-9_\-]{6,}",
+            )
+            .ok()?,
             provider_keys: Regex::new(
                 r"\b(sk-ant-[A-Za-z0-9_\-]{12,}|sk-[A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9\-]{10,}|AKIA[0-9A-Z]{16})",
             )
             .ok()?,
             kv_secrets: Regex::new(
-                r#"(?i)\b(token|reset_token|verification_token|verify_token|secret|password|api_key|apikey|access_token|refresh_token)\s*([=:])\s*([^\s&"',;]+)"#,
+                r#"(?i)\b(token|reset_token|verification_token|verify_token|secret|password|api_key|apikey|access_token|refresh_token)(\\?["']?\s*[=:]\s*)("(?:[^"\\]|\\.)*"?|\\"[^"\\]*|'[^']*'?|[^\s&"',;]+)"#,
             )
             .ok()?,
         })
@@ -691,6 +696,48 @@ mod tests {
         assert!(!redacted.contains("cbdm_live_xyz987"));
         assert!(!redacted.contains("sk-ant-abcdefghijklmnop"));
         assert!(redacted.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redacts_every_issued_token_kind_bare_quoted_and_truncated() {
+        use cobordum_domain::bearer_token::{BearerTokenKind, format_bearer_token};
+        let secret = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v";
+        for kind in [
+            BearerTokenKind::Pat,
+            BearerTokenKind::Org,
+            BearerTokenKind::Daemon,
+            BearerTokenKind::Oauth,
+        ] {
+            let token = format_bearer_token(kind, secret).unwrap();
+            for raw in [
+                format!("rejected {token}."),
+                serde_json::json!({"message": token}).to_string(),
+                format!("next=%22{token}%22"),
+                format!("rejected {}", &token[..token.len() - 35]),
+            ] {
+                let redacted = redact_secrets_for_log(&raw);
+                assert!(!redacted.contains("A1b2C3"), "{redacted}");
+            }
+        }
+    }
+
+    #[test]
+    fn redacts_secret_json_members_and_keeps_their_neighbours() {
+        let body = serde_json::json!({
+            "error": "denied", "password": "two \"quoted\" words", "token": "opaque-value", "code": 7
+        })
+        .to_string();
+        for raw in [body.clone(), serde_json::json!({"body": body}).to_string()] {
+            let redacted = redact_secrets_for_log(&raw);
+            for secret in ["two", "opaque-value"] {
+                assert!(!redacted.contains(secret), "{redacted}");
+            }
+            assert!(redacted.contains("denied") && redacted.contains("code"));
+        }
+        assert_eq!(
+            redact_secrets_for_log("token = 'a b' next, secret: x"),
+            "token = [REDACTED] next, secret: [REDACTED]"
+        );
     }
 
     #[tokio::test]
