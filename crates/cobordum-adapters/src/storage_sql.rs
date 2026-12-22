@@ -181,6 +181,13 @@ fn normalize_sqlite_url(database_url: &str) -> String {
     }
 }
 
+/// The name in a `CREATE ... IF NOT EXISTS name` statement of the schema.
+fn created_object(sql: &str) -> DomainResult<&str> {
+    sql.split_once(" IF NOT EXISTS ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .ok_or_else(|| DomainError::internal("schema statement without a name"))
+}
+
 impl UnifiedSqlStore {
     /// Connects to either `sqlite://...` (or `:memory:`) or `postgres://...` and runs embedded migrations.
     pub async fn connect(database_url: &str) -> DomainResult<Self> {
@@ -557,7 +564,17 @@ impl UnifiedSqlStore {
                     sqlx::query(sql).execute(&mut **t).await.map_err(db_error)?;
                 }
                 WriteTx::Postgres(t) => {
-                    sqlx::query(sql).execute(&mut **t).await.map_err(db_error)?;
+                    // Even for an existing index, IF NOT EXISTS locks out all
+                    // writers of the table. A starting replica could then
+                    // deadlock with a running turn.
+                    let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+                        .bind(created_object(sql)?)
+                        .fetch_one(&mut **t)
+                        .await
+                        .map_err(db_error)?;
+                    if !exists {
+                        sqlx::query(sql).execute(&mut **t).await.map_err(db_error)?;
+                    }
                 }
             }
         }
@@ -2138,6 +2155,28 @@ mod tests {
             sqlx::query(sql).execute(pool).await.unwrap();
         }
         assert_plans(&store).await;
+        // A replica that starts must not wait for a running write, or both
+        // could block each other.
+        let mut writer = pool.begin().await.unwrap();
+        for sql in [
+            "UPDATE resources SET name = name WHERE id = 'actor1'",
+            "INSERT INTO agent_events VALUES ('agent', 5001, 'turn', 'model_output', '{}', '')",
+        ] {
+            sqlx::query(sql).execute(&mut *writer).await.unwrap();
+        }
+        // An event without a stream position makes only `migrate` lock writers out.
+        sqlx::query("INSERT INTO agent_event_stream VALUES ('agent', 1, 'agent', 1)")
+            .execute(pool)
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            StdDuration::from_secs(5),
+            UnifiedSqlStore::connect(url.as_str()),
+        )
+        .await
+        .expect("start waits for a writer")
+        .unwrap();
+        writer.rollback().await.unwrap();
         sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
             .await
