@@ -208,7 +208,7 @@ All outbound HTTP clients (model providers, webhooks, OTel exporters, MCP server
 4. **Hardened HTTP Client Construction**:
    - `.no_proxy()` disables `HTTP_PROXY`/`HTTPS_PROXY` environment proxy bypasses.
    - `.redirect(reqwest::redirect::Policy::none())` prevents 3xx redirects to internal targets.
-   - URL validation (`validate_endpoint_url`) caps length at 2,048 bytes, forbids userinfo and fragments, rejects IPv6 zone IDs (`%`), and enforces `https://` unless explicitly allowlisted for local/private HTTP.
+   - URL validation (`validate_endpoint_url`) caps length at 2,048 bytes, forbids userinfo and fragments, rejects IPv6 zone IDs (`%`), and enforces `https://` unless explicitly allowlisted for local/private HTTP. A private IP literal needs its CIDR. A hostname needs an exact `http://hostname:port` item in addition to the CIDR of its addresses, and is refused if it resolves to a public address.
    - `read_bounded_response` streams bodies incrementally with a hard byte cap to prevent upstream OOM attacks.
 
 ---

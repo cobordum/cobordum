@@ -185,6 +185,8 @@ docker compose up
 
 PostgreSQL is published on `127.0.0.1:55432` and Cobordum listens on `127.0.0.1:8000` (API) and `127.0.0.1:9090` (metrics).
 
+The container calls Ollama on the Docker host at `http://host.docker.internal:11434`. With Docker Engine on Linux, start Ollama with `OLLAMA_HOST=0.0.0.0`, or it accepts only loopback connections. For another plain HTTP endpoint, set `OLLAMA_BASE_URL` and allow it in [`COBORDUM_PRIVATE_ENDPOINT_CIDRS`](./cli-and-api-reference.md). Do the same if your Docker host has an address outside the ranges in `compose.yaml`.
+
 ---
 
 ## 6. Bootstrap a Server via HTTP API

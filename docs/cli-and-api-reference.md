@@ -80,7 +80,7 @@ When `--url` (or `COBORDUM_URL`) is omitted, `cobordum run`, `cobordum swarm run
 | `COBORDUM_ALLOW_LOCAL_HOST_EXEC` | Optional (`0`) | Set `1`/`true` to allow local worker-host `run_command` execution (ignored in Zone A / `audit-verify`). A background job that still holds the output open 2 seconds after the command exits is stopped. |
 | `COBORDUM_DOCKER_POOLS_ENABLED` | Optional (`0`) | Set `1` to enable the `docker` machine pool provider. |
 | `COBORDUM_ALLOW_SIMULATED_PROVIDERS` | Dev only (`0`) | Requires `COBORDUM_ALLOW_INSECURE_DEV_DEFAULTS=1`; enables `mode: local_simulated` machine pools. |
-| `COBORDUM_PRIVATE_ENDPOINT_CIDRS` | Optional | Comma-separated CIDR allowlist for internal/private endpoints under SSRF protection. |
+| `COBORDUM_PRIVATE_ENDPOINT_CIDRS` | Optional | Comma-separated allowlist for internal/private endpoints under SSRF protection. An item is an IP or CIDR with an optional port (`10.0.1.0/24:11434`, `[fd12::/48]:11434`), or `http://hostname:port` to permit plain HTTP to that exact name and port. A hostname also needs the CIDR of each address it resolves to. For example, `http://ollama:11434,10.0.0.0/8:11434`. |
 | `COBORDUM_OAUTH_ALLOWED_REDIRECT_ORIGINS` | Optional | Comma-separated `https://` allowlist origins for OAuth 2.0 PKCE `redirect_uri`. |
 | `COBORDUM_OIDC_ISSUER` / `COBORDUM_OIDC_NAME` | Optional | Advertise an external OIDC SSO connector via `GET /api/auth/connectors`. This only publishes the issuer for a client or proxy that handles SSO itself. Cobordum has no sign-in exchange for it. |
 | `COBORDUM_EMAIL_WEBHOOK_URL` / `_FROM` / `_API_KEY` | Optional | HTTP email delivery adapter (defaults to console logger if unset). |

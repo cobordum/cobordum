@@ -3719,6 +3719,52 @@ mod tests {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
+    /// compose.yaml points at Ollama on the Docker host. Its own defaults must
+    /// let that endpoint through, on that port only.
+    #[test]
+    fn compose_defaults_allow_exactly_the_configured_ollama_endpoint() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compose.yaml");
+        let compose: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let service = &compose["services"]["cobordum"];
+        let default = |name: &str| {
+            service["environment"][name]
+                .as_str()
+                .and_then(|v| v.strip_prefix(&format!("${{{name}:-")))
+                .and_then(|v| v.strip_suffix('}'))
+                .unwrap()
+                .to_owned()
+        };
+        let policy =
+            SsrfPolicy::parse_allowlist(&default("COBORDUM_PRIVATE_ENDPOINT_CIDRS"), true).unwrap();
+        let url = policy
+            .validate_endpoint_url(&default("OLLAMA_BASE_URL"), "model_provider")
+            .unwrap();
+        let (host, port) = (url.host_str().unwrap(), url.port().unwrap());
+        // Docker Engine, Docker Desktop (both families), Colima and OrbStack.
+        for gateway in [
+            "172.17.0.1",
+            "192.168.65.254",
+            "fdc4:f303:9324::254",
+            "192.168.5.2",
+            "0.250.250.254",
+        ] {
+            let ip = gateway.parse().unwrap();
+            assert!(policy.is_resolved_ip_allowed(host, ip, port), "{gateway}");
+            assert!(!policy.is_ip_allowed(ip, 80), "{gateway}");
+        }
+        assert!(
+            policy
+                .validate_endpoint_url("http://host.docker.internal:8000", "webhook")
+                .is_err()
+        );
+        // Docker Engine on Linux defines the name only on request.
+        assert_eq!(
+            service["extra_hosts"][0],
+            "host.docker.internal:host-gateway"
+        );
+    }
+
     #[test]
     fn cli_parses_global_server_flags_after_subcommand_and_new_options() {
         // Global server flags after `serve`

@@ -37,6 +37,11 @@ services:
       COBORDUM_SANDBOX_MODE: ${COBORDUM_SANDBOX_MODE:-direct}
       COBORDUM_LOG_JSON: "true"
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      # Ollama on the Docker host: plain HTTP to that name, and the address it has with Docker Engine,
+      # Docker Desktop, Colima and OrbStack. Only port 11434. Set both variables for another endpoint.
+      COBORDUM_PRIVATE_ENDPOINT_CIDRS: "${COBORDUM_PRIVATE_ENDPOINT_CIDRS:-http://host.docker.internal:11434,172.16.0.0/12:11434,192.168.65.0/24:11434,[fdc4:f303:9324::/48]:11434,192.168.5.0/24:11434,0.250.250.0/24:11434}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "${COBORDUM_BIND_ADDR:-127.0.0.1}:8000:8000"
       - "127.0.0.1:9090:9090"
