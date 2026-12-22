@@ -364,7 +364,7 @@ cobordum-daemon --state-dir /var/lib/cobordum-daemon/staging status
 cobordum-daemon --state-dir /var/lib/cobordum-daemon/prod status
 ```
 
-Each instance maintains its own `0o700` state directory (`config.json` with `0o600`, PID file, `skills/` cache, and Unix domain IPC socket — defaulting to `<state-dir>/daemon.sock`).
+Each instance maintains its own `0o700` state directory (`config.json` with `0o600`, `daemon.lock`, PID file, `skills/` cache, and Unix domain IPC socket — defaulting to `<state-dir>/daemon.sock`).
 
 ### Important Implementation Boundary: What `cobordum-daemon` Executes Today vs. `run_command`
 

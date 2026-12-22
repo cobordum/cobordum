@@ -312,6 +312,7 @@ async fn fixture_with_database(
         ipc_socket: dir.join("fixture.sock"),
         require_pqc_grants: mode == SandboxIsolationMode::DualSandbox,
         broker_pubkey_json: None,
+        ws_connect_timeout: WS_CONNECT_TIMEOUT,
     };
     (
         Fixture {

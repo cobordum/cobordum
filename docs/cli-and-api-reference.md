@@ -103,7 +103,7 @@ Unlike `cobordum`, these top-level `cobordum-daemon` CLI flags are **not** globa
 |---|---|---|---|
 | `--api-url <URL>` | `COBORDUM_API_URL` | `http://localhost:8000/api/v1` | Cobordum control-plane `/api/v1` base URL. |
 | `--machine-token <TOKEN>` | `COBORDUM_MACHINE_TOKEN` | *(from `config.json`)* | Machine daemon bearer token (`cobordum_daemon_v1_...`). Prefer env var over CLI arg so tokens stay out of `ps`. |
-| `--state-dir <DIR>` | `COBORDUM_DAEMON_STATE_DIR` | `~/.cobordum-daemon` | `0o700` directory holding `config.json` (`0o600`), PID file, IPC socket, and `skills/` cache. |
+| `--state-dir <DIR>` | `COBORDUM_DAEMON_STATE_DIR` | `~/.cobordum-daemon` | `0o700` directory holding `config.json` (`0o600`), `daemon.lock`, PID file, IPC socket, and `skills/` cache. |
 | `--ipc-socket <PATH>` | `COBORDUM_DAEMON_IPC_SOCK` | `<state-dir>/daemon.sock` | Local Unix domain socket path for `cobordum-daemon call`. |
 | `--broker-pubkey-json <JSON\|@PATH>` | `COBORDUM_BROKER_PUBKEY_JSON` | *(fetched/optional)* | Control-plane PQC public key JSON string or `@/path/to/pubkeys.json`. |
 | `--require-pqc-grants` | `COBORDUM_REQUIRE_PQC_GRANTS` | `false` | Require cryptographically verified `Ed25519+ML-DSA-65` `ExecutionGrant` + `ExecutionIntent` on every `ProcessOffer`. |
@@ -112,13 +112,15 @@ Unlike `cobordum`, these top-level `cobordum-daemon` CLI flags are **not** globa
 
 | # | Subcommand | Flags / Args | Purpose |
 |---|---|---|---|
-| 1 | `install` | `[--release-manifest-url <URL>] [--no-start]` | Persists atomic `0o600` `config.json` in `--state-dir` and starts the daemon in the background (unless `--no-start`). |
-| 2 | `start` *(alias: `run`)* | `[--no-service]` | Runs the outbound HTTPS + WebSocket daemon loop, heartbeat monitor, bounded child-process supervisor, and Unix IPC listener (default subcommand when none is specified). |
-| 3 | `stop` | — | Stops the running daemon process using its PID file and cleans up the IPC socket. |
+| 1 | `install` | `[--release-manifest-url <URL>] [--no-start]` | Persists atomic `0o600` `config.json` in `--state-dir` and starts the daemon in the background (unless `--no-start`). A daemon already running in that directory is stopped first. Fails if the new daemon does not come up. |
+| 2 | `start` *(alias: `run`)* | `[--no-service]` | Runs the outbound HTTPS + WebSocket daemon loop, heartbeat monitor, bounded child-process supervisor, and Unix IPC listener (default subcommand when none is specified). Fails if a daemon already runs in the same `--state-dir`. |
+| 3 | `stop` | — | Stops the daemon that owns `--state-dir` and cleans up the PID file and IPC socket. A stale PID file is ignored. |
 | 4 | `restart` | — | Stops the running daemon and spawns a fresh background instance using persisted config (passing token via env, never argv). |
 | 5 | `status` | — | Prints JSON status (`status`, `pid`, `configured`, `api_url`, `ipc_socket`, `ipc_socket_exists`, `state_dir`). |
 | 6 | `uninstall` | `--yes` *(required)* | Stops the daemon and removes `config.json`, PID file, IPC socket, and local `skills/` cache. |
 | 7 | `call` | `<TOOL> [INPUT_JSON]` | Sends a programmatic `ToolCallOffer` over the running daemon's local Unix IPC socket (reads optional `COBORDUM_PROCESS_ID` env var; defaults `INPUT_JSON` to `{}`) and prints the resulting `ToolCallReport`. |
+
+One daemon runs per state directory. It holds a kernel lock on `daemon.lock` until it exits, even after a crash. Do not delete that file while a daemon runs. Subcommands print JSON on stdout. All logs go to stderr, also for a daemon in the foreground.
 
 ### Daemon HTTP protocol
 
