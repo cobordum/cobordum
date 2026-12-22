@@ -164,14 +164,22 @@ pub(super) async fn parse_openai_chat_sse_stream(
         let Some(choice) = chat_choice(&chunk)? else {
             return Ok(true);
         };
-        if reason.is_some() {
+        let delta = &choice["delta"];
+        let finish = &choice["finish_reason"];
+        if let Some((ended, _)) = &reason {
+            // OpenRouter repeats the choice without content next to the usage.
+            let empty = ["content", "reasoning", "reasoning_content", "refusal"]
+                .iter()
+                .all(|name| delta[name].is_null() || delta[name] == "");
+            if empty && calls_in(delta)?.is_empty() && (finish.is_null() || finish == ended) {
+                return Ok(true);
+            }
             return Err(upstream("chat choice after finish_reason"));
         }
-        if !choice["finish_reason"].is_null() {
+        if !finish.is_null() {
             // The usage follows, even if the reason is unsupported.
-            reason = Some(chat_reason(choice["finish_reason"].as_str()));
+            reason = Some((finish.clone(), chat_reason(finish.as_str())));
         }
-        let delta = &choice["delta"];
         draft.chat_content(delta);
         for tc in calls_in(delta)? {
             let idx = index(&tc["index"])?;
@@ -197,7 +205,10 @@ pub(super) async fn parse_openai_chat_sse_stream(
     .await?;
     let usage = draft.usage.clone();
     reason
-        .unwrap_or_else(|| Err(upstream("chat stream missing finish_reason")))
+        .map_or_else(
+            || Err(upstream("chat stream missing finish_reason")),
+            |(_, reason)| reason,
+        )
         .and_then(|reason| draft.finish(req, reason))
         .map_err(|e| billed(e, usage))
 }

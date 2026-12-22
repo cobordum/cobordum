@@ -611,6 +611,35 @@ async fn multiline_sse_and_trailing_usage_preserve_cached_totals() {
 }
 
 #[tokio::test]
+async fn openrouter_repeats_an_empty_choice_next_to_the_usage() {
+    let last = |choice: Value| {
+        sse(&[
+            json!({"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}]}),
+            json!({"choices":[choice],"usage":{"prompt_tokens":10,"completion_tokens":5}}),
+        ]) + "data: [DONE]\n\n"
+    };
+    for finish in [json!("stop"), json!(null)] {
+        let choice = json!({"index":0,"delta":{"role":"assistant","content":""},
+            "finish_reason":finish,"native_finish_reason":finish});
+        let resp = invoke(Chat, true, last(choice)).await.unwrap();
+        assert_stop(&resp, ModelOutputStopReason::EndTurn);
+        assert_eq!(resp.text, "ok");
+        assert_eq!(resp.usage.input_tokens_total, 10);
+        assert_eq!(resp.usage.output_tokens_total, 5);
+    }
+    for choice in [
+        json!({"index":0,"delta":{"content":"more"},"finish_reason":null}),
+        json!({"index":0,"delta":{"reasoning":"more"},"finish_reason":"stop"}),
+        json!({"index":0,"delta":{"tool_calls":[{"index":0}]},"finish_reason":"stop"}),
+        json!({"index":0,"delta":{"content":""},"finish_reason":"length"}),
+    ] {
+        let error = invoke(Chat, true, last(choice.clone())).await.unwrap_err();
+        assert!(error.message.contains("after finish_reason"), "{choice}");
+    }
+}
+
+#[tokio::test]
 async fn requests_preserve_instructions_policy_and_per_route_options() {
     use ModelApiVariant::{Default as Direct, Openrouter};
     for (fmt, variant) in [
