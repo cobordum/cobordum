@@ -109,6 +109,7 @@ impl EvalLearningService {
                     "generation": generation.generation,
                     "outcome": generation.outcome,
                     "delta_pct": generation.delta_pct,
+                    "untrusted_lessons": generation.untrusted_lessons,
                     "candidate_score_pct": generation.candidate_score_pct,
                     "base_eval_run_id": generation.base_eval_run_id,
                     "candidate_eval_run_id": generation.candidate_eval_run_id,
@@ -123,7 +124,7 @@ impl EvalLearningService {
             .await?;
         tx.insert(&row).await?;
         if let Some(store) = lesson_store
-            && cycle.generations.iter().any(|g| g.outcome.is_promoted())
+            && cycle.generations.iter().any(publishes_lessons)
         {
             // A rename or delete while the model ran must not retarget a
             // configured store name, even if a replacement now exists.
@@ -137,7 +138,7 @@ impl EvalLearningService {
                 .ok_or_else(|| {
                     DomainError::conflict("lesson memory store changed during learning")
                 })?;
-            for generation in cycle.generations.iter().filter(|g| g.outcome.is_promoted()) {
+            for generation in cycle.generations.iter().filter(|g| publishes_lessons(g)) {
                 let path = format!("lessons/{}/gen-{}.md", cycle.id, generation.generation);
                 tx.stage_memory_file(
                     store.id,
@@ -156,6 +157,10 @@ impl EvalLearningService {
         }
         self.audit.commit_with_audit(tx, entries).await
     }
+}
+
+fn publishes_lessons(generation: &LearningGenerationRecord) -> bool {
+    generation.outcome.is_promoted() && !generation.untrusted_lessons
 }
 
 fn lesson_text(generation: &LearningGenerationRecord) -> Bytes {

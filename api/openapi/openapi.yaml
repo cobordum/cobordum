@@ -12559,6 +12559,9 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/DistilledLesson'
+        untrusted_lessons:
+          type: boolean
+          description: Present and true if the lessons can repeat untrusted content that an evaluated agent read. They are then not saved to lesson_memory_store. Review them before using the promoted config.
         outcome:
           type: string
           enum: [promoted, rolled_back, converged_target_reached, converged_no_marginal_gain]
