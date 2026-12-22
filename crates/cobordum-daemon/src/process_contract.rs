@@ -37,8 +37,19 @@ use cobordum_ports::machine_provider::LocalExecPort;
 use cobordum_ports::model_provider::*;
 use serde_json::{Value, json};
 
+/// The second field moves the application's clock forward, in minutes.
 #[derive(Default)]
-struct Script(Mutex<Option<ModelToolCallRequest>>);
+struct Script(
+    Mutex<Option<ModelToolCallRequest>>,
+    std::sync::atomic::AtomicI64,
+);
+
+impl cobordum_ports::clock::ClockPort for Script {
+    fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        let minutes = self.1.load(std::sync::atomic::Ordering::SeqCst);
+        SystemClock.now() + chrono::Duration::minutes(minutes)
+    }
+}
 
 #[async_trait]
 impl ModelProviderPort for Script {
@@ -218,7 +229,7 @@ async fn scripted_app(mode: SandboxIsolationMode, url: &str) -> (Application, Ar
             sandbox_mode: mode,
             ..Default::default()
         },
-        clock: Arc::new(SystemClock),
+        clock: script.clone(),
         ids: Arc::new(SystemIdGenerator),
         resources: store.clone(),
         events: store.clone(),
@@ -1122,6 +1133,55 @@ async fn failed_provider_rollback_preserves_id_without_issuing_credentials() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn unconfirmed_docker_create_keeps_its_quota_until_it_is_removed_by_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (f, _) = fixture(SandboxIsolationMode::Direct, tmp.path()).await;
+    let provider = MockServer::start().await;
+    let (pool, _) = pool_fixture(&f, &provider, SandboxProviderKind::Docker).await;
+    Mock::given(method("POST"))
+        .and(path("/containers/create"))
+        .respond_with(ResponseTemplate::new(201).set_body_string("cut off"))
+        .expect(1)
+        .mount(&provider)
+        .await;
+    let create = f.call("create_machine", json!({})).await;
+    assert_eq!(create.outcome, Some(ToolCallOutcome::Failed));
+    let machines = || async {
+        f.app
+            .deps
+            .resources
+            .list(KIND_MACHINE, None, None, Some(&pool.encode()), false)
+            .await
+            .unwrap()
+    };
+    let rows = machines().await;
+    assert_eq!(rows.len(), 1);
+    let name = rows[0].name.clone().unwrap();
+    assert_eq!(rows[0].state.as_deref(), Some("deleting"));
+    assert_eq!(rows[0].payload["provider_resource_id"], name);
+    assert_eq!(
+        rows[0].payload["lifecycle"]["reason"],
+        "provision_unconfirmed"
+    );
+    // The reservation still counts, and an early 404 would prove nothing.
+    let create = f.call("create_machine", json!({})).await;
+    assert_eq!(create.outcome, Some(ToolCallOutcome::Failed));
+    f.app.platform.run_maintenance_cycle().await.unwrap();
+    assert_eq!(machines().await.len(), 1);
+    provider.verify().await;
+    provider.reset().await;
+    Mock::given(method("DELETE"))
+        .and(path(format!("/containers/{name}")))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&provider)
+        .await;
+    f.script.1.store(6, std::sync::atomic::Ordering::SeqCst);
+    f.app.platform.run_maintenance_cycle().await.unwrap();
+    assert!(machines().await.is_empty());
 }
 
 #[tokio::test]

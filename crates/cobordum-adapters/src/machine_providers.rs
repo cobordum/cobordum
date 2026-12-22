@@ -690,25 +690,44 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
         }
         builder = Self::apply_auth(builder, spec.auth, req.credentials.as_ref());
 
+        // The resource may exist although no usable response arrived.
+        let ambiguous = |error: DomainError| ProvisionError {
+            error,
+            pending_cleanup: req
+                .provider
+                .resource_id_is_allocation_name()
+                .then(|| req.allocation_name.clone()),
+        };
         let resp = builder.send().await.map_err(|e| {
-            DomainError::new(
+            let error = DomainError::new(
                 ErrorCode::UpstreamUnavailable,
                 format!("provider {:?} provision request failed: {e}", req.provider),
-            )
+            );
+            if e.is_connect() {
+                error.into()
+            } else {
+                ambiguous(error)
+            }
         })?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(DomainError::new(
+            let error = DomainError::new(
                 ErrorCode::UpstreamUnavailable,
                 format!(
                     "provider {:?} provision failed with HTTP {status}",
                     req.provider
                 ),
-            )
-            .into());
+            );
+            return Err(
+                if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT {
+                    ambiguous(error)
+                } else {
+                    error.into()
+                },
+            );
         }
-        let body = Self::read_provider_json(resp).await?;
-        let outcome = Self::extract_provision_outcome(req.provider, &body)?;
+        let body = Self::read_provider_json(resp).await.map_err(ambiguous)?;
+        let outcome = Self::extract_provision_outcome(req.provider, &body).map_err(ambiguous)?;
 
         // A Docker create acknowledgement identifies a stopped resource.
         // On failed start, compensate only for the ID actually returned.
@@ -1439,8 +1458,43 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(err.error.code, ErrorCode::UpstreamUnavailable);
+            // The container may exist. Docker also finds it by its name.
+            let name = sample_req(SandboxProviderKind::Docker, "").allocation_name;
+            assert_eq!(err.pending_cleanup, Some(name));
             assert_eq!(server.received_requests().await.unwrap().len(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn only_an_ambiguous_docker_create_leaves_a_resource_to_clean_up() {
+        let provider = UnifiedMachinePoolProvider::new(loopback_ssrf()).unwrap();
+        for (kind, status, pending) in [
+            (SandboxProviderKind::Docker, 500, true),
+            (SandboxProviderKind::Docker, 408, true),
+            (SandboxProviderKind::Docker, 404, false),
+            (SandboxProviderKind::Docker, 409, false),
+            (SandboxProviderKind::E2b, 503, false),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            let err = provider
+                .provision(sample_req(kind, &server.uri()))
+                .await
+                .unwrap_err();
+            assert_eq!(err.pending_cleanup.is_some(), pending, "{kind:?} {status}");
+        }
+        // Nothing was sent, so nothing can exist.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let err = provider
+            .provision(sample_req(SandboxProviderKind::Docker, &url))
+            .await
+            .unwrap_err();
+        assert_eq!(err.pending_cleanup, None);
     }
 
     #[test]

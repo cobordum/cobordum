@@ -1113,6 +1113,114 @@ async fn launch_provider_failure_is_recorded_and_never_automatically_replayed() 
     );
 }
 
+/// A worker that stops during the provider call looks the same to maintenance
+/// as one that is only very late. Neither may publish after the reclaim.
+#[tokio::test]
+async fn interrupted_allocation_is_reclaimed_by_name_and_a_late_response_publishes_nothing() {
+    use axum::{Json, Router, http::StatusCode, routing::post};
+    use std::sync::atomic::Ordering::SeqCst;
+    use tokio::sync::Notify;
+    for kind in [SandboxProviderKind::Docker, SandboxProviderKind::E2b] {
+        let docker = kind == SandboxProviderKind::Docker;
+        let tmp = tempfile::tempdir().unwrap();
+        let (f, _) = fixture(SandboxIsolationMode::Direct, tmp.path()).await;
+        let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (arrive, go, log) = (started.clone(), release.clone(), deleted.clone());
+        let create = move || async move {
+            arrive.notify_one();
+            go.notified().await;
+            Json(json!({"Id":"late-id","sandboxID":"late-id"}))
+        };
+        let endpoint = Router::new()
+            .route("/containers/create", post(create.clone()))
+            .route("/sandboxes", post(create).get(|| async { "ok" }))
+            .fallback(move |request: axum::extract::Request| async move {
+                if request.method() == axum::http::Method::DELETE {
+                    log.lock().unwrap().push(request.uri().path().to_owned());
+                }
+                StatusCode::NO_CONTENT
+            });
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(socket, endpoint).await.unwrap() });
+        let (org, project) = (f.agent.org_id, f.agent.project_id);
+        let pool = f
+            .app
+            .platform
+            .create_machine_pool(
+                &f.ctx,
+                org,
+                "sandbox",
+                kind,
+                json!({"api_base_url":url}),
+                None,
+            )
+            .await
+            .unwrap();
+        f.app
+            .platform
+            .create_grant(&f.ctx, org, project, KIND_POOL_GRANT, pool.id, json!({}))
+            .await
+            .unwrap();
+        let config=f.app.agent_runtime.create_agent_config(&f.ctx,org,project,
+            "instruction: fixture\nmodel: {provider_config: local-ollama, name: mock}\nmachine_sources: [{machine_pool_name: sandbox, initial_num_machines: 1}]",
+            ConfigSourceFormat::Yaml).await.unwrap();
+        let store = &f.app.deps.resources;
+        let launch = f.app.agent_runtime.launch_agent(
+            &f.ctx, org, project, config.id, None, None, None, None, false,
+        );
+        let maintain = async {
+            started.notified().await;
+            f.script.1.store(14, SeqCst);
+            f.app.platform.run_maintenance_cycle().await.unwrap();
+            let pool = pool.id.encode();
+            let rows = || store.list(KIND_MACHINE, None, None, Some(&pool), false);
+            let row = rows().await.unwrap().pop().unwrap();
+            assert_eq!(row.state.as_deref(), Some("provisioning"));
+            f.script.1.store(16, SeqCst);
+            f.app.platform.run_maintenance_cycle().await.unwrap();
+            let left = rows().await.unwrap();
+            if docker {
+                assert!(left.is_empty());
+                let removed = format!("/containers/{}", row.name.clone().unwrap());
+                assert_eq!(*deleted.lock().unwrap(), [removed]);
+            } else {
+                // The ID is unknown: keep the record and its quota.
+                assert_eq!(left, std::slice::from_ref(&row));
+                assert!(deleted.lock().unwrap().is_empty());
+            }
+            release.notify_one();
+            row
+        };
+        let (launched, row) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(launch, maintain)
+        })
+        .await
+        .unwrap();
+        let (agent, _) = launched.unwrap();
+        let jobs = store
+            .list(
+                "initial_machines",
+                None,
+                None,
+                Some(&agent.id.encode()),
+                false,
+            )
+            .await
+            .unwrap();
+        let expected = if docker { "failed" } else { "completed" };
+        assert_eq!(jobs[0].state.as_deref(), Some(expected));
+        for credential in [KIND_DAEMON_TOKEN, KIND_MACHINE_GRANT] {
+            let issued = store
+                .list(credential, None, None, Some(&row.id), false)
+                .await
+                .unwrap();
+            assert_eq!(issued.is_empty(), docker, "{credential}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn cron_profile_launch_stages_initial_machine_with_input_and_rolls_back_without_profile() {
     use cobordum_app::agent_runtime_service::{KIND_AGENT, KIND_AGENT_INPUT, KIND_AGENT_PROFILE};

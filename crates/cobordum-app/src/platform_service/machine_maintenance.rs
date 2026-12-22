@@ -7,6 +7,11 @@ use cobordum_ports::machine_provider::ProviderRuntimeState;
 use cobordum_domain::error::ErrorCode;
 use cobordum_ports::storage::{ResourceFilter, ResourceWritePort};
 
+/// Well above the time limits of create, start and rollback together.
+const INTERRUPTED_ALLOCATION_MINUTES: i64 = 15;
+/// A create request can still be running after its client gave up.
+const UNCONFIRMED_ALLOCATION_GRACE_MINUTES: i64 = 5;
+
 async fn maintenance_pool(
     deps: &AppDeps,
     secrets: &SecretSkillMemoryService,
@@ -81,6 +86,52 @@ impl PlatformService {
             }
         }
         Ok(confirmed)
+    }
+
+    /// A worker that stops during a provider call leaves its reservation behind.
+    /// If the provider knows the resource by our name, queue its removal. The
+    /// exact snapshot check prevents a late response from publishing it. For
+    /// other providers the ID is unknown, so keep the quota for the operator.
+    pub(super) async fn maint_reclaim_interrupted_allocations(
+        &self,
+        now: DateTime<Utc>,
+    ) -> DomainResult<()> {
+        let mut rows = StateRows::new(self.deps.resources.as_ref(), KIND_MACHINE, "provisioning");
+        while let Some(row) = rows.next().await? {
+            let Some(mut machine) = scoped_machine(&row) else {
+                continue;
+            };
+            if machine.kind != MachineKind::Pool
+                || now.signed_duration_since(row.created_at)
+                    < chrono::Duration::minutes(INTERRUPTED_ALLOCATION_MINUTES)
+            {
+                continue;
+            }
+            let by_name = maintenance_pool(&self.deps, &self.secret_skill_memory, &machine)
+                .await
+                .is_ok_and(|(pool, _)| pool.provider.resource_id_is_allocation_name());
+            if !by_name {
+                tracing::warn!(machine_id = %machine.id, name = %machine.name,
+                    "interrupted allocation needs an operator: look for this machine at the provider");
+                continue;
+            }
+            self.runtime.abandon_initial_machine(&machine).await?;
+            machine.provider_resource_id = Some(machine.name.clone());
+            machine.lifecycle.reason = "provision_unconfirmed".into();
+            machine.status = MachineStatus::Deleting;
+            machine.updated_at = now;
+            let pending = StoredResource {
+                state: Some("deleting".into()),
+                payload: serde_json::json!(&machine),
+                updated_at: now,
+                ..row.clone()
+            };
+            self.deps
+                .resources
+                .compare_and_write(vec![(Some(row), pending)])
+                .await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn maint_remove_pool_machines(
@@ -357,6 +408,13 @@ async fn finish_machine_deletion(
     now: DateTime<Utc>,
 ) -> DomainResult<bool> {
     if machine.kind != MachineKind::Pool {
+        return Ok(false);
+    }
+    // Until then, a 404 does not prove that the resource will not appear.
+    if machine.allocation_unconfirmed()
+        && now.signed_duration_since(row.created_at)
+            < chrono::Duration::minutes(UNCONFIRMED_ALLOCATION_GRACE_MINUTES)
+    {
         return Ok(false);
     }
     let mut claimed = row.clone();

@@ -639,6 +639,7 @@ impl PlatformService {
             self.maint_cleanup_inbox(now).await?;
         let purged_memory_files = self.maint_cleanup_memory_files().await?;
         let provisioned_machines = self.maint_provision_pool_machines().await?;
+        self.maint_reclaim_interrupted_allocations(now).await?;
         let cleaned_pool_machines = self.maint_remove_pool_machines("deleting", now).await?;
         let (deleted_idle_machines, protected_machines) =
             self.maint_delete_idle_pool_machines(now).await?;

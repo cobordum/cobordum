@@ -446,9 +446,7 @@ async fn maintenance_retains_shutdown_while_finishing_a_cycle() {
 async fn worker_and_maintenance_serve_their_own_metrics_until_they_stop() {
     for role in [RuntimeRole::UnifiedWorker, RuntimeRole::Maintenance] {
         let app = compose("sqlite::memory:", role, "worker").await;
-        app.deps
-            .metrics
-            .record_contract_verdict("denied");
+        app.deps.metrics.record_contract_verdict("denied");
         let listener = bind_role_metrics("127.0.0.1:0".parse().ok()).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, mut rx) = watch::channel(false);

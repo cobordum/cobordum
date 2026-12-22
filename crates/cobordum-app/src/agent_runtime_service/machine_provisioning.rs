@@ -408,7 +408,12 @@ impl AgentRuntimeService {
         mut machine: Machine,
     ) -> DomainResult<()> {
         machine.status = MachineStatus::Deleting;
-        machine.lifecycle.reason = "provision_failed".into();
+        machine.lifecycle.reason = if machine.allocation_unconfirmed() {
+            "provision_unconfirmed"
+        } else {
+            "provision_failed"
+        }
+        .into();
         let pending = StoredResource {
             state: Some("deleting".into()),
             payload: json!(&machine),
