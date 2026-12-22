@@ -191,6 +191,40 @@ fn a_daemon_from_before_the_lock_is_recognised_by_its_socket() {
 }
 
 #[test]
+fn restart_stops_an_earlier_daemon_that_listens_elsewhere() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let _cleanup = Installed(dir);
+    let socket = dir.join("daemon.sock");
+    let mut old = Reaped(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "unlocked_daemon_stand_in"])
+            .env("STAND_IN_SOCKET", &socket)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    std::fs::write(dir.join("daemon.pid"), old.0.id().to_string()).unwrap();
+    eventually("the stand-in must listen", || socket.exists());
+    let restart = daemon(dir)
+        .arg("--ipc-socket")
+        .arg(dir.join("new.sock"))
+        .arg("restart")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while old.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the old daemon kept running");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        json(&restart.wait_with_output().unwrap())["status"],
+        "restarted"
+    );
+}
+
+#[test]
 fn stop_keeps_diagnostics_out_of_its_json() {
     let tmp = tempfile::tempdir().unwrap();
     let lock = std::fs::File::create(tmp.path().join("daemon.lock")).unwrap();

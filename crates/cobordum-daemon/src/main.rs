@@ -1799,6 +1799,13 @@ fn connection_settings(
     )
 }
 
+/// Where the running daemon listens, whatever this command line says.
+fn saved_socket(state_dir: &Path, saved: Option<&DaemonConfigFile>) -> PathBuf {
+    saved
+        .and_then(|saved| saved.ipc_socket.as_ref())
+        .map_or_else(|| state_dir.join("daemon.sock"), PathBuf::from)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Subcommands print JSON on stdout.
@@ -1878,12 +1885,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
             );
             if !no_start {
-                // The running daemon listens where the previous install said.
-                let running_socket = saved_cfg
-                    .as_ref()
-                    .and_then(|c| c.ipc_socket.as_ref())
-                    .map_or_else(|| state_dir.join("daemon.sock"), PathBuf::from);
-                instance::stop(&state_dir, &running_socket).await?;
+                instance::stop(&state_dir, &saved_socket(&state_dir, saved_cfg.as_ref())).await?;
                 let pid = instance::spawn_installed(&state_dir, Vec::new()).await?;
                 println!(
                     "{}",
@@ -1905,8 +1907,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         DaemonCommand::Restart => {
-            // The running daemon listens where its configuration says.
-            instance::stop(&state_dir, &ipc_socket).await?;
+            instance::stop(&state_dir, &saved_socket(&state_dir, saved_cfg.as_ref())).await?;
             let installed = load_config_file(&state_dir).is_some();
             if !installed && cli.machine_token.is_none() {
                 return Err(format!(
