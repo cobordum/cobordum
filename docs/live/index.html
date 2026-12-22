@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cobordum in twelve jobs</title>
+<meta name="claude:search" content="A scrolling 3D story that explains Cobordum, a self-hosted platform for running AI agents. Twelve use cases go from one agent answering a question to a software factory, remote machines and a tamper-evident log. Bright toy-like islands with small orange agents; an animated product explainer or interactive tour.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Figtree:wght@400;500;600&family=Gabarito:wght@600;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light;--sky:#8cc8ff;--ink:#0b1b3a;--soft:#21375f;--code:#0b1b3a;--codeink:#eaf4ff}
+body.night{--sky:#16224f;--ink:#fff;--soft:#c9d6ff;--code:#0a1230}
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--sky);color:var(--ink);font:500 17px/1.5 Figtree,system-ui,sans-serif;overflow-x:clip;transition:background-color .9s,color .6s}
+#world,#tags{position:fixed;inset:0;width:100%;height:100%;pointer-events:none}
+#tags{overflow:hidden}
+main{position:relative}
+header{position:absolute;z-index:3;top:0;left:0;padding:22px max(5vw,20px);font:700 22px/1 Gabarito,Figtree,sans-serif}
+section{min-height:125vh;display:flex;align-items:center;padding:90px max(5vw,20px)}
+section>div{width:min(430px,38vw)}
+#start{min-height:100vh}
+h1,h2{font-family:Gabarito,Figtree,sans-serif;font-weight:700;line-height:1.04;margin:0 0 16px;text-wrap:balance}
+h1{font-size:clamp(38px,4.3vw,60px)}h2{font-size:clamp(31px,3.1vw,44px)}
+p{margin:0 0 14px;color:var(--soft);text-wrap:pretty}
+p.lead{font-size:20px;line-height:1.42;color:var(--ink)}
+.size{display:inline-block;font-weight:600;font-size:15px;color:#0b1b3a;background:#ffd23f;border-radius:8px;padding:4px 11px;margin:0 0 16px}
+pre{margin:18px 0 0;padding:14px 16px;border-radius:12px;background:var(--code);color:var(--codeink);font:400 14px/1.6 "DM Mono",ui-monospace,monospace;overflow-x:auto}
+pre b{font-weight:500;color:#ffd23f}
+small{display:block;margin-top:10px;font-size:14px;line-height:1.45;color:var(--soft)}
+a{color:inherit;text-underline-offset:3px}
+a:focus-visible{outline:3px solid #ffd23f;outline-offset:4px;border-radius:6px}
+.go{display:inline-flex;align-items:center;min-height:48px;padding:0 22px;border-radius:12px;background:#ff5a1f;color:#1c0700;font-weight:600;text-decoration:none;margin:6px 18px 0 0}
+nav{position:fixed;z-index:3;right:max(1.6vw,12px);top:50%;transform:translateY(-50%);display:grid;justify-items:center;gap:2px}
+nav a{display:grid;place-items:center;width:44px;height:min(44px,6.6vh)}
+nav i{display:block;border-radius:50%;background:var(--ink);opacity:.35;transition:.3s}
+nav a[aria-current] i{background:#ff5a1f;opacity:1;outline:3px solid #fff}
+.tag{position:absolute;left:0;top:0;white-space:nowrap;font-weight:600;font-size:15px;line-height:1.25;color:#0b1b3a;background:#fff;border-radius:9px;padding:4px 10px;opacity:0;transition:opacity .25s;will-change:transform}
+.say{font-size:18px;padding:10px 15px;border-radius:15px;box-shadow:0 5px 0 rgb(11 27 58/.16);white-space:pre-line}
+.say::after{content:"";position:absolute;left:50%;bottom:-8px;margin-left:-8px;border:8px solid transparent;border-bottom:0;border-top-color:#fff}
+.you{background:#0b1b3a;color:#fff}.you::after{border-top-color:#0b1b3a}
+.bad{background:#d92638;color:#fff}.bad::after{border-top-color:#d92638}
+.flat #world,.flat #tags,.flat #gate,.flat .try{display:none}.flat #top{padding-top:110px}.flat .go+p,.flat #top p:last-child{margin-top:18px}.flat section{min-height:0;padding-top:70px;padding-bottom:40px}
+#gate{position:fixed;left:0;top:0;z-index:2;display:flex;gap:10px;visibility:hidden}#gate.on{visibility:visible}
+#gate button{min-height:48px;padding:0 20px;border:0;border-radius:12px;font:600 17px/1 Figtree,system-ui,sans-serif;cursor:pointer;background:#fff;color:#0b1b3a;box-shadow:0 5px 0 rgb(11 27 58/.22);white-space:nowrap}
+#gate button:first-child{background:#0b1b3a;color:#fff}#gate button:hover{translate:0 -2px}#gate button:active{translate:0 3px;box-shadow:none}#gate button:focus-visible{outline:3px solid #ffd23f;outline-offset:3px}
+@media(max-width:860px){
+ nav{display:none}section{align-items:flex-start;padding:60vh 0 0;min-height:134vh}section>div{width:100%;background:var(--sky);padding:22px 20px 34px;transition:background-color .9s}
+ .tag{font-size:13px;padding:3px 8px}.say{font-size:15px;padding:7px 11px}header{padding:16px 20px}
+}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*{transition:none!important}}
+</style>
+</head>
+<body>
+<canvas id="world" aria-hidden="true"></canvas><div id="tags" aria-hidden="true"></div>
+<header>Cobordum</header>
+<main>
+<section id="top"><div>
+<h1>Put AI agents to work on your own computers</h1>
+<p class="lead">You write a short file that says what an agent is for and what it may touch. Cobordum runs it, stops for your OK on the tools you choose, and keeps a record of what happened.</p>
+<p>Here are twelve jobs. The first takes one agent and a clock. The last ones take a whole crew. Scroll to start.</p>
+<a class="go" href="#ask">Start with the easy one</a>
+</div></section>
+
+<section id="ask"><div>
+<h2>Ask a question</h2><span class="size">1 agent, 1 tool</span>
+<p class="lead">An agent is a model plus the tools you allow. This one may look at the clock, and nothing else.</p>
+<p>Ask what day it is and it checks instead of guessing.</p>
+<pre>instruction: Check the time before
+  answering date questions.
+tools:
+  <b>get_current_time</b>: { enabled: true }</pre>
+<small>Recorded with a local model: correct answer in 3.2 seconds, no cloud account involved.</small>
+</div></section>
+
+<section id="approve"><div>
+<h2>Let it act, but ask me first</h2><span class="size">1 agent and you</span>
+<p class="lead">Now the agent can run commands. That is useful, and it is also how things break, so this tool is set to ask.</p>
+<p><strong class="try">Try it: this one is waiting for your answer.</strong> In real use you reply through the API, or from Slack or Discord once you connect them.</p>
+<p>Every tool can be set to always allow, always ask or always deny.</p>
+<pre>run_command:
+  permission:
+    mode: <b>always_ask</b></pre>
+<div id="gate"><button type="button">Yes, go ahead</button><button type="button">No, leave it</button></div>
+</div></section>
+
+<section id="tools"><div>
+<h2>Plug in the tools your team uses</h2><span class="size">1 agent, your apps</span>
+<p class="lead">The answer is often in another app. Connect your issue tracker and the agent can look things up there.</p>
+<p>It works with apps that offer an MCP server over the web, a common way to give agents tools. This one is set to ask you before each use.</p>
+<pre>mcp:
+  linear:
+    url: <b>https://mcp.linear.app/mcp</b>
+    auth: { type: bearer, secret_id: sec_... }
+    permission: { mode: always_ask }</pre>
+</div></section>
+
+<section id="nightly"><div>
+<h2>Do it every night while I sleep</h2><span class="size">1 agent on a schedule</span>
+<p class="lead">Some work is dull and regular: checking dependencies, sorting new issues. Give it a time and it runs without you.</p>
+<p>You can also run it early, or switch it off.</p>
+<pre>"name": "nightly-triage",
+"schedule": <b>"0 3 * * *"</b>,
+"timezone": "UTC"</pre>
+</div></section>
+
+<section id="review"><div>
+<h2>Wake up when code changes</h2><span class="size">1 agent, 1 repository</span>
+<p class="lead">Nobody has to remember to ask. A push or a comment on a pull request wakes the agent, and it reads the change.</p>
+<p>Connect your own GitHub App, then choose which events the agent listens for.</p>
+<pre>"event_kinds": [<b>"commit"</b>, "review_comment"],
+"conversation_key": "acme/payments-service"</pre>
+</div></section>
+
+<section id="budget"><div>
+<h2>Stop at a spending limit</h2><span class="size">1 agent, 1 budget</span>
+<p class="lead">Agents that run on their own can also spend on their own. Set a limit in dollars and the work stops there.</p>
+<p>A limit can cover one agent, a project or the whole company, by day, week, month or in total.</p>
+<pre>"scope": "project",
+"interval": "day",
+"amount_usd": <b>"25.00"</b></pre>
+</div></section>
+
+<section id="test"><div>
+<h2>Test an agent before you trust it</h2><span class="size">1 agent, 4 checks</span>
+<p class="lead">Changed the instructions or the model? Run the agent through a set of checks first, the way you would test code.</p>
+<p>This one looked at the clock, ran no commands and was fast enough. But it used more tokens than the test allows, so it failed.</p>
+<pre>cobordum <b>eval run</b> \
+  examples/agent-factory-worker.yaml \
+  --suite examples/eval-software-factory.yaml</pre>
+<small>From a recorded run. A failed test returns an error code, so it can block a release.</small>
+</div></section>
+
+<section id="split"><div>
+<h2>Split a big problem across helpers</h2><span class="size">1 lead, up to 6 helpers</span>
+<p class="lead">A service is down and there are four sets of logs to read. The lead agent brings in helpers, and they read at the same time.</p>
+<p>You cap how many it may start. Helpers report back, and the lead writes one answer.</p>
+<pre>subagents:
+  log_analyst:        { max_instances: <b>4</b> }
+  remediation_drafter: { max_instances: <b>2</b> }</pre>
+</div></section>
+
+<section id="team"><div>
+<h2>Run a team where each has a role</h2><span class="size">3 agents, 1 shared notebook</span>
+<p class="lead">One agent researches, a second checks the work, and a third writes the summary. Each waits for the one before.</p>
+<p>They share a notebook. The researcher may write in it. The others may only read.</p>
+<pre>reviewer:
+  depends_on: [<b>researcher</b>]
+coordinator:
+  depends_on: [<b>researcher, reviewer</b>]</pre>
+<small>Cobordum calls this a swarm.</small>
+</div></section>
+
+<section id="factory"><div>
+<h2>Turn a request into reviewed code</h2><span class="size">3 agents, 5 stages, and you</span>
+<p class="lead">Ask for a feature. One agent writes the plan, you approve it, another writes the code, and a third reviews it.</p>
+<p>The line can say no. In our recorded run the code was a proposed patch, not a change to a repository. The final check answered NO-GO, because its tests had never been run.</p>
+<pre>cobordum factory run \
+  examples/open-factory \
+  -m "Add a GET /healthz endpoint
+      with a unit test."</pre>
+<small>Cobordum calls this a software factory.</small>
+</div></section>
+
+<section id="machines"><div>
+<h2>Use all your machines, keep teams apart</h2><span class="size">Many agents, many machines</span>
+<p class="lead">Agents can run commands on a laptop, a build server or a machine in another office. Each machine calls out to your server, so you open no ports on it.</p>
+<p>Need more room? Cobordum can create short-lived sandboxes, in Docker or the cloud.</p>
+<p>Teams get separate projects, with their own secrets, models and budgets.</p>
+<pre># on each machine, once it has your
+# server's address and a token
+<b>cobordum-daemon</b> install</pre>
+</div></section>
+
+<section id="prove"><div>
+<h2>Show exactly what happened</h2><span class="size">Every job above</span>
+<p class="lead">Approvals, refusals and launches go into a log where each entry is locked to the one before it.</p>
+<p>We changed one word in a copy of a real log, turning a refused action into an allowed one. The check stopped at that entry.</p>
+<pre>$ cobordum audit-verify
+<b>tampered entry detected at sequence 9:</b>
+<b>hash mismatch</b></pre>
+</div></section>
+
+<section id="start"><div>
+<h2>Start with one agent</h2>
+<p class="lead">One program and a model are enough to start. Add a server, more machines and more teams when you need them.</p>
+<pre>cobordum run \
+  examples/agent-assistant.yaml \
+  -m "What day is it?" --ephemeral</pre>
+<small>Works with local models through Ollama, or with OpenAI and Anthropic. <code>--ephemeral</code> keeps nothing; leave it off to keep the log.</small>
+<p style="margin-top:18px"><a class="go" href="https://github.com/cobordum/cobordum">Get Cobordum</a><a href="#top">Watch again</a></p>
+</div></section>
+</main>
+<nav aria-label="Jobs"></nav>
+<script src="https://cdn.jsdelivr.net/npm/three@0.158.0/build/three.min.js"></script>
+<script>
+{
+const $=s=>document.querySelector(s), secs=[...document.querySelectorAll('section')];
+const still=matchMedia('(prefers-reduced-motion:reduce)').matches;
+$('nav').innerHTML=secs.slice(1,-1).map((s,i)=>`<a href="#${s.id}" aria-label="${s.querySelector('h2').textContent}" title="${s.querySelector('h2').textContent}"><i style="width:${8+i*1.4}px;height:${8+i*1.4}px"></i></a>`).join('');
+const links=[...document.querySelectorAll('nav a')];
+let R=null;
+if(window.THREE)try{R=new THREE.WebGLRenderer({canvas:$('#world'),antialias:true,alpha:true})}catch(e){}
+if(!R){document.body.classList.add('flat');const d=document.createElement('p');d.textContent='The 3D scenes could not load here. The story still reads without them.';$('#top>div').append(d)}
+else{
+const T=THREE,C={agent:'#ff5a1f',dark:'#0b1b3a',white:'#ffffff',paper:'#ffd23f',floor:'#f7fbff',edge:'#cfe2f7',blue:'#2f6bff',red:'#d92638',grey:'#a9bdd6',wood:'#ffb27a',skin:'#b97a50'};
+R.setPixelRatio(Math.min(devicePixelRatio,2));R.shadowMap.enabled=true;R.shadowMap.type=T.PCFSoftShadowMap;
+const scene=new T.Scene(),cam=new T.PerspectiveCamera(24,1,1,900);
+const hemi=new T.HemisphereLight('#ffffff','#9cc4f2',2.1),sun=new T.DirectionalLight('#fff3dc',2.6);
+sun.castShadow=true;sun.shadow.mapSize.set(2048,2048);sun.shadow.bias=-.0006;sun.shadow.normalBias=.03;sun.shadow.radius=5;scene.add(hemi,sun,sun.target);
+
+// ---- small kit of parts
+const mats={},mat=(c,o)=>o?new T.MeshStandardMaterial({color:c,roughness:.75,...o}):mats[c]||(mats[c]=new T.MeshStandardMaterial({color:c,roughness:.75}));
+const geos={};
+function rbox(w,h,d,r=.12){const k=[w,h,d,r].join();if(geos[k])return geos[k];
+ r=Math.min(r,w/2-.001,d/2-.001);const b=Math.min(r*.5,h/2-.001,.09),s=new T.Shape(),x=w/2-b,z=d/2-b,q=Math.max(r-b,.001);
+ s.moveTo(-x+q,-z);s.lineTo(x-q,-z);s.absarc(x-q,-z+q,q,-Math.PI/2,0);s.lineTo(x,z-q);s.absarc(x-q,z-q,q,0,Math.PI/2);s.lineTo(-x+q,z);s.absarc(-x+q,z-q,q,Math.PI/2,Math.PI);s.lineTo(-x,-z+q);s.absarc(-x+q,-z+q,q,Math.PI,Math.PI*1.5);
+ const g=new T.ExtrudeGeometry(s,{depth:h-2*b,bevelEnabled:true,bevelSize:b,bevelThickness:b,bevelSegments:3,curveSegments:8});
+ g.rotateX(-Math.PI/2);g.translate(0,b,0);return geos[k]=g}
+function add(p,g,c,x=0,y=0,z=0){const m=new T.Mesh(g,c.isMaterial?c:mat(c));m.position.set(x,y,z);m.castShadow=m.receiveShadow=true;p.add(m);return m}
+const box=(p,w,h,d,c,x,y,z,r)=>add(p,rbox(w,h,d,r),c,x,y,z);
+const cyl=(p,r,h,c,x,y,z)=>add(p,new T.CylinderGeometry(r,r,h,40),c,x,y+h/2,z);
+const ball=(p,r,c,x,y,z)=>add(p,new T.SphereGeometry(r,28,20),c,x,y,z);
+const grp=(p,x=0,y=0,z=0)=>{const g=new T.Group();g.position.set(x,y,z);p.add(g);return g};
+const clamp=(v,a=0,b=1)=>Math.min(b,Math.max(a,v)),ease=v=>v*v*(3-2*v),seg=(t,a,b)=>ease(clamp((t-a)/(b-a))),mix=(a,b,k)=>a+(b-a)*k,on=(t,a,b)=>t>=a&&t<b;
+const lerp3=(a,b,k,hop=0)=>[mix(a[0],b[0],k),mix(a[1],b[1],k)+Math.sin(k*Math.PI)*hop,mix(a[2],b[2],k)];
+const put=(o,p)=>o.position.set(...p);
+
+function agent(p,x,z,ry=0,s=1){const g=grp(p,x,0,z);g.scale.setScalar(s);g.rotation.y=ry;const b=grp(g);
+ add(b,new T.CapsuleGeometry(.42,.5,8,28),C.agent,0,.68,0);
+ const f=box(b,.6,.42,.12,C.dark,0,.72,.36,.12);f.rotation.x=0;
+ const eyes=[-.14,.14].map(e=>ball(b,.062,mat(C.white,{emissive:'#ffffff',emissiveIntensity:.7}),e,.94,.49));eyes.forEach(e=>e.castShadow=false);
+ const hands=[-.5,.5].map(e=>ball(b,.13,C.agent,e,.58,.16));
+ g.userData={b,eyes,hands};return g}
+let cheering=()=>0;
+function live(a,time,{work=0,sleep=0,seed=0}={}){const ch=cheering(a);if(ch)sleep=work=0;const u=a.userData,k=time+seed*1.7;u.b.position.y=Math.sin(k*2.2)*.025+(work?Math.abs(Math.sin(k*7))*.03:0);u.b.scale.y=1-sleep*.12;
+ const blink=sleep>.5||(k%3.7)<.13?.12:1;u.eyes.forEach(e=>e.scale.y=blink);
+ u.hands.forEach((h,i)=>{h.position.y=.58+(work?Math.sin(k*15+i*3)*.08:0);h.position.z=.16+(work?.27:0);if(ch)h.position.y=mix(h.position.y,1.35+Math.sin(time*11+i*2)*.1,ch)});if(ch)u.b.position.y+=ch*.5}
+function person(p,x,z,ry=0){const g=grp(p,x,0,z);g.rotation.y=ry;add(g,new T.CylinderGeometry(.2,.46,1.15,30),C.blue,0,.58,0);ball(g,.31,C.skin,0,1.42,0);const h=ball(g,.33,C.dark,0,1.5,-.05);h.scale.set(1,.82,1);g.userData.arm=ball(g,.12,C.skin,.44,.85,.18);return g}
+function desk(p,x,z,ry=0,w=1.9){const g=grp(p,x,0,z);g.rotation.y=ry;box(g,w,.12,.95,C.wood,0,.4,0,.1);for(const s of[-1,1])box(g,.1,.4,.75,C.white,s*(w/2-.18),0,0,.04);
+ box(g,.66,.05,.42,C.grey,0,.52,.02,.05);const sc=box(g,.66,.36,.05,C.dark,0,.54,.24,.05);sc.rotation.x=.35;return g}
+function rack(p,x,z,ry=0,h=2.1){const g=grp(p,x,0,z);g.rotation.y=ry;box(g,1.05,h,.95,C.dark,0,0,0,.1);const n=Math.floor(h/.42),l=[];for(let i=0;i<n;i++){box(g,.86,.26,.05,'#28406f',0,.16+i*.42,.47,.03);l.push(ball(g,.05,mat('#ffffff',{emissive:'#ffffff',emissiveIntensity:1}),.3,.29+i*.42,.53))}
+ g.userData.lamp=c=>l.forEach(m=>{m.material.color.set(c);m.material.emissive.set(c)});return g}
+const paper=(p,s=1)=>{const g=grp(p);box(g,.62*s,.07,.8*s,C.paper,0,0,0,.06);for(let i=0;i<3;i++)box(g,(i==2?.26:.42)*s,.02,.06*s,C.dark,(i==2?-.08:0)*s,.065,(-.2+i*.2)*s,.01);return g};
+function clock(p,x,y,z,ry=0){const g=grp(p,x,y,z);g.rotation.y=ry;const r=add(g,new T.CylinderGeometry(.75,.75,.16,48),C.dark);r.rotation.x=Math.PI/2;const f=add(g,new T.CylinderGeometry(.64,.64,.04,48),C.white,0,0,.09);f.rotation.x=Math.PI/2;
+ const hand=(l,w,c)=>{const h=grp(g,0,0,.13);box(h,w,l,.03,c,0,0,0,.015);return h};const h=hand(.36,.08,C.dark),m=hand(.52,.055,C.agent);cyl(p,.06,y-.6,C.dark,x,0,z);
+ g.userData.set=v=>{h.rotation.z=-v/12*Math.PI*2;m.rotation.z=-(v%1)*Math.PI*2};return g}
+function cable(p,a,b,c=C.white,r=.05,lift=0){const m=[(a[0]+b[0])/2,(a[1]+b[1])/2+lift,(a[2]+b[2])/2],k=new T.QuadraticBezierCurve3(new T.Vector3(...a),new T.Vector3(...m),new T.Vector3(...b));add(p,new T.TubeGeometry(k,28,r,8),c);return u=>k.getPoint(u).toArray()}
+
+function plant(p,x,z,s=1){const g=grp(p,x,0,z);g.scale.setScalar(s);add(g,new T.CylinderGeometry(.26,.19,.4,24),C.agent,0,.2,0);for(const [a,b,c,q] of[[0,.72,0,.34],[.2,.56,.1,.22],[-.2,.58,.06,.24]])ball(g,q,'#2f9e6d',a,b,c)}
+const clouds=[],sky=[];function cloud(p,x,y,z,s){const g=grp(p,x,y,z);g.scale.setScalar(s);for(const [a,b,q] of[[0,0,.8],[.9,-.12,.6],[-.9,-.15,.55]]){const m=ball(g,q,mat('#ffffff',{emissive:'#ffffff',emissiveIntensity:.25}),a,b,0);m.castShadow=false;m.scale.y=.7}clouds.push({g,x})}
+// ---- scenes: each is a function of its own clock, so any moment can be drawn directly
+const S=[];let cur;const place={ask:0,approve:26,tools:52,nightly:78,review:104,budget:130,test:157,split:189,team:224,factory:264,machines:318,prove:370};
+function island(id,x,z,w,d,len,still,fit){x=place[id];const g=grp(scene,x,0,z);const f=box(g,w,.5,d,C.floor,0,-.5,0,.7);f.castShadow=false;box(g,w-.5,.8,d-.5,C.edge,0,-1.25,0,.6).castShadow=false;
+ cur={id,g,x,z,w,d,len,still,tags:[],fit:fit||Math.max(w*.62,d*.75),up:()=>{}};S.push(cur);return g}
+function tag(text,cls,pos,show){const e=document.createElement('div');e.className='tag '+(cls||'');e.textContent=text;$('#tags').append(e);cur.tags.push({e,pos:typeof pos=='function'?pos:()=>pos,show:show||(()=>1)})}
+
+{const g=island('ask',0,0,6,5,9,6,5.4);
+ plant(g,2.3,-1.7);cloud(g,-3.4,3.6,-3,.55);cloud(g,3.6,3,-4,.45);desk(g,.2,.55,Math.PI);const a=agent(g,.2,-.45);const c=clock(g,-1.9,2,-1.2,.35);const y=person(g,2,1.35,-2.3);
+ tag('What day is it?','say you',[2,2.2,1.35],t=>on(t,.4,3.4));tag('Tuesday, 22 December','say',[.2,1.8,-.45],t=>on(t,4.9,8.6));tag('get_current_time','',[-1.9,3.05,-1.2],t=>on(t,2.6,5));
+ cur.up=t=>{const k=seg(t,2.2,2.8)-seg(t,4.1,4.6);a.rotation.y=mix(.5*seg(t,.5,1)-.5*seg(t,2,2.4),-2.0,k);live(a,t,{work:on(t,4.5,5.4)});c.userData.set(9.5+t/60);c.scale.setScalar(1+.12*k)}}
+
+const gate={ans:'',t:0,wait:0};
+{const g=island('approve',70,0,9,5.4,13,4.4,6.6);
+ plant(g,-3.7,-1.8);cloud(g,-3,3.8,-4,.6);const r=rack(g,3,-.9,-.35,2.5),a=agent(g,-1.15,.2,1.4),y=person(g,-2.3,1.75,-2.9);
+ for(const z of[-1.5,1.05])box(g,.3,1.25,.3,C.dark,.55,0,z,.08);const arm=grp(g,.55,1.05,-1.5);for(let i=0;i<5;i++)box(arm,.14,.2,.5,i%2?C.white:C.red,0,0,.3+i*.5,.05);
+ tag('May I restart the web server?','say',()=>[a.position.x,1.8,.2],t=>on(t,1.8,5.6));tag('Yes, go ahead','say you',[-2.3,2.2,1.75],t=>gate.ans!='no'&&on(t,5.2,7.8));tag('No, leave it','say you',[-2.3,2.2,1.75],t=>gate.ans=='no'&&on(t,5.2,7.4));tag('OK. I left it alone.','say',()=>[a.position.x,1.8,.2],t=>gate.ans=='no'&&on(t,8.6,12));
+ tag('web server: down','bad',[3,3.1,-.9],t=>t<9.2||gate.ans=='no');tag('web server: up','',[3,3.1,-.9],t=>t>=9.2&&gate.ans!='no');
+ cur.up=t=>{const u=a.userData;u.b.rotation.x=0;if(gate.ans=='no'&&t>5){const w=seg(t,6.7,8.3);a.position.x=mix(-.35,-1.15,w);a.rotation.y=mix(.4,-1.5,seg(t,6.4,6.8))+1.7*seg(t,8.3,8.7);live(a,t);u.b.rotation.x=.32*(seg(t,5.6,6.1)-seg(t,8.4,8.9));u.b.scale.y=1-.1*(seg(t,5.6,6.1)-seg(t,8.4,8.9));arm.rotation.x=0;y.userData.arm.position.y=.85+.5*(seg(t,5,5.3)-seg(t,6.4,6.9));r.userData.lamp('#ff3b4e');return}
+  const back=seg(t,11.6,12.8);const x=mix(mix(-1.15,-.35,seg(t,.4,1.7)),1.95,seg(t,6.7,8.1));a.position.x=mix(x,-1.15,back);a.rotation.y=mix(1.55,.4,seg(t,1.7,2.1)-seg(t,5.8,6.3));
+  arm.rotation.x=-1.25*(seg(t,5.9,6.6)-seg(t,12,12.8));y.userData.arm.position.y=.85+.6*(seg(t,5,5.4)-seg(t,6.4,6.9));live(a,t,{work:on(t,8.1,9.3)});r.userData.lamp(t<9.2?'#ff3b4e':'#ffffff')}}
+
+{const g=island('nightly',140,0,6.6,5.4,13,6.2,5.6);
+ desk(g,-.2,.6,Math.PI);const a=agent(g,-.2,-.4),c=clock(g,-2.1,2.2,-1.3,.35);
+ cyl(g,.24,.08,C.dark,.78,.52,.6);cyl(g,.04,1.1,C.dark,.78,.56,.6);const sh=add(g,new T.ConeGeometry(.36,.42,30),mat(C.paper,{emissive:'#ffd23f',emissiveIntensity:0}),0.78,1.8,.6);const L=new T.PointLight('#ffd98a',0,9,1.6);L.position.set(.78,1.6,.8);g.add(L);
+ const moon=ball(g,.75,mat('#fff6d8',{emissive:'#fff0c0',emissiveIntensity:.9}),2.6,3.5,-3);moon.castShadow=false;sky.push(moon);const ps=[0,1,2].map(()=>paper(g));
+ tag('3:00','say',[-2.1,3.3,-1.3],t=>on(t,2.6,5));tag('Checking dependencies and new issues','say',[-.2,1.8,-.4],t=>on(t,4.4,8.6));tag('Report ready for the morning','say',[2.2,1.1,1.2],t=>on(t,9.2,12.5));
+ cur.up=t=>{c.userData.set(1+2*seg(t,0,2.6)+t*.004);const w=on(t,3.1,9)?1:0,z=1-(seg(t,2.6,3.2)-seg(t,11.8,12.8));live(a,t,{work:w,sleep:z});const l=1-z;sh.material.emissiveIntensity=l*1.1;L.intensity=l*9;
+  ps.forEach((p,i)=>{const k=seg(t,5+i*1.3,5.9+i*1.3)*(1-seg(t,12.4,12.9));p.visible=k>0;put(p,lerp3([-.2,.85,.4],[2.2,.02+i*.09,1.2],k,1));p.rotation.y=.2*i})}}
+
+{const g=island('split',210,0,12,10,15,8.3,9.6);
+ plant(g,5,4,1.1);plant(g,-5,4,1.1);const lead=agent(g,0,3,Math.PI,1.25);const al=box(g,1.3,1.3,1.3,mat(C.red,{emissive:'#d92638',emissiveIntensity:.3}),0,.02,.6,.2);
+ const hs=[];for(let i=0;i<6;i++){const an=i<4,x=an?-4.1+i*2.75:(i==4?-4.2:4.2),z=an?-2.1:1.9;const d=grp(g,x,0,z);if(an){rack(d,0,-1.6,0,1.7);desk(d,0,.55,Math.PI,1.5)}else desk(d,0,.55,Math.PI,1.5);hs.push({a:agent(d,0,-.35,0,.92),x,z,p:paper(g,.8),c:box(g,.5,.5,.5,C.red,0,0,0,.1),d:an?0:3.8})}
+ tag('The shop is down. Find out why.','say you',[0,2.3,.6],t=>on(t,.3,3));tag('lead','',()=>[0,-.1,4.2]);tag('4 read logs','',[0,2.5,-3.9],t=>t>3.4);tag('drafts a fix','',[-4.2,1.75,1.6],t=>t>7.4);tag('drafts a rollback','',[4.2,1.75,1.6],t=>t>7.4);
+ tag('Cause found, fix drafted','say',[0,2.1,3],t=>on(t,11,14.5));
+ cur.up=t=>{const split=seg(t,2.8,3.6);al.scale.setScalar(Math.max(.001,(1-split)*(seg(t,0,.4))));live(lead,t,{work:on(t,9.6,11)});lead.rotation.y=Math.PI*(1-seg(t,10.8,11.2)+seg(t,14.4,14.9));
+  hs.forEach((h,i)=>{const s0=3.2+h.d+i*.12,k=seg(t,s0,s0+.5)*(1-seg(t,14.3,14.9));h.a.scale.setScalar(Math.max(.001,.92*k));live(h.a,t,{work:t>s0+.8&&t<5.2+h.d*1.1,seed:i});
+   const m=seg(t,3+h.d*.95,4+h.d*.95);h.c.visible=m>0&&m<1;put(h.c,lerp3([0,.6,.6],[h.x,.9,h.z],m,1.6));const b=seg(t,5.2+h.d*1.1+i%4*.2,6.4+h.d*1.1+i%4*.2);h.p.visible=b>0&&t<14.4;put(h.p,lerp3([h.x,.85,h.z+.4],[(i-2.5)*.12,.04+i*.08,1.9],b,1.8))})}}
+
+{const g=island('team',280,0,13,7,15,8.4,9.4);
+ plant(g,-5.7,-2.4,1.2);plant(g,5.7,-2.4,1.2);cloud(g,4,4.4,-6,.8);const xs=[-4.4,0,4.4],as=xs.map((x,i)=>{desk(g,x,1.0,Math.PI);return agent(g,x,0)});
+ const bk=grp(g,0,0,-2.3);box(bk,2.6,.7,1.7,C.blue,0,0,0,.12);for(const s of[-1,1]){const m=box(bk,1.2,.12,1.5,C.white,s*.62,.78,0,.06);m.rotation.z=s*.1}const ln=[];for(let i=0;i<6;i++){const m=box(bk,.8,.03,.08,C.dark,(i<3?-.62:.62),.98,-.4+(i%3)*.38,.01);ln.push(m)}
+ const n=paper(g),fly=paper(g,.8),n2=paper(g,.8);
+ tag('researcher','',[-4.4,-.1,2]);tag('reviewer','',[0,-.1,2]);tag('coordinator','',[4.4,-.1,2]);tag('shared notebook','',[0,2,-2.7]);
+ tag('Here are the facts','say',[-4.4,1.85,0],t=>on(t,1.2,4.6));tag('One claim has no source','say',[0,1.85,0],t=>on(t,6.3,9));tag('Summary done, weak claim left out','say',[4.4,1.85,0],t=>on(t,11,14.4));
+ cur.up=t=>{as.forEach((a,i)=>{live(a,t,{work:[on(t,.4,3.4),on(t,5.2,7.6),on(t,9.8,11.4)][i],sleep:0,seed:i});a.rotation.y=i==0?0:0});const w=seg(t,2.6,4.2);fly.visible=w>0&&w<1;put(fly,lerp3([-4.4,.85,.7],[0,1.1,-2.3],w,1.5));ln.forEach((m,i)=>m.visible=t>3.9+i*.12&&t<14.6);
+  const r=seg(t,4.6,5.4),q=seg(t,9,9.9);n2.visible=(r>0&&r<1)||(q>0&&q<1);put(n2,r<1?lerp3([0,1.1,-2.3],[0,.85,.7],r,1):lerp3([0,.85,.7],[4.4,.85,.7],q,1.4));n.visible=t>11;put(n,lerp3([4.4,.85,.8],[4.4,.02,2.7],seg(t,11,11.8),.8))}}
+
+{const g=island('factory',350,0,16.5,7,20,17.6,11);
+ const X=[-6.4,-3.4,-.4,2.1,5.9];box(g,14.8,.55,1.6,C.dark,0,0,1,.3);const rol=[];for(let i=0;i<32;i++){const m=add(g,new T.CylinderGeometry(.1,.1,1.3,10),C.grey,-7.05+i*.455,.56,1);m.rotation.x=Math.PI/2;rol.push(m)}
+ plant(g,-7.3,-2.5,1.2);cloud(g,-5,5,-7,1);cloud(g,6,5.6,-8,1.2);const fm=agent(g,X[0],-.8,0,1.3),im=agent(g,X[3],-.8,0,1.3),rv=agent(g,X[4]-1.2,-.8,0,1.3);const y=person(g,X[2],-1,0);y.scale.setScalar(1.3);
+ for(const z of[-.05,2.05])box(g,.28,1.7,.28,C.dark,X[2]+1.1,0,z,.07);const arm=grp(g,X[2]+1.1,1.45,-.05);for(let i=0;i<5;i++)box(arm,.14,.2,.42,i%2?C.white:C.red,0,0,.22+i*.42,.05);
+ const it=grp(g);const p1=paper(it,1.25);const bricks=[];for(let i=0;i<6;i++)bricks.push(box(it,.34,.3,.42,[C.blue,C.agent,C.white][i%3],-.36+(i%3)*.36,.1+Math.floor(i/3)*.31,0,.06));const st=box(it,1.5,.14,1.1,C.red,0,.78,0,.12);
+
+ tag('foreman','',()=>[fm.position.x,-.1,2.7]);tag('you','you',[X[2],-.1,2.7]);tag('implementer','',[X[3],-.1,2.7]);tag('reviewer','',[X[4]-1.2,-.1,2.7]);tag('Add a health check, with a test','say you',[X[0]+.6,2.15,-.8],t=>on(t,.3,2.6));tag('Good plan, go ahead','say you',[X[2],2.4,-1],t=>on(t,7,9.6));tag('Looks fine','say',[X[4]-1.2,2.1,-.8],t=>on(t,14,16));tag('NO-GO: the tests never ran','say bad',()=>[fm.position.x-.5,2.15,-.8],t=>on(t,16.6,19.7));
+ cur.up=t=>{const k=[[0,X[0]],[2,X[0]],[3,X[1]],[5.4,X[1]],[6.4,X[2]],[9,X[2]],[10.4,X[3]],[13,X[3]],[14,X[4]-1.2],[15.6,X[4]-1.2],[16.4,X[4]],[20,X[4]]];let x=k[0][1],mv=0;for(let i=1;i<k.length;i++)if(t>=k[i-1][0]){x=mix(k[i-1][1],k[i][1],seg(t,k[i-1][0],k[i][0]));mv=k[i][1]!=k[i-1][1]&&t<k[i][0]}
+  put(it,[x,.68,1]);it.scale.setScalar(Math.max(.001,seg(t,0,.3)*(1-seg(t,19.6,19.95))));rol.forEach(r=>r.rotation.y=-x*8);
+  p1.visible=1;p1.scale.setScalar(.6+.4*seg(t,3.6,4.6));bricks.forEach((b,i)=>b.visible=t>10.7+i*.32);st.visible=t>16.4;st.position.y=mix(2.2,.78,seg(t,16.4,16.7));
+  arm.rotation.x=-1.25*(seg(t,8,8.7)-seg(t,10.6,11.2));y.userData.arm.position.y=.85+.6*(seg(t,7,7.4)-seg(t,8.8,9.3));
+  const go=seg(t,2,3),end=seg(t,13.6,16.3),hm=seg(t,19.3,19.95);fm.position.x=mix(mix(mix(X[0],X[1],go),X[4]+1.1,end),X[0],hm);fm.position.z=-.8-1.5*Math.sin(end*Math.PI);fm.rotation.y=1.3*((go>0&&go<1)||(end>0&&end<1)?1:0);live(fm,t,{work:on(t,.8,2)||on(t,3.2,5.2)});live(im,t,{work:on(t,10.6,12.8),seed:2});live(rv,t,{work:on(t,14.2,15.4),seed:3})}}
+
+{const g=island('machines',420,0,7,6,12,13.5,16.5);
+ rack(g,-.7,0,0,3.4);rack(g,.55,0,0,3.4);tag('your Cobordum server','',[0,4.2,0],t=>!on(t,.6,3));
+ const pads=[[-8.6,-3.2,'a laptop',0],[-6.6,6.2,'a build server',0],[8.4,-4.6,'a cloud sandbox',1],[8.8,4.4,'another office',1]],ls=[];
+ pads.forEach(([x,z,n,team],i)=>{const p=grp(g,x,0,z);box(p,5,.45,4.2,team?C.paper:C.white,0,-.45,0,.6).castShadow=false;if(i%2){rack(p,1.4,-.7,0,1.9)}else desk(p,.9,.6,Math.PI,1.7);const a=[agent(p,i%2?-.2:.9,i%2?.2:-.3),agent(p,-1.4,.5,.3)];
+  const f=cable(g,[x*.72,.1,z*.72],[x*.2,.4,z*.2],C.white,.09,1.6);const b=[0,1,2].map(()=>ball(g,.2,team?C.paper:C.agent,0,0,0));ls.push({f,b,a,i});tag(n,'below',[x,-.45,z+2.2])});
+ const job=ball(g,.42,mat(C.paper,{}),0,0,0),stop=ball(g,.42,mat(C.paper,{}),0,0,0);tag('Run the tests','say you',[0,3.6,.6],t=>on(t,.6,3));tag('Tests passed','say',[-6.8,2.1,6],t=>on(t,5,8));tag('team two cannot reach team one','say bad',()=>stop.position.toArray(),t=>on(t,9.2,11.7));tag('team one','you',[-8.6,2.2,-3.2]);tag('team two','you',[8.4,2.3,-4.6]);
+ cur.up=t=>{const j=seg(t,2,3.6);job.visible=j>0&&t<8;job.material.color.set(t<4.9?C.agent:'#2f9e6d');put(job,ls[1].f(clamp(1-j+seg(t,5.6,7.4),.02,1)));const a=seg(t,8.2,8.8),b2=seg(t,8.8,9.3);stop.visible=on(t,8,11.8);stop.material.color.set(t<9.2?C.paper:C.red);put(stop,b2>0?ls[0].f(1-b2*.42):ls[2].f(a));ls.forEach(({f,b,a,i})=>{b.forEach((m,j)=>put(m,f((t/4+j/3+i*.13)%1)));a.forEach((q,j)=>live(q,t,{work:i==1?on(t,3.6,5):(t+i+j*3)%6<3.6,seed:i*2+j}))})}}
+
+{const g=island('prove',490,0,17,7.5,14,11.6,11.8);const N=12,bs=[],lk=[];for(let i=0;i<N;i++){const x=-6.9+(i%6)*2.76,z=i<6?-1.5:1.7,xx=i<6?x:-x;const m=box(g,1.7,1.2,1.5,mat(C.white,{}),xx,.02,z,.18);bs.push(m);const no=document.createElement('canvas');no.width=no.height=128;const c=no.getContext('2d');c.fillStyle=C.dark;c.font='700 84px Gabarito,Figtree,sans-serif';c.textAlign='center';c.textBaseline='middle';c.fillText(i+1,64,70);const q=new T.Mesh(new T.PlaneGeometry(1,1),new T.MeshBasicMaterial({map:new T.CanvasTexture(no),transparent:true}));q.position.set(xx,1.235,z);q.rotation.x=-Math.PI/2;g.add(q);
+  if(i&&i!=6)lk.push(box(g,1.2,.3,.3,mat(C.dark),xx+(i<6?-1.38:1.38),.45,z,.1));if(i==6)lk.push(box(g,.3,.3,2,mat(C.dark),xx,.45,.1,.1))}
+ const at=i=>[bs[i].position.x,1.6,bs[i].position.z],s=ball(g,.36,mat(C.paper,{emissive:'#ffd23f',emissiveIntensity:.8}),0,0,0),col=new T.Color();
+ tag('refused','',[at(8)[0],1.95,at(8)[2]],t=>on(t,.6,3.2));tag('allowed','bad',[at(8)[0],1.95,at(8)[2]],t=>on(t,3.2,6.4));tag('Someone edits entry 9','say',[at(8)[0],3.6,at(8)[2]],t=>on(t,2.4,5));tag('Check stops here: entry 9 was changed','say bad',[at(8)[0],3.6,at(8)[2]],t=>on(t,8.4,13.6));
+ cur.up=t=>{const k=clamp((t-5)/3.3)*8,i=Math.min(7,Math.floor(k)),f=ease(k-i);s.visible=on(t,4.8,13.6);put(s,lerp3(at(i),at(i+1),f,.5));s.position.y-=.45;if(t>8.4)s.position.y=1.7;s.scale.setScalar(t>8.4?.001:1);
+  bs.forEach((b,j)=>{const bad=j==8&&on(t,3.2,13.6),dead=j>8&&on(t,8.4,13.6);col.set(bad?C.red:dead?'#8fa6c4':on(t,5,13.6)&&j<=k&&j<8?C.paper:C.white);b.material.color.lerp(col,still?1:.2);b.position.y=.02+(bad&&t>8.3?Math.abs(Math.sin(t*9))*.12*clamp(9.6-t):0)});lk.forEach((l,j)=>l.visible=!(j>=7&&on(t,8.4,13.6)))}}
+
+{const g=island('tools',0,0,8.6,5.4,12,7.4,6.2);
+ plant(g,-3.6,-1.9);cloud(g,-2,4,-4,.55);desk(g,-1.8,.6,Math.PI);const a=agent(g,-1.8,-.4),y=person(g,-3.3,1.7,2.4);
+ const bd=grp(g,2.4,0,-1);bd.rotation.y=-.3;for(const s of[-1,1])box(bd,.12,2.6,.12,C.dark,s*1.45,0,0,.04);const f=box(bd,3,1.9,.14,C.dark,0,.75,0,.1);const cs=[];for(let i=0;i<9;i++){const m=box(bd,.72,.42,.08,mat([C.white,C.paper,C.blue][Math.floor(i/3)],{}),-.9+Math.floor(i/3)*.9,.92+(i%3)*.54,.09,.05);cs.push(m)}
+ const w=cable(g,[-1.2,.5,-.7],[1.2,.6,-.9],C.white,.07,.9),bs=[0,1,2].map(()=>ball(g,.14,C.agent,0,0,0)),p=paper(g,.8);
+ tag('your issue tracker','',[2.4,2.85,-1]);tag('Which bugs are still open?','say you',[-3.3,2.2,1.7],t=>on(t,.4,3.4));tag('May I look in the tracker?','say',[-1.8,1.8,-.4],t=>on(t,3.4,5));tag('Yes','say you',[-3.3,2.2,1.7],t=>on(t,4.6,6));tag('Three open, one is urgent','say',[-1.8,1.8,-.4],t=>on(t,8.4,11.6));
+ cur.up=t=>{const q=on(t,5.4,8.2);live(a,t,{work:on(t,5.4,8.2)});a.rotation.y=.9*(seg(t,5,5.5)-seg(t,8,8.4))-.5*(seg(t,3.2,3.6)-seg(t,4.8,5));bs.forEach((b,i)=>{b.visible=q;const u=((t-5.4)*.7+i/3)%1;put(b,w(t<6.8?u:1-u))});
+  cs.forEach((c,i)=>{const hot=i<3&&on(t,6.6,11.6);c.material.color.set(hot?(i==2?C.red:C.agent):[C.white,C.paper,C.blue][Math.floor(i/3)]);c.position.z=.09+(hot?.12:0)});const k=seg(t,7.2,8.3);p.visible=k>0&&t<11.7;put(p,lerp3([2,1.5,-.7],[-1,.55,1.7],k,.8));p.position.y=mix(1.5,.02,k)+Math.sin(k*Math.PI)*.8}}
+
+{const g=island('review',0,0,8,5.4,12,7.6,6);
+ plant(g,3.2,-1.9);cloud(g,3,3.9,-4,.55);desk(g,-.6,.6,Math.PI);const a=agent(g,-.6,-.4);
+ const pk=grp(g);box(pk,1,.8,.9,C.wood,0,0,0,.08);box(pk,1.03,.82,.2,C.paper,0,0,0,.03);const sh=[0,1,2].map(()=>paper(g,1.05)),fl=box(g,.5,.09,.14,mat(C.red,{}),0,0,0,.03);
+ const bell=grp(g,-2.9,0,-1.2);box(bell,.12,1.7,.12,C.dark,0,0,0,.04);const bl=add(bell,new T.ConeGeometry(.36,.5,30),C.paper,.42,1.45,0);ball(bell,.1,C.dark,.42,1.18,0);box(bell,.6,.1,.12,C.dark,.24,1.66,0,.03);
+ tag('new commit','you',()=>[pk.position.x,pk.position.y+1,pk.position.z],t=>on(t,1,4.4));tag('Reading the change','say',[-.6,1.8,-.4],t=>on(t,4.4,6.8));tag('Empty orders will crash here','say',[-.6,1.8,-.4],t=>on(t,7,11.5));
+ cur.up=t=>{const z=1-(seg(t,2,2.5)-seg(t,11.4,11.9)),d=clamp((t-.7)/.9),op=seg(t,3.4,3.9);live(a,t,{sleep:z,work:on(t,4.4,6.8)});a.rotation.y=.5*seg(t,2.4,2.8)*(1-seg(t,11.2,11.8));pk.visible=t>.7&&op<1;put(pk,[2.2,(1-d*d)*5,.2]);pk.scale.setScalar(Math.max(.001,1-op));bl.rotation.z=on(t,1.6,3)?Math.sin(t*26)*.35*(3-t)/1.4:0;
+  sh.forEach((p,i)=>{const k=seg(t,3.5+i*.15,4.2+i*.15);p.visible=k>0&&t<11.7;put(p,lerp3([2.2,.4,.2],[1.3+i*.86,.02,1.4-i*.25],k,1));p.rotation.y=-.12*i});fl.visible=on(t,7,11.7);put(fl,[2.16,.12+(1-seg(t,7,7.3))*.8,1.15])}}
+
+{const g=island('budget',0,0,7.4,5.4,13,9.8,5.8);
+ plant(g,-3,-1.9);cloud(g,-2.6,3.9,-4,.5);desk(g,-1.2,.6,Math.PI);const a=agent(g,-1.2,-.4);cyl(g,.75,.16,C.dark,2,0,-.2);const tube=add(g,new T.CylinderGeometry(.62,.62,2.6,40,1,true),new T.MeshStandardMaterial({color:'#ffffff',transparent:true,opacity:.28,side:T.DoubleSide,roughness:.2}),2,1.46,-.2);tube.castShadow=false;
+ const co=[0,1,2,3,4].map(i=>{const m=add(g,new T.CylinderGeometry(.5,.5,.38,36),C.paper);m.userData.y=.36+i*.45;return m});const lid=ball(g,.2,mat(C.white,{emissive:'#ffffff',emissiveIntensity:.5}),2,2.95,-.2);
+ ['$25 left today','$20 left','$15 left','$10 left','$5 left','$0 left'].forEach((s,i)=>tag(s,i==5?'bad':'',[2,3.3,-.2],t=>i==5?on(t,8.2,12.6):on(t,i?1.2+i*1.4:0,1.2+(i+1)*1.4)||(!i&&t>=12.6)));
+ tag('Working through the queue','say',[-1.2,1.8,-.4],t=>on(t,1,4.4));tag('Limit reached, so I stopped','say',[-1.2,1.8,-.4],t=>on(t,8.7,12.4));
+ cur.up=t=>{live(a,t,{work:on(t,.6,8.2)});a.rotation.y=.35*seg(t,8.3,8.7)*(1-seg(t,12.3,12.8));lid.material.color.set(on(t,8.2,12.6)?C.red:C.white);lid.material.emissive.set(on(t,8.2,12.6)?C.red:'#ffffff');
+  co.forEach((c,i)=>{const n=4-i,s0=1.9+n*1.4,k=seg(t,s0,s0+.75),b=seg(t,12.3+i*.08,12.7+i*.06);c.visible=k<1||b>0;c.scale.setScalar(b>0?1:Math.max(.001,1-k*.8));put(c,b>0?[2,c.userData.y+(1-b)*2.5,-.2]:lerp3([2,c.userData.y,-.2],[-1.2,.75,.4],k,2.6-i*.35))})}}
+
+{const g=island('test',0,0,11,5.6,14,10.6,7.6);
+ plant(g,-4.8,-2.1);cloud(g,-3,4.4,-5,.65);const xs=[-2.6,-.5,1.6,3.7],ok=[1,1,1,0],a=agent(g,-4.4,.7,1.2,1.1);const gs=xs.map(x=>{const p=grp(g,x,0,.4);for(const z of[-1.15,1.35])box(p,.26,2.1,.26,C.dark,0,0,z,.07);box(p,.34,.34,2.9,C.dark,0,2.05,.1,.08);const l=ball(p,.27,mat(C.white,{emissive:'#ffffff',emissiveIntensity:.35}),0,2.65,.1);return l});
+ ['used the clock','ran no commands','fast enough','too many tokens'].forEach((s,i)=>tag(s,ok[i]?'':'bad',[xs[i],3.05,.5],t=>on(t,2.1+i*1.9,13.4)));tag('Not ready: 3 checks out of 4','say bad',()=>[a.position.x,1.75,a.position.z],t=>on(t,9.2,13.2));
+ cur.up=t=>{let x=-4.4;for(let i=0;i<4;i++)x=mix(x,i<3?xs[i]+.95:2.75,seg(t,1+i*1.9,2.2+i*1.9));const h=seg(t,13.3,13.9);a.position.x=mix(x,-4.4,h);a.position.z=.7+1.5*(seg(t,8.1,8.9)-h);a.rotation.y=mix(1.35,.35,seg(t,8.6,9));live(a,t);gs.forEach((l,i)=>{const c=on(t,2.1+i*1.9,13.4)?(ok[i]?'#1fae6a':C.red):C.white;l.material.color.set(c);l.material.emissive.set(c);l.scale.setScalar(1+.5*clamp(1-Math.abs(t-2.2-i*1.9)*3))})}}
+
+// ---- camera follows the scroll
+const town={split:[-11.8,-23],team:[1.9,-22],ask:[13.2,-21.5],approve:[-13.2,-13.5],tools:[-3.2,-13.5],review:[6.4,-13.5],nightly:[14.9,-13.5],machines:[-6.5,-2],budget:[12.3,-6.6],test:[12.1,.9],factory:[-9.8,11],prove:[8.6,10.5]},hub=[place.prove-8.6,-10.5];
+const net=grp(scene,hub[0],0,hub[1]),wires=Object.entries(town).filter(e=>e[0]!='machines').map(([k,p])=>{const c=[-6.5,3.4,-2],e=[p[0],.1,p[1]+(k=='split'?3.4:1.9)],up=2.5+Math.hypot(e[0]-c[0],e[2]-c[2])*.16;const f=cable(net,c,e,C.white,.09,up),m=net.children[net.children.length-1];m.castShadow=false;const b=ball(net,.3,C.agent,0,0,0);b.castShadow=false;return{f,m,b}});
+let cheer=0,arrived=0;const wp=new T.Vector3();cheering=a=>{if(cheer<=0)return 0;a.getWorldPosition(wp);const d=(wp.x-hub[0]+18)/36*1.6;return Math.sin(clamp((cheer-d)/1.1)*Math.PI)};
+// ---- camera follows the scroll
+const by=id=>S.find(s=>s.id==id),views=secs.map(s=>{const k=by(s.id);if(k)return{x:k.x,y:.7,z:k.z,r:k.fit*.62,hw:s.id=='machines'?12.4:k.w*.56};if(s.id=='top')return{x:0,y:.9,z:0,r:3.7,hw:3.6};return{x:hub[0]-1.3,y:0,z:hub[1]-5,r:15.5,hw:21.6}});
+let W,H,wide;function size(){W=innerWidth;H=innerHeight;wide=W>860;R.setSize(W,H,false);cam.aspect=W/H}
+const eye={...views[0]},v=new T.Vector3(),dir=new T.Vector3();
+function where(){let i=0;const m=Math.max(scrollY,0)+H*.5;secs.forEach((s,j)=>{if(s.offsetTop<=m)i=j});const s=secs[i],u=(m-s.offsetTop)/s.offsetHeight,k=ease(clamp((u-.8)/.4)),n=Math.min(i+1,views.length-1),b=ease(clamp((.2-u)/.4)),p=Math.max(i-1,0),a=views[i],o=u>.5?views[n]:views[p],q=u>.5?k:b,fin=views.length-1,lift=a.x==o.x||i==fin||(i==fin-1&&u>.5)?1:1+.95*Math.sin(Math.PI*q);return{i,p:u>.5?n:p,q,x:mix(a.x,o.x,q),y:mix(a.y,o.y,q),z:mix(a.z,o.z,q),r:Math.exp(mix(Math.log(a.r),Math.log(o.r),q))*lift,hw:mix(a.hw,o.hw,q)*lift}}
+let last=0,active=-1,clock0=0,forced=null,begun=false;
+const [yes,no]=$('#gate').children,answer=a=>{gate.ans=a;gate.t=5.1;if(still)requestAnimationFrame(frame)};yes.onclick=()=>answer('yes');no.onclick=()=>answer('no');
+function frame(ms){const dt=Math.min(.05,(ms-last)/1000);last=ms;const w=where();const f=still||forced!=null?1:1-Math.exp(-dt*7);for(const k of['x','y','z','r','hw'])eye[k]=mix(eye[k],w[k],f);
+ if(w.i!=active){const same=active>=0&&views[active].x==views[w.i].x;active=w.i;if(!same){begun=false;gate.ans='';gate.t=gate.wait=0}const id=secs[active].id;document.body.classList.toggle('night',id=='nightly');links.forEach(l=>l.hash=='#'+id?l.setAttribute('aria-current','true'):l.removeAttribute('aria-current'))}
+ const home=Math.abs(eye.x-views[active].x)<1.6;if(!begun){clock0=ms;begun=home}
+ const night=document.body.classList.contains('night');hemi.intensity=mix(hemi.intensity,night?.55:2.1,still?1:f*.6);sun.intensity=mix(sun.intensity,night?.35:2.6,still?1:f*.6);
+ const rw=wide?.58:1,rh=wide?.8:.46,asp=(W*rw)/(H*rh),tan=Math.tan(cam.fov*Math.PI/360),dist=Math.max(eye.r,eye.hw/asp)/tan/rh*1.02;
+ dir.set(.26,.56,1).normalize();cam.position.set(eye.x+dir.x*dist,eye.y+dir.y*dist,eye.z+dir.z*dist);cam.lookAt(eye.x,eye.y,eye.z);cam.near=dist*.3;cam.far=dist*3;cam.setViewOffset(W,H,wide?-W*.19:0,wide?0:H*.25,W,H);cam.updateMatrixWorld();
+ const sr=Math.min(eye.r*2,70);sun.position.set(eye.x-sr*.7,sr*1.6+6,eye.z+sr*.7);sun.target.position.set(eye.x,0,eye.z);Object.assign(sun.shadow.camera,{left:-sr,right:sr,top:sr,bottom:-sr,near:.5,far:sr*5+20});sun.shadow.camera.updateProjectionMatrix();
+ const id=secs[active].id,N=secs.length-1,g01=w.i==N?(w.p==N?1:1-w.q):w.i==N-1&&w.p==N?w.q:0,all=w.i==N;
+ const boxes=[];S.forEach((s,i)=>{const me=s.id==id||(id=='top'&&!i),near=me||g01>0||(w.q>.001&&secs[w.p].id==s.id)||Math.abs(s.x-eye.x)<44;const h=g01>0&&s.id!='prove';if(h){const k=ease(clamp(g01*2.6-i*.18));s.g.position.set(hub[0]+town[s.id][0],-3*(1-k),hub[1]+town[s.id][1]);s.g.scale.setScalar(Math.max(.001,k))}else{s.g.position.set(s.x,0,s.z);s.g.scale.setScalar(1)}s.g.visible=near;let t=forced!=null?forced:still?s.still:((ms-(me?clock0:0))/1000+(all?i*2:0))%s.len;if(s.id=='approve'&&me&&forced==null){if(still)t=gate.ans?(gate.ans=='no'?10:10):4.4;else{if(begun){if(gate.t>=4.6&&!gate.ans){gate.wait+=dt;if(gate.wait>10)answer('yes')}else gate.t+=dt;if(gate.t>=s.len){gate.t=gate.wait=0;gate.ans=''}}t=gate.t}}if(near)s.up(t);
+  s.tags.forEach(q=>{const show=me&&home&&q.show(t);if(!show)q.e.style.opacity=0;if(!near||(!show&&!me))return;v.set(...q.pos(t));v.x+=s.x;v.z+=s.z;v.project(cam);const b=q.w||(q.w=q.e.offsetWidth),h=q.h||(q.h=q.e.offsetHeight);
+   const x=clamp((v.x+1)/2*W-b/2,8,W-b-8-(wide?56:0)),y=(1-v.y)/2*H-(q.e.classList.contains('below')?-4:h)-(q.e.classList.contains('say')?8:0);q.e.style.transform=`translate(${x.toFixed(1)}px,${y.toFixed(1)}px)`;const c=q.e.classList;if(show)boxes.push({q,x,y,b,h,p:c.contains('say')?2:c.contains('bad')?1:0})})});
+ const kept=[];boxes.sort((a,b)=>b.p-a.p).forEach(a=>{const hit=kept.some(k=>a.x<k.x+k.b-2&&k.x<a.x+a.b-2&&a.y<k.y+k.h-2&&k.y<a.y+a.h-2);a.q.e.style.opacity=hit?0:1;if(!hit)kept.push(a)});
+ {const ap=by('approve'),t=forced!=null?forced:still?4.4:gate.t,open=id=='approve'&&home&&!gate.ans&&on(t,2,5.1),G=$('#gate');G.classList.toggle('on',open);if(id=='approve'){v.set(ap.x-1.2,-.3,ap.z+2.7).project(cam);const b=G.offsetWidth;G.style.transform=`translate(${clamp((v.x+1)/2*W-b/2,10,W-b-10-(wide?56:0))}px,${(1-v.y)/2*H+8}px)`}}
+ const T1=forced!=null&&all?forced:all?(arrived+=dt):(arrived=0);cheer=T1>5?(T1-5)%9:0;net.visible=all&&g01>.6;wires.forEach((x,i)=>{const k=still?1:seg(T1,.6+i*.3,1.5+i*.3);x.m.geometry.setDrawRange(0,Math.floor(28*k)*8*6);x.b.visible=k>=1;put(x.b,x.f((ms/2600+i*.37)%1))});sky.forEach(o=>o.visible=g01==0);clouds.forEach(c=>c.g.visible=g01==0);
+ clouds.forEach((c,i)=>c.g.position.x=c.x+(still?0:Math.sin(ms/9000+i)*.8));R.render(scene,cam)}
+addEventListener('resize',()=>{size();S.forEach(s=>s.tags.forEach(q=>q.w=q.h=0))});size();document.fonts?.ready.then(()=>S.forEach(s=>s.tags.forEach(q=>q.w=q.h=0)));
+window.showAt=(id,t,ans)=>{forced=t;gate.ans=ans||(t>5?'yes':'');document.documentElement.style.scrollBehavior='auto';const s=document.getElementById(id);scrollTo(0,s.offsetTop+(s.offsetHeight-innerHeight)/2);for(let i=0;i<30;i++)frame(last+16)};
+if(!still)R.setAnimationLoop(ms=>{if(forced==null)frame(ms)});
+else{const go=()=>requestAnimationFrame(frame);addEventListener('scroll',go,{passive:true});addEventListener('resize',go);document.fonts?.ready.then(go);go()}
+}}
+</script>
+</body>
+</html>
