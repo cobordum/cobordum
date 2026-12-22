@@ -1800,7 +1800,7 @@ impl AgentRuntimeService {
     ) -> DomainResult<(String, Option<serde_json::Value>, TaintLevel)> {
         if tc.name.starts_with("mcp__") {
             return self
-                .external_call(agent.id, self.dispatch_mcp(agent, compiled, tc))
+                .external_call(agent.id, tc.id, self.dispatch_mcp(agent, compiled, tc))
                 .await;
         }
 
@@ -2275,7 +2275,10 @@ impl AgentRuntimeService {
                 let val = serde_json::json!({"matches": matches});
                 Ok((val.to_string(), Some(val), TaintLevel::Trusted))
             }
-            "web_search" | "web_fetch" => self.external_call(agent.id, self.dispatch_web(tc)).await,
+            "web_search" | "web_fetch" => {
+                self.external_call(agent.id, tc.id, self.dispatch_web(tc))
+                    .await
+            }
             "tool_search" => {
                 let pat = tc
                     .input
@@ -2326,7 +2329,7 @@ impl AgentRuntimeService {
                 {
                     'mcp_loop: for (key, server) in mcp_servers {
                         let (tools, _) = self
-                            .external_call(agent.id, async {
+                            .external_call(agent.id, tc.id, async {
                                 Ok(self.mcp_specs(agent, key, server, true).await)
                             })
                             .await?;
@@ -2724,13 +2727,17 @@ impl AgentRuntimeService {
 
                 if wait_ms > 0 {
                     let deadline = Instant::now() + Duration::from_millis(wait_ms);
-                    while Instant::now() < deadline {
-                        if self.is_agent_settled(&target).await? {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        target = self.get_agent_internal(target_id).await?;
-                    }
+                    target = self
+                        .external_call(agent.id, tc.id, async {
+                            while Instant::now() < deadline
+                                && !self.is_agent_settled(&target).await?
+                            {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                target = self.get_agent_internal(target_id).await?;
+                            }
+                            Ok(target)
+                        })
+                        .await?;
                 }
 
                 // M3: Paginate through all events so agents with >500 events never return stale tails.
@@ -2978,7 +2985,10 @@ impl AgentRuntimeService {
                 let val = serde_json::json!({"processes": procs});
                 Ok((val.to_string(), Some(val), TaintLevel::Trusted))
             }
-            "read_process" | "watch_process" => self.read_process(agent, tc).await,
+            "read_process" | "watch_process" => {
+                self.external_call(agent.id, tc.id, self.read_process(agent, tc))
+                    .await
+            }
             "write_process" | "stop_process" => self.control_process(agent, compiled, tc).await,
             "skill" => {
                 let name = tc

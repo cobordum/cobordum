@@ -383,14 +383,21 @@ impl AgentRuntimeService {
                 return Err(err);
             }
             let deadline = Instant::now() + Duration::from_millis(wait_ms.unwrap_or(1_000));
-            while process.state.is_live() && Instant::now() < deadline {
-                tokio::time::sleep(
-                    Duration::from_millis(25)
-                        .min(deadline.saturating_duration_since(Instant::now())),
-                )
-                .await;
-                process = scoped_process(&self.process_row(process_id).await?, agent)?;
-            }
+            // Only this wait stops on cancellation. The daemon owns the
+            // process, and the cancel request terminates it separately.
+            process = self
+                .external_call(agent.id, tc.id, async {
+                    while process.state.is_live() && Instant::now() < deadline {
+                        tokio::time::sleep(
+                            Duration::from_millis(25)
+                                .min(deadline.saturating_duration_since(Instant::now())),
+                        )
+                        .await;
+                        process = scoped_process(&self.process_row(process_id).await?, agent)?;
+                    }
+                    Ok(process)
+                })
+                .await?;
             if matches!(process.state, ProcessState::Failed | ProcessState::Unknown) {
                 return Err(DomainError::new(
                     ErrorCode::UpstreamUnavailable,
@@ -401,15 +408,18 @@ impl AgentRuntimeService {
                 ));
             }
         } else {
+            // Dropping a local command kills its process group.
             let (code, output) = self
-                .deps
-                .local_exec
-                .run_command_with_cwd(
+                .external_call(
                     agent.id,
-                    if shell == "default" { "sh" } else { shell },
-                    command,
-                    cwd.as_deref(),
-                    30,
+                    tc.id,
+                    self.deps.local_exec.run_command_with_cwd(
+                        agent.id,
+                        if shell == "default" { "sh" } else { shell },
+                        command,
+                        cwd.as_deref(),
+                        30,
+                    ),
                 )
                 .await?;
             process.exit_code = Some(code);

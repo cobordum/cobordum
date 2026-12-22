@@ -183,21 +183,46 @@ impl AgentRuntimeService {
     pub(super) async fn external_call<T>(
         &self,
         agent: PublicId,
+        tool_call: PublicId,
         request: impl Future<Output = DomainResult<T>>,
     ) -> DomainResult<T> {
+        tokio::select! {
+            biased;
+            () = self.tool_canceled(agent, tool_call) => Err(DomainError::conflict("tool call canceled")),
+            result = request => result,
+        }
+    }
+
+    /// The turn signal is immediate, but only its owner has one. An approved
+    /// call and a Zone B worker hold no turn lease, so they watch the call.
+    async fn tool_canceled(&self, agent: PublicId, tool_call: PublicId) {
         let signal = self
             .cancel_signals
             .lock()
             .await
             .get(&agent)
             .map(|entry| entry.tx.subscribe());
-        let Some(mut rx) = signal else {
-            return request.await;
+        let signaled = async {
+            match signal {
+                Some(mut rx) => wait_for_cancel_signal(&mut rx).await,
+                None => std::future::pending().await,
+            }
+        };
+        let id = tool_call.encode();
+        let settled = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                // A standalone grant has no stored call to watch.
+                if let Ok(Some(row)) = self.deps.resources.get(KIND_TOOL_CALL, &id).await
+                    && row.state.as_deref() != Some("running")
+                {
+                    return;
+                }
+            }
         };
         tokio::select! {
-            biased;
-            () = wait_for_cancel_signal(&mut rx) => Err(DomainError::conflict("external tool call canceled")),
-            result = request => result,
+            () = signaled => {}
+            () = settled => {}
         }
     }
 

@@ -302,3 +302,173 @@ async fn mcp_configuration_checks_credentials_and_endpoint_before_save() {
         assert_eq!(result.is_ok(), expected, "{result:?}");
     }
 }
+
+/// The turn owner has a cancel signal. An approved call runs without a lease
+/// and has to notice that its own record was closed.
+#[tokio::test]
+async fn cancellation_promptly_stops_a_waiting_tool() {
+    use cobordum_domain::machine::{ProcessRecord, ProcessState};
+    use cobordum_domain::public_id::IdKind;
+    use std::sync::OnceLock;
+    for (name, approved) in [
+        ("watch_process", false),
+        ("watch_process", true),
+        ("read_agent", false),
+        ("run_command", false),
+    ] {
+        let arguments = Arc::new(OnceLock::new());
+        let input = arguments.clone();
+        let app = build_app_with_async_mock_configured(
+            SandboxIsolationMode::Direct,
+            move |_| {
+                std::future::ready(Ok(tool_call_resp(
+                    "wait",
+                    name,
+                    serde_json::Value::clone(input.get().unwrap()),
+                )))
+            },
+            |deps| {
+                deps.config.queue_only_async = true;
+                deps.config.allow_local_host_exec = true;
+            },
+        )
+        .await;
+        let (ctx, _, org, project) = setup_user_org_project(&app).await;
+        let mode = if approved {
+            "always_ask"
+        } else {
+            "always_allow"
+        };
+        let tools = format!(
+            "agents: {{all_project_agents: true}}\ntools:\n  {name}: {{permission: {{mode: {mode}}}}}"
+        );
+        let (agent, _) = launch(&app, &ctx, org, project, &tools, None).await;
+        let args = match name {
+            "read_agent" => {
+                let (peer, _) = launch(&app, &ctx, org, project, "", None).await;
+                // Queued work keeps this peer unsettled.
+                app.agent_runtime
+                    .send_input(
+                        &ctx,
+                        org,
+                        project,
+                        peer.id,
+                        new_msg("later"),
+                        AgentInputDeliveryMode::Queued,
+                        None,
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                json!({"agent_id": peer.id, "wait_ms": 30_000})
+            }
+            "run_command" => json!({"command": "sleep 25"}),
+            _ => {
+                let now = app.deps.clock.now();
+                let process = ProcessRecord {
+                    id: PublicId::new(IdKind::Process),
+                    org_id: org,
+                    project_id: project,
+                    agent_id: agent.id,
+                    machine_id: PublicId::new(IdKind::Machine),
+                    state: ProcessState::Running,
+                    command: "serve".to_owned(),
+                    cwd: None,
+                    exit_code: None,
+                    output_buffer: String::new(),
+                    created_at: now,
+                    updated_at: now,
+                };
+                app.deps
+                    .resources
+                    .upsert(cobordum_ports::storage::StoredResource {
+                        id: process.id.encode(),
+                        org_id: Some(org.encode()),
+                        project_id: Some(project.encode()),
+                        parent_id: Some(agent.id.encode()),
+                        kind: "process".to_owned(),
+                        name: None,
+                        state: Some("running".to_owned()),
+                        payload: json!(process),
+                        created_at: now,
+                        updated_at: now,
+                        deleted_at: None,
+                    })
+                    .await
+                    .unwrap();
+                json!({"process_id": process.id, "timeout_seconds": 3600})
+            }
+        };
+        arguments.set(args).unwrap();
+        app.agent_runtime
+            .send_input(
+                &ctx,
+                org,
+                project,
+                agent.id,
+                new_msg("wait"),
+                AgentInputDeliveryMode::Queued,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let runtime = app.agent_runtime.clone();
+        let input = runtime
+            .next_runnable_input(agent.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut task = tokio::spawn(async move { runtime.run_agent_turn(agent.id, input).await });
+        if approved {
+            let form = (&mut task).await.unwrap().unwrap().paused_on_interaction;
+            let (runtime, ctx) = (app.agent_runtime.clone(), ctx.clone());
+            task = tokio::spawn(async move {
+                runtime
+                    .resolve_interaction(&ctx, org, project, agent.id, form.unwrap(), approve())
+                    .await?;
+                Err(DomainError::conflict("resolved"))
+            });
+        }
+        let running = async {
+            loop {
+                let calls = app
+                    .deps
+                    .resources
+                    .list_by_state(KIND_TOOL_CALL, "running", 2)
+                    .await
+                    .unwrap();
+                if let Some(call) = calls.first() {
+                    return PublicId::parse(IdKind::ToolCall, &call.id).unwrap();
+                }
+                assert!(!task.is_finished(), "{name} did not wait");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let id = tokio::time::timeout(Duration::from_secs(3), running)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!task.is_finished(), "{name} did not wait");
+        assert!(
+            app.agent_runtime
+                .cancel_agent(&ctx, org, project, agent.id)
+                .await
+                .unwrap()
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap_or_else(|_| panic!("{name} kept waiting, approved: {approved}"))
+            .unwrap();
+        assert_eq!(tool(&app, id).await.state, ToolCallState::Completed);
+        assert_eq!(
+            app.agent_runtime
+                .get_agent_internal(agent.id)
+                .await
+                .unwrap()
+                .activity_state,
+            AgentActivityState::Idle
+        );
+        assert!(!app.deps.events.has_runtime_lock(agent.id).await.unwrap());
+    }
+}

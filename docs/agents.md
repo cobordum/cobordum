@@ -522,7 +522,7 @@ PROFILE_ID=$(curl -sS -X POST \
 ### Live Config Updates, Cancel & Archive
 
 - **Hot-swap config on a live agent**: `POST .../agents/{agentID}/config` (`source`, `source_format`, optional `expected_current_config_id` CAS check).
-- **Cancel in-flight turn**: `POST .../agents/{agentID}/cancel`.
+- **Cancel in-flight turn**: `POST .../agents/{agentID}/cancel`. This also stops a waiting web, MCP, `read_agent`, `read_process` or `watch_process` call and terminates the turn's running `run_command`. Calls that run after an approval or in Zone B notice within about a second. A submitted external operation may already have taken effect.
 - **Archive an agent**: `POST .../agents/{agentID}/archive`.
 
 ---
