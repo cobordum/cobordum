@@ -530,7 +530,7 @@ kubectl kustomize deploy/k8s/overlays/production
 
 ### Multi-Namespace Overlay Pattern (Staging + Production in One Cluster)
 
-To deploy multiple isolated installations into separate namespaces in the same Kubernetes cluster, create environment overlays that set `namespace:` and override `COBORDUM_PUBLIC_URL` while sourcing distinct secrets via ExternalSecrets / SealedSecrets / Vault:
+To deploy multiple isolated installations into separate namespaces in the same Kubernetes cluster, create environment overlays that set `namespace:` and override the Ingress host and `COBORDUM_PUBLIC_URL`, which must match, while sourcing distinct secrets via ExternalSecrets / SealedSecrets / Vault:
 
 ```yaml
 # deploy/k8s/overlays/staging/kustomization.yaml (example pattern)
@@ -554,6 +554,16 @@ patches:
       - op: replace
         path: /data/COBORDUM_PUBLIC_URL
         value: "https://agents-staging.example.com"
+  - target:
+      kind: Ingress
+      name: cobordum
+    patch: |-
+      - op: replace
+        path: /spec/rules/0/host
+        value: agents-staging.example.com
+      - op: replace
+        path: /spec/tls/0/hosts/0
+        value: agents-staging.example.com
 ```
 
 Inject completely independent `cobordum-secrets`, `cobordum-llm-secrets`, and `cobordum-exec-secrets` into each namespace (see [`deploy/k8s/base/secret.example.yaml`](../deploy/k8s/base/secret.example.yaml) and [`deploy/k8s/dual-sandbox/secrets.example.yaml`](../deploy/k8s/dual-sandbox/secrets.example.yaml)). Note that [`deploy/k8s/dual-sandbox/secrets.example.yaml`](../deploy/k8s/dual-sandbox/secrets.example.yaml) configures `cobordum-llm-secrets` using `COBORDUM_LLM_SECRET_ENCRYPTION_KEYS` + `COBORDUM_LLM_SECRET_ENCRYPTION_ACTIVE_KEY_ID` (and optional `COBORDUM_LLM_PROVIDER_KEYS_JSON`), because Zone A (`cobordum-llm-worker`) ignores `COBORDUM_SECRET_ENCRYPTION_KEYS` and restricts decryption strictly to generic LLM provider secrets — ensuring Zone A never holds execution, skill, or OAuth key-encryption keys.

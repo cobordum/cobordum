@@ -123,11 +123,11 @@ For the OpenAI Responses API, pass `--api-format openai-responses`.
 
 ### Anthropic Messages API
 
-Export `ANTHROPIC_API_KEY` and select a Claude model in a temporary copy.
+Export `ANTHROPIC_API_KEY` and select a Claude model that your account can use in a temporary copy.
 
 ```sh
 agent_file="$(mktemp -d)/agent-anthropic.yaml"
-sed 's/inkling-2-mini:latest/claude-sonnet-4-20250514/' examples/agent-assistant.yaml > "$agent_file"
+sed 's/inkling-2-mini:latest/claude-sonnet-5-6/' examples/agent-assistant.yaml > "$agent_file"
 
 cobordum run "$agent_file" \
   -m "What is the current UTC date and weekday?" \
