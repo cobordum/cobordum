@@ -198,6 +198,7 @@ async fn boot_in_process_server(
         pqc_kem: Arc::new(HybridPqcKem::generate().unwrap()),
         secret_crypto: Arc::new(Aes256GcmEnvelopeCrypto::dev_default().unwrap()),
         password_hasher: Arc::new(Argon2idPasswordHasher),
+        identity_provider: None,
         model_provider: Arc::new(ReqwestModelProvider::new(ssrf.clone()).unwrap()),
         machine_provider: Arc::new(UnifiedMachinePoolProvider::new(ssrf.clone()).unwrap()),
         local_exec: Arc::new(TokioLocalExecAdapter),

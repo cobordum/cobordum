@@ -29,6 +29,8 @@ pub(super) struct CreateBudgetReq {
     scope: ScopeInput,
     interval: BudgetInterval,
     amount_usd: String,
+    #[serde(default)]
+    reserve_estimated_cost: bool,
     project_id: Option<PublicId>,
     agent_profile_id: Option<PublicId>,
     agent_id: Option<PublicId>,
@@ -93,6 +95,7 @@ pub(super) async fn create_budget(
             scope.agent_id,
             req.interval,
             &req.amount_usd,
+            req.reserve_estimated_cost,
         )
         .await?;
     Ok((StatusCode::CREATED, response(&budget, None)))
@@ -176,7 +179,8 @@ pub(super) async fn get_budget(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PatchBudgetReq {
-    amount_usd: String,
+    amount_usd: Option<String>,
+    reserve_estimated_cost: Option<bool>,
 }
 
 pub(super) async fn patch_budget(
@@ -189,7 +193,13 @@ pub(super) async fn patch_budget(
     let id = PublicId::parse(IdKind::Budget, &id)?;
     let budget = app
         .platform
-        .update_budget(&ctx, org, id, &req.amount_usd)
+        .update_budget(
+            &ctx,
+            org,
+            id,
+            req.amount_usd.as_deref(),
+            req.reserve_estimated_cost,
+        )
         .await?;
     Ok(response(&budget, None))
 }

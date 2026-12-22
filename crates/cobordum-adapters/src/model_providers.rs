@@ -13,9 +13,9 @@ use cobordum_domain::events::{
 };
 use cobordum_domain::ssrf::SsrfPolicy;
 use cobordum_ports::model_provider::{
-    DiscoveredModel, ModelApiFormat, ModelApiVariant, ModelChatMessage, ModelConnection,
-    ModelInvokeRequest, ModelInvokeResponse, ModelProviderPort, ModelToolCallRequest,
-    ModelTransport,
+    DEFAULT_REQUEST_TIMEOUT_MS, DiscoveredModel, ModelApiFormat, ModelApiVariant, ModelChatMessage,
+    ModelConnection, ModelInvokeRequest, ModelInvokeResponse, ModelProviderPort,
+    ModelToolCallRequest, ModelTransport,
 };
 use std::time::Duration;
 
@@ -96,7 +96,9 @@ impl ReqwestModelProvider {
         label: &str,
     ) -> DomainResult<reqwest::Response> {
         request = request.timeout(Duration::from_millis(u64::from(
-            settings.request_timeout_ms.unwrap_or(3_600_000),
+            settings
+                .request_timeout_ms
+                .unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS),
         )));
         for (name, value) in extra {
             request = request.header(name, value);

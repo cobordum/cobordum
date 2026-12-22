@@ -44,6 +44,7 @@ async fn dispatch_rechecks_grant_and_spend_after_compaction() {
                 None,
                 BudgetInterval::Lifetime,
                 "0.000050",
+                false,
             )
             .await
             .unwrap();
@@ -124,6 +125,7 @@ async fn retry_usage_uses_successful_attempt_window() {
             None,
             BudgetInterval::Day,
             "0.000025",
+            false,
         )
         .await
         .unwrap();
@@ -172,6 +174,7 @@ async fn an_unusable_answer_is_charged_and_counts_toward_the_budget() {
             None,
             BudgetInterval::Lifetime,
             "0.000025",
+            false,
         )
         .await
         .unwrap();
@@ -224,6 +227,7 @@ async fn overlapping_calls_finish_then_deny_the_next_admission() {
             None,
             BudgetInterval::Lifetime,
             "0.000025",
+            false,
         )
         .await
         .unwrap();
@@ -328,6 +332,7 @@ async fn bounded_ledger_reads_match_the_full_history_at_every_window_boundary() 
                 None,
                 interval,
                 "0.72",
+                false,
             )
             .await
             .unwrap();
@@ -377,7 +382,7 @@ async fn bounded_ledger_reads_match_the_full_history_at_every_window_boundary() 
     }
     assert_eq!(observed.usage_lists.load(Ordering::SeqCst), 0);
     app.platform
-        .update_budget(&ctx, org, ids[0].0, "0.7")
+        .update_budget(&ctx, org, ids[0].0, Some("0.7"), None)
         .await
         .unwrap();
     assert_eq!(
@@ -431,6 +436,7 @@ async fn budget_edits_during_admission_decide_against_the_committed_limit() {
                 None,
                 BudgetInterval::Lifetime,
                 "0.000025",
+                false,
             )
             .await
             .unwrap();
@@ -456,7 +462,7 @@ async fn budget_edits_during_admission_decide_against_the_committed_limit() {
             };
             if let Some(amount) = amount {
                 app.platform
-                    .update_budget(&ctx, org, budget.id, amount)
+                    .update_budget(&ctx, org, budget.id, Some(amount), None)
                     .await
                     .unwrap();
             }

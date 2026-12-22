@@ -13,6 +13,7 @@ make e2e-kubernetes                        # the same cases on a new kind cluste
 | Case | Real service | What it proves |
 | :--- | :--- | :--- |
 | `rauthy` | [Rauthy](https://github.com/sebadob/rauthy) | An MCP server sign-in with client metadata, PKCE, consent, issuer and resource checks. The agent then calls a tool with the issued token. |
+| `sign_in` | Rauthy | A browser signs in to Cobordum through the provider and gets the same account every time. Another browser cannot use its answer, and a code works once. |
 | `openobserve` | [OpenObserve](https://github.com/openobserve/openobserve) | Agent traces arrive over OTLP with basic and header authentication and can be queried. |
 | `forgejo` | [Forgejo](https://forgejo.org) | Signed push and pull request webhooks reach the subscribed agent once. Badly signed copies do not. An access token lists repositories. |
 | `machines` | Docker Engine (nested) | A pool sandbox starts, its daemon connects to the API and a separate worker runs commands in it. |

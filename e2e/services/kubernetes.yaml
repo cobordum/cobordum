@@ -54,6 +54,7 @@ spec:
           volumeMounts:
             - {name: config, mountPath: /app/config.toml, subPath: config.toml}
             - {name: config, mountPath: /app/bootstrap/users.json, subPath: users.json}
+            - {name: config, mountPath: /app/bootstrap/clients.json, subPath: clients.json}
       volumes: [{name: config, configMap: {name: rauthy}}]
 ---
 apiVersion: v1

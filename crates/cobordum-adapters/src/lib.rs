@@ -8,6 +8,7 @@ pub mod machine_providers;
 pub mod mcp_client;
 pub mod model_providers;
 pub mod observability;
+pub mod oidc;
 pub mod rate_limit;
 pub mod ssrf_http;
 pub mod storage_sql;

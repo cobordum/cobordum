@@ -261,6 +261,7 @@ async fn race_contracts(app: &Application, peer: &Application) {
     let monthly = BudgetAttachment {
         interval: BudgetInterval::Month,
         amount_usd: "12.34".into(),
+        reserve_estimated_cost: true,
     };
     let invalid = vec![monthly.clone(), monthly.clone()];
     let valid = [monthly];

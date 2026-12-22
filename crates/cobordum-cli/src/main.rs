@@ -36,13 +36,14 @@ use cobordum_adapters::observability::{
     ConsoleEmailAdapter, HttpEmailAdapter, HttpOutboundDeliveryAdapter, PrometheusMetrics,
     init_tracing, init_tracing_with_writer,
 };
+use cobordum_adapters::oidc::OidcIdentityProvider;
 use cobordum_adapters::rate_limit::InMemoryGcraRateLimiter;
 use cobordum_adapters::storage_sql::{DatabaseAccess, UnifiedSqlStore};
 use cobordum_adapters::web_access::HttpWebAccessAdapter;
 use cobordum_app::Application;
 use cobordum_app::agent_runtime_service::KIND_MODEL_PROVIDER;
 use cobordum_app::auth_org_service::{KIND_PROJECT, KIND_USER};
-use cobordum_app::context::{AppConfig, AppDeps};
+use cobordum_app::context::{AppConfig, AppDeps, OidcSettings, OidcSignIn};
 use cobordum_app::open_factory_service::{
     AutomationTriggerReport, AutomationTriggerRequest, BenchmarkRunReport, BenchmarkRunRequest,
     BenchmarkTaskStatus, OpenFactoryRunReport, OpenFactoryRunRequest, OpenFactoryRunStatus,
@@ -64,6 +65,7 @@ use cobordum_domain::swarm::{CompiledSwarmManifest, compile_swarm_manifest, pars
 use cobordum_ports::crypto::{PqcSignerPort, SecretEnvelopePort};
 use cobordum_ports::event_bus::EventBusPort;
 use cobordum_ports::factory_tree::FactoryTreeLoaderPort as _;
+use cobordum_ports::identity_provider::IdentityProviderPort;
 use cobordum_ports::machine_provider::{
     LocalExecPort, MachinePoolProviderPort, ProviderRuntimeState, ProvisionError, ProvisionOutcome,
     ProvisionRequest,
@@ -1187,6 +1189,56 @@ fn parse_development_setting(
     }
 }
 
+fn setting(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// An issuer alone is only advertised. A client ID also enables sign-in.
+fn oidc_settings(get: impl Fn(&str) -> Option<String>) -> DomainResult<Option<OidcSettings>> {
+    let client_id = get("COBORDUM_OIDC_CLIENT_ID");
+    let Some(issuer) = get("COBORDUM_OIDC_ISSUER") else {
+        return match client_id {
+            None => Ok(None),
+            Some(_) => Err(DomainError::validation(
+                "COBORDUM_OIDC_CLIENT_ID needs COBORDUM_OIDC_ISSUER",
+            )),
+        };
+    };
+    let signup_enabled = match get("COBORDUM_OIDC_SIGNUP").as_deref() {
+        None | Some("1" | "true") => true,
+        Some("0" | "false") => false,
+        Some(_) => {
+            return Err(DomainError::validation(
+                "COBORDUM_OIDC_SIGNUP must be 0, 1, false or true",
+            ));
+        }
+    };
+    let allowed_domains: Vec<String> = get("COBORDUM_OIDC_ALLOWED_DOMAINS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|domain| domain.trim().to_lowercase())
+        .filter(|domain| !domain.is_empty())
+        .collect();
+    // A pattern would never match, and an address is a likely mistake.
+    if allowed_domains.iter().any(|d| d.contains(['@', '*', ' '])) {
+        return Err(DomainError::validation(
+            "COBORDUM_OIDC_ALLOWED_DOMAINS takes exact domains such as example.com",
+        ));
+    }
+    Ok(Some(OidcSettings {
+        issuer,
+        name: get("COBORDUM_OIDC_NAME").unwrap_or_else(|| "OIDC SSO".to_owned()),
+        sign_in: client_id.map(|client_id| OidcSignIn {
+            client_id,
+            allowed_domains,
+            signup_enabled,
+        }),
+    }))
+}
+
 async fn compose_application(
     cli: &Cli,
     role: RuntimeRole,
@@ -1516,6 +1568,26 @@ async fn compose_application(
         None => Arc::new(ConsoleEmailAdapter),
     };
 
+    // Only the roles that serve the sign-in routes hold the client secret.
+    let oidc = if matches!(role, RuntimeRole::DevAllInOne | RuntimeRole::Api) {
+        oidc_settings(setting)?
+    } else {
+        None
+    };
+    let identity_provider = match &oidc {
+        Some(OidcSettings {
+            issuer,
+            sign_in: Some(sign_in),
+            ..
+        }) => Some(Arc::new(OidcIdentityProvider::new(
+            ssrf_policy.clone(),
+            issuer,
+            &sign_in.client_id,
+            setting("COBORDUM_OIDC_CLIENT_SECRET"),
+        )?) as Arc<dyn IdentityProviderPort>),
+        _ => None,
+    };
+
     let config = AppConfig {
         public_url: cli.public_url.trim_end_matches('/').to_owned(),
         public_api_url: format!("{}/api/v1", cli.public_url.trim_end_matches('/')),
@@ -1528,6 +1600,7 @@ async fn compose_application(
         allow_local_host_exec,
         remote_exec_zone_b,
         queue_only_async,
+        oidc,
         ..AppConfig::default()
     };
 
@@ -1547,6 +1620,7 @@ async fn compose_application(
         pqc_kem,
         secret_crypto,
         password_hasher: Arc::new(Argon2idPasswordHasher),
+        identity_provider,
         model_provider,
         machine_provider,
         local_exec,
@@ -4916,5 +4990,37 @@ tools:
             .expect("worker loop did not shut down in time")
             .expect("worker task panicked");
         res.unwrap();
+    }
+
+    #[test]
+    fn oidc_settings_reject_values_that_would_silently_not_apply() {
+        let read = |values: &[(&str, &str)]| {
+            oidc_settings(|name| {
+                let found = values
+                    .iter()
+                    .find(|(k, _)| name.strip_prefix("COBORDUM_OIDC_") == Some(k));
+                found.map(|(_, v)| (*v).to_owned())
+            })
+        };
+        let issuer = ("ISSUER", "https://id.example.com");
+        let client = ("CLIENT_ID", "cobordum");
+        assert_eq!(read(&[]).unwrap(), None);
+        assert_eq!(read(&[issuer]).unwrap().unwrap().sign_in, None);
+        let sign_in = |more| {
+            let settings = read(&[issuer, client, more]).unwrap().unwrap();
+            settings.sign_in.unwrap()
+        };
+        let domains = sign_in(("ALLOWED_DOMAINS", "Example.com, example.org,"));
+        assert_eq!(domains.allowed_domains, ["example.com", "example.org"]);
+        assert!(domains.signup_enabled);
+        assert!(!sign_in(("SIGNUP", "0")).signup_enabled);
+        assert!(read(&[client]).is_err());
+        for mistake in [
+            ("SIGNUP", "no"),
+            ("ALLOWED_DOMAINS", "*.example.com"),
+            ("ALLOWED_DOMAINS", "@example.com"),
+        ] {
+            assert!(read(&[issuer, client, mistake]).is_err(), "{mistake:?}");
+        }
     }
 }

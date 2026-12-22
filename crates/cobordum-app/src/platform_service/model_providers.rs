@@ -9,7 +9,9 @@ use cobordum_domain::public_id::{IdKind, PublicId};
 use cobordum_domain::rbac::{Action, AuthContext};
 use cobordum_domain::secret::{SecretKind, SecretMetadata, SecretOwnerKind};
 use cobordum_domain::ssrf::SsrfPolicy;
-use cobordum_ports::model_provider::{DiscoveredModel, ModelApiFormat, ModelApiVariant};
+use cobordum_ports::model_provider::{
+    DEFAULT_REQUEST_TIMEOUT_MS, DiscoveredModel, ModelApiFormat, ModelApiVariant,
+};
 use cobordum_ports::storage::{ResourceFilter, StoredResource};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -60,7 +62,7 @@ impl Default for ProviderOptions {
     fn default() -> Self {
         Self {
             endpoint_path: None,
-            request_timeout_ms: 3_600_000,
+            request_timeout_ms: DEFAULT_REQUEST_TIMEOUT_MS,
             idle_timeout_ms: 300_000,
             auth_options: ProviderAuthOptions::default(),
             fallback_credential_secret_ids: Vec::new(),

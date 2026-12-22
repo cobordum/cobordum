@@ -57,6 +57,9 @@ pub struct Budget {
     pub agent_id: Option<PublicId>,
     pub interval: BudgetInterval,
     pub amount_usd: Decimal,
+    /// Hold the estimated cost of each call until its real cost is known.
+    #[serde(default)]
+    pub reserve_estimated_cost: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -196,6 +199,40 @@ impl ModelPricing {
             sum.saturating_add(millions.saturating_mul(rate))
         })
     }
+
+    /// The most a call can cost: no cached input is cheaper than assumed and
+    /// the model uses its whole output allowance.
+    pub fn highest_usd(&self, input_tokens: u64, output_tokens: u64) -> Decimal {
+        let input = self
+            .input_mtok
+            .max(self.cache_read_mtok.unwrap_or_default())
+            .max(self.cache_write_mtok.unwrap_or_default());
+        [(input_tokens, input), (output_tokens, self.output_mtok)]
+            .into_iter()
+            .fold(Decimal::ZERO, |sum, (tokens, rate)| {
+                let millions = Decimal::from_i128_with_scale(i128::from(tokens), 6);
+                sum.saturating_add(millions.saturating_mul(rate))
+            })
+    }
+}
+
+/// Decide whether a call fits next to the spend and the calls in progress of
+/// every budget, broadest scope first.
+pub fn check_budget_reservation(held: &[(Budget, Decimal)], estimate: Decimal) -> DomainResult<()> {
+    let mut sorted: Vec<&(Budget, Decimal)> = held.iter().collect();
+    sorted.sort_by_key(|(b, _)| b.scope);
+    for (budget, held) in sorted {
+        if held.saturating_add(estimate) > budget.amount_usd {
+            return Err(DomainError::new(
+                ErrorCode::BudgetReached,
+                format!(
+                    "{:?} {:?} budget cannot cover this call: it may cost ${estimate}, and ${held} of ${} is spent or reserved by calls in progress",
+                    budget.scope, budget.interval, budget.amount_usd
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn parse_positive_usd(raw: &str) -> DomainResult<Decimal> {
@@ -300,5 +337,63 @@ mod tests {
         assert_eq!(rates.calculate_usd(&usage), Decimal::new(4, 1));
         rates.cache_write_mtok = Some(Decimal::new(-1, 0));
         assert!(rates.validate().is_err());
+    }
+
+    #[test]
+    fn no_split_of_the_input_costs_more_than_the_highest_estimate() {
+        let price = |tenths: i64| Decimal::new(tenths, 1);
+        for (read, write) in [
+            (None, None),
+            (Some(price(1)), Some(price(13))),
+            (Some(price(20)), None),
+            (Some(Decimal::ZERO), Some(Decimal::ZERO)),
+        ] {
+            let rates = ModelPricing {
+                input_mtok: price(10),
+                output_mtok: price(50),
+                cache_read_mtok: read,
+                cache_write_mtok: write,
+            };
+            for cached in [0, 400, 1000] {
+                for written in [0, 1000 - cached] {
+                    let usage = ModelUsage {
+                        input_tokens_total: 1000,
+                        output_tokens_total: 200,
+                        cache_read_input_tokens: Some(cached),
+                        cache_write_input_tokens: Some(written),
+                        ..Default::default()
+                    };
+                    assert!(rates.calculate_usd(&usage) <= rates.highest_usd(1000, 200));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_call_may_use_exactly_what_is_left_of_every_budget() {
+        let now = Utc::now();
+        let budget = |scope, dollars: i64| Budget {
+            id: PublicId::new(IdKind::Budget),
+            org_id: PublicId::new(IdKind::Organization),
+            scope,
+            project_id: None,
+            agent_profile_id: None,
+            agent_id: None,
+            interval: BudgetInterval::Day,
+            amount_usd: Decimal::from(dollars),
+            reserve_estimated_cost: true,
+            created_at: now,
+            updated_at: now,
+        };
+        let held = [
+            (budget(BudgetScope::Agent, 5), Decimal::from(3)),
+            (budget(BudgetScope::Org, 10), Decimal::from(7)),
+        ];
+        assert!(check_budget_reservation(&held, Decimal::from(2)).is_ok());
+        let agent = check_budget_reservation(&held, Decimal::new(201, 2)).unwrap_err();
+        assert_eq!(agent.code, ErrorCode::BudgetReached);
+        assert!(agent.message.starts_with("Agent"), "{agent}");
+        let org = check_budget_reservation(&held, Decimal::from(4)).unwrap_err();
+        assert!(org.message.starts_with("Org"), "{org}");
     }
 }

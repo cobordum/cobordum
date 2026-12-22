@@ -1045,21 +1045,24 @@ impl AgentRuntimeService {
                     current_taint = current_taint.join(agent.taint_level);
                     rebuild_history = true;
                 };
-                if self
+                // Only an attempt with reported usage records spend. Retries can
+                // straddle the UTC day, week or month boundary.
+                let dispatch = self
+                    .begin_dispatch(agent, &selected, root_profile, &model_req)
+                    .await?;
+                let lease = self
                     .deps
                     .events
                     .runtime_lease_status(agent.id, Some(lock_id))
-                    .await?
-                    != RuntimeLeaseStatus::Active
-                {
+                    .await;
+                if !matches!(lease, Ok(RuntimeLeaseStatus::Active)) {
+                    self.release_dispatch(dispatch).await;
+                    lease?;
                     return Err(DomainError::new(
                         ErrorCode::StateTransitionConflict,
                         "runtime lease lost before model dispatch",
                     ));
                 }
-                // Only an attempt with reported usage records spend. Retries can
-                // straddle the UTC day, week or month boundary.
-                let started_at = self.deps.clock.now();
                 let invoke_outcome = tokio::select! {
                     biased;
                     () = wait_for_cancel_signal(cancel_rx) => None,
@@ -1067,19 +1070,21 @@ impl AgentRuntimeService {
                 };
                 match invoke_outcome {
                     None => {
+                        self.release_dispatch(dispatch).await;
                         model_res_opt = None;
                         break;
                     }
                     Some(Ok(r)) => {
-                        model_res_opt = Some((Ok(r), root_profile, started_at));
+                        model_res_opt = Some((Ok(r), dispatch));
                         break;
                     }
                     Some(Err(err)) => {
                         let Some(backoff) = model_retry_delay(&mcc_id.encode(), attempt, &err)
                         else {
-                            model_res_opt = Some((Err(err), root_profile, started_at));
+                            model_res_opt = Some((Err(err), dispatch));
                             break;
                         };
+                        self.release_dispatch(dispatch).await;
                         let sleep_ms = backoff.num_milliseconds() as u64;
                         tracing::warn!(
                             agent_id = %agent.id,
@@ -1100,7 +1105,7 @@ impl AgentRuntimeService {
                     }
                 }
             }
-            let Some((model_res, root_profile, model_started_at)) = model_res_opt else {
+            let Some((model_res, dispatch)) = model_res_opt else {
                 return Ok(TurnRunSummary {
                     turn_id,
                     final_response,
@@ -1141,10 +1146,11 @@ impl AgentRuntimeService {
                     &model.name,
                     usage,
                     &selected,
-                    root_profile,
-                    model_started_at,
+                    dispatch,
                 )
                 .await?;
+            } else {
+                self.release_dispatch(dispatch).await;
             }
             let mut model_resp = model_res?;
 

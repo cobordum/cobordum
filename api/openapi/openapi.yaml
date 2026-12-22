@@ -22543,6 +22543,8 @@ components:
         amount_usd:
           description: Spend limit in US dollars for each interval.
           $ref: '#/components/schemas/BudgetAmount'
+        reserve_estimated_cost:
+          $ref: '#/components/schemas/ReserveEstimatedCost'
     BudgetInterval:
       type: string
       description: >-
@@ -22554,6 +22556,12 @@ components:
       type: string
       description: Amount in USD as a positive decimal string.
       pattern: '^(0|[1-9][0-9]{0,14})(\.[0-9]{1,15})?$'
+    ReserveEstimatedCost:
+      type: boolean
+      default: false
+      description: >-
+        Hold the highest estimated cost of each model call until its real cost is known, so
+        overlapping calls cannot spend the same remainder. Calls need an output token limit.
     BudgetUsage:
       type: object
       additionalProperties: false
@@ -22569,7 +22577,7 @@ components:
     Budget:
       type: object
       additionalProperties: false
-      required: [id, org_id, scope, interval, amount_usd, created_at, updated_at]
+      required: [id, org_id, scope, interval, amount_usd, reserve_estimated_cost, created_at, updated_at]
       properties:
         id:
           $ref: '#/components/schemas/BudgetID'
@@ -22581,6 +22589,8 @@ components:
           $ref: '#/components/schemas/BudgetInterval'
         amount_usd:
           $ref: '#/components/schemas/BudgetAmount'
+        reserve_estimated_cost:
+          $ref: '#/components/schemas/ReserveEstimatedCost'
         usage:
           $ref: '#/components/schemas/BudgetUsage'
           description: Spend in the current interval. Populated when the budget is returned by the list or get endpoint.
@@ -22597,7 +22607,7 @@ components:
       description: Flat scope used by earlier clients.
       type: object
       additionalProperties: false
-      required: [id, org_id, scope, interval, amount_usd, created_at, updated_at]
+      required: [id, org_id, scope, interval, amount_usd, reserve_estimated_cost, created_at, updated_at]
       properties:
         id:
           $ref: '#/components/schemas/BudgetID'
@@ -22609,6 +22619,8 @@ components:
           $ref: '#/components/schemas/BudgetInterval'
         amount_usd:
           $ref: '#/components/schemas/BudgetAmount'
+        reserve_estimated_cost:
+          $ref: '#/components/schemas/ReserveEstimatedCost'
         created_at:
           type: string
           format: date-time
@@ -22636,6 +22648,8 @@ components:
           $ref: '#/components/schemas/BudgetInterval'
         amount_usd:
           $ref: '#/components/schemas/BudgetAmount'
+        reserve_estimated_cost:
+          $ref: '#/components/schemas/ReserveEstimatedCost'
     LegacyBudgetRequest:
       description: Flat scope for earlier clients. An omitted project on an agent or profile is inferred from that target within the organization.
       type: object
@@ -22648,6 +22662,8 @@ components:
           $ref: '#/components/schemas/BudgetInterval'
         amount_usd:
           $ref: '#/components/schemas/BudgetAmount'
+        reserve_estimated_cost:
+          $ref: '#/components/schemas/ReserveEstimatedCost'
         project_id:
           $ref: '#/components/schemas/ProjectID'
         agent_profile_id:
@@ -22682,10 +22698,12 @@ components:
     UpdateBudgetRequest:
       type: object
       additionalProperties: false
-      required: [amount_usd]
+      minProperties: 1
       properties:
         amount_usd:
           $ref: '#/components/schemas/BudgetAmount'
+        reserve_estimated_cost:
+          $ref: '#/components/schemas/ReserveEstimatedCost'
     ListBudgetsResponse:
       type: object
       additionalProperties: false

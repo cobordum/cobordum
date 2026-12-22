@@ -22,6 +22,7 @@ pub mod learning;
 pub mod machine;
 pub mod memory;
 pub mod model_limits;
+pub mod oidc;
 pub mod open_factory;
 pub mod permission;
 pub mod public_id;

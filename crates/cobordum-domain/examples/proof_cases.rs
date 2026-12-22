@@ -615,6 +615,7 @@ fn budget_cases() {
         scope: BudgetScope::Org,
         interval: BudgetInterval::Month,
         amount_usd: Decimal::TEN,
+        reserve_estimated_cost: false,
         created_at: DateTime::<Utc>::UNIX_EPOCH,
         updated_at: DateTime::<Utc>::UNIX_EPOCH,
     };

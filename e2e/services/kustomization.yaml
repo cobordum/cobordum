@@ -4,6 +4,6 @@ resources: [kubernetes.yaml]
 configMapGenerator:
   - name: rauthy
     namespace: cobordum-e2e
-    files: [rauthy/config.toml, rauthy/bootstrap/users.json]
+    files: [rauthy/config.toml, rauthy/bootstrap/users.json, rauthy/bootstrap/clients.json]
 generatorOptions:
   disableNameSuffixHash: true

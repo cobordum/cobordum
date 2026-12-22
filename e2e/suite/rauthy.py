@@ -32,8 +32,8 @@ def log_in(url):
     csrf = re.search(rb'<template id="tpl_csrf_token">([^<]+)</template>', page)
     check(csrf, "authorize page has no CSRF token")
     session = {"Cookie": "; ".join(cookies), "x-csrf-token": csrf[1].decode()}
-    login = {key: query[key] for key in ("client_id", "redirect_uri", "state", "code_challenge",
-                                         "code_challenge_method", "resource")}
+    login = {key: query[key] for key in ("client_id", "redirect_uri", "state", "nonce", "code_challenge",
+                                         "code_challenge_method", "resource") if key in query}
     login |= {"email": "ada@example.test", "password": PASSWORD, "scopes": query["scope"].split()}
     for _ in range(2):
         login["pow"] = solve(request(RAUTHY + "/pow", b"", method="POST")[2].decode())

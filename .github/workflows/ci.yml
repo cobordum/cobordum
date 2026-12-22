@@ -38,10 +38,12 @@ jobs:
             runner: ubuntu-24.04
             python: python3
             ext: ""
-          - target: aarch64-apple-darwin
-            runner: macos-15
+          # Intel, because arm64 macOS runners can be unavailable. Releases build and smoke-test arm64.
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
             python: python3
             ext: ""
+            cross-target: aarch64-apple-darwin
           - target: x86_64-pc-windows-msvc
             runner: windows-2025
             python: python
@@ -54,6 +56,7 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           components: "clippy"
+          targets: ${{ matrix.cross-target }}
           cache-key: "pr-smoke-${{ matrix.target }}"
 
       # Use native host target across clippy, test & build so workspace compiles once (not twice!)
@@ -63,6 +66,13 @@ jobs:
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked --no-fail-fast -- --skip e2e_ollama_
           cargo build --locked --bin cobordum --bin cobordum-daemon
+
+      - name: Cross-compile binaries (not run)
+        if: matrix.cross-target
+        shell: bash
+        env:
+          CROSS_TARGET: ${{ matrix.cross-target }}
+        run: cargo build --locked --target "${CROSS_TARGET}" --bin cobordum --bin cobordum-daemon
 
       - name: Run binary smoke & digest evidence suite
         shell: bash
@@ -168,7 +178,7 @@ jobs:
   ci-gate:
     name: "CI Evidence Gate"
     env:
-      BINARY_TARGETS: x86_64-unknown-linux-gnu,aarch64-apple-darwin,x86_64-pc-windows-msvc
+      BINARY_TARGETS: x86_64-unknown-linux-gnu,x86_64-apple-darwin,x86_64-pc-windows-msvc
     runs-on: ubuntu-24.04
     needs: [verify, binary-smoke-pr, docker-smoke-pr]
     if: always()

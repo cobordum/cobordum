@@ -16,6 +16,10 @@ patches:
       - {op: add, path: /data/COBORDUM_DOCKER_POOLS_ENABLED, value: "1"}
       - {op: add, path: /data/COBORDUM_PRIVATE_ENDPOINT_CIDRS, value: "172.30.77.0/24"}
       - {op: add, path: /data/COBORDUM_EMAIL_WEBHOOK_URL, value: "http://172.30.77.20:9000/emails"}
+      - {op: add, path: /data/COBORDUM_OIDC_ISSUER, value: "http://172.30.77.10:8080/auth/v1"}
+      - {op: add, path: /data/COBORDUM_OIDC_CLIENT_ID, value: cobordum}
+      - {op: add, path: /data/COBORDUM_OIDC_CLIENT_SECRET, value: e2eLocalOnlye2eLocalOnlye2eLocalOnlye2eLocalOnlye2eLocalOnlye2eL}
+      - {op: add, path: /data/COBORDUM_OIDC_ALLOWED_DOMAINS, value: example.test}
       - {op: add, path: /data/OLLAMA_BASE_URL, value: "http://172.30.77.20:9000"}
   # Cobordum permits plain HTTP to an allowlisted private address, not to a name.
   - target: {kind: Service, name: cobordum-api$}

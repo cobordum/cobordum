@@ -568,9 +568,18 @@ curl -sS -X POST "$COBORDUM_URL/api/v1/orgs/$COBORDUM_ORG/budgets" \
     "scope": "project",
     "project_id": "'"$COBORDUM_PROJECT"'",
     "interval": "day",
-    "amount_usd": "25.00"
+    "amount_usd": "25.00",
+    "reserve_estimated_cost": true
   }' | jq .
 ```
+
+By default, a budget compares only recorded spend with its limit, so calls that overlap can finish above it. With `reserve_estimated_cost`, each call first holds the most it is expected to cost, and is refused with `budget_reached` if that does not fit next to the recorded spend and the other calls in progress. The real cost then replaces the reservation. Change the setting of an existing budget with `PATCH`.
+
+- Calls need an output limit: `max_output_tokens` on the model or its grant, or `default_max_output_tokens` on the agent. Without one they fail with `validation_failed`.
+- The whole output limit is reserved. Calls near the budget limit are refused earlier, and a lower output limit lets more calls run at once.
+- Input tokens are estimated from the size of the request. A call that uses more than estimated can still pass the limit by the difference.
+- A call that ends without reported usage returns its reservation. If the process stops during a call, the reservation expires one minute after the call's longest possible duration.
+- Upgrade every worker before turning this on. Older versions do not reserve.
 
 ### Cron Triggers
 

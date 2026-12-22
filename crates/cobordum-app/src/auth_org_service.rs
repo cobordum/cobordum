@@ -32,10 +32,12 @@ mod deletion;
 mod invitations;
 mod membership;
 mod oauth;
+mod oidc;
 pub use authentication::{CredentialRef, OAuthScope};
 pub use creation::OrganizationSetup;
 pub(crate) use membership::current_project_grant;
 pub use membership::{CurrentMembership, MemberAssistant};
+pub use oidc::{OIDC_SIGN_IN_SECONDS, OidcStart};
 
 fn serialize<T: Serialize>(value: &T) -> DomainResult<serde_json::Value> {
     serde_json::to_value(value).map_err(|e| DomainError::internal(e.to_string()))
@@ -48,6 +50,8 @@ fn deserialize<T: serde::de::DeserializeOwned>(row: &StoredResource) -> DomainRe
 pub const KIND_USER: &str = "user";
 pub const KIND_CREDENTIAL: &str = "user_credential";
 pub const KIND_SESSION: &str = "browser_session";
+/// Links a user of an identity provider to an account, its parent.
+pub const KIND_IDENTITY: &str = "user_identity";
 pub const KIND_PAT: &str = "pat";
 pub const KIND_ORG: &str = "org";
 pub const KIND_PROJECT: &str = "project";

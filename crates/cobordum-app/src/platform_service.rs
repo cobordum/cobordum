@@ -682,7 +682,8 @@ impl PlatformService {
             .model_usage_counts(now - chrono::Duration::hours(1))
             .await?;
         let default_providers_checked = resources.count_live(KIND_MODEL_PROVIDER, None).await?;
-        let recovered_model_usage = self.maint_recover_model_usage().await?;
+        let recovered_model_usage =
+            self.maint_recover_model_usage().await? + self.maint_expire_reservations(now).await?;
         let observed_models = resources.count_live(KIND_CONFIGURED_MODEL, None).await?;
 
         // A failing trigger must not prevent the audit.
@@ -1203,6 +1204,21 @@ impl PlatformService {
             }
         }
         Ok((discord, github))
+    }
+
+    /// A process that stopped during a model call leaves its reservation.
+    /// Budgets ignore it once it has expired.
+    async fn maint_expire_reservations(&self, now: DateTime<Utc>) -> DomainResult<usize> {
+        let store = self.deps.resources.as_ref();
+        let mut rows = StateRows::new(store, KIND_USAGE_RECORD, usage::USAGE_RESERVED);
+        let mut expired = 0;
+        while let Some(row) = rows.next().await? {
+            // A late call may settle its record at this moment.
+            if !usage::is_held(&row, now) && store.soft_delete_if_unchanged(&row, now).await? {
+                expired += 1;
+            }
+        }
+        Ok(expired)
     }
 
     async fn maint_recover_model_usage(&self) -> DomainResult<usize> {

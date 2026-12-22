@@ -411,6 +411,7 @@ impl AuthOrgService {
         }
         for kind in [
             KIND_PROJECT_MEMBER,
+            KIND_IDENTITY,
             KIND_SESSION,
             KIND_PAT,
             KIND_OAUTH_TOKEN,

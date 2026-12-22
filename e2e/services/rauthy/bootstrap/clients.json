@@ -1,0 +1,8 @@
+[{"id": "cobordum", "name": "Cobordum",
+  "secret": {"Plain": "e2eLocalOnlye2eLocalOnlye2eLocalOnlye2eLocalOnlye2eLocalOnlye2eL"},
+  "redirect_uris": ["http://172.30.77.2:8000/api/auth/oidc/callback"],
+  "enabled": true, "flows_enabled": ["authorization_code"],
+  "access_token_alg": "EdDSA", "id_token_alg": "RS256",
+  "auth_code_lifetime": 60, "access_token_lifetime": 60,
+  "scopes": ["openid", "email", "profile"], "default_scopes": ["openid"],
+  "challenges": ["S256"], "force_mfa": false}]

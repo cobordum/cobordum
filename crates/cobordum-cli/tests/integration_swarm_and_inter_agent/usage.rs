@@ -371,6 +371,7 @@ async fn legacy_target_scopes_resolve_in_the_same_organization_and_child_limits_
             Some(root.id),
             BudgetInterval::Lifetime,
             "0.000025",
+            false,
         )
         .await
         .unwrap();
@@ -403,7 +404,7 @@ async fn legacy_target_scopes_resolve_in_the_same_organization_and_child_limits_
         .unwrap();
     assert_eq!(charges[0].1.normalize().to_string(), "0.000025");
     app.platform
-        .update_budget(&ctx, org, old.id, "1.00")
+        .update_budget(&ctx, org, old.id, Some("1.00"), None)
         .await
         .unwrap();
     request(&app, &ctx, &child, "released").await.unwrap();
@@ -422,3 +423,5 @@ async fn legacy_target_scopes_resolve_in_the_same_organization_and_child_limits_
 
 #[path = "dispatch.rs"]
 mod dispatch;
+#[path = "reservations.rs"]
+mod reservations;

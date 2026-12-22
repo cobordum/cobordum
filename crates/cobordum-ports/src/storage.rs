@@ -107,6 +107,13 @@ pub trait ResourceWritePort: Send {
         kind: &str,
         filter: ResourceFilter<'_>,
     ) -> DomainResult<Vec<StoredResource>>;
+    /// The same rows as [`ResourceStorePort::usage_since`], read after the
+    /// locks that this transaction holds.
+    async fn usage_since(
+        &mut self,
+        org: PublicId,
+        since: Option<DateTime<Utc>>,
+    ) -> DomainResult<Vec<StoredResource>>;
     /// Live actors in this exact scope that may have this external ID, in ID
     /// order. The caller must compare the complete identity of each candidate.
     async fn actors_by_external_id(
