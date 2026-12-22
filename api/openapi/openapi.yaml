@@ -18802,7 +18802,7 @@ components:
           type: string
           description: The tool name. Present when a custom tool call becomes ready.
         input:
-          description: The tool arguments when the JSON-encoded input is at most 64 KiB and guardrails permit sharing it unchanged. Otherwise fetch the tool call and check input_redacted before executing.
+          description: The tool arguments when the JSON-encoded input is at most 64 KiB and guardrails permit sharing it unchanged. The event stream can also omit an input over about 7 KB. When it is absent, fetch the tool call and check input_redacted before executing.
           $ref: '#/components/schemas/ToolInput'
         interaction_update:
           description: Only present when this transition opens, resolves, or cancels an interaction.
