@@ -1,0 +1,93 @@
+; One prepared secret has fresh metadata and version IDs. Assume SQL
+; transactions provide atomic commit/rollback and CAS on a live snapshot.
+; Counts here measure newly persisted rows for one winner, not remote
+; provider exchanges, audit delivery, prior versions, or deletion.
+(set-logic QF_LIA)
+(declare-const ready Bool)
+(declare-const write-meta Bool)
+(declare-const write-version Bool)
+(declare-const cas-live Bool)
+(declare-const db-commit Bool)
+(define-fun both-staged () Bool (and ready write-meta write-version))
+(define-fun independent () Bool (and both-staged db-commit))
+(define-fun commit () Bool (and both-staged cas-live db-commit))
+(define-fun metadata () Bool (and write-meta commit))
+(define-fun ciphertext () Bool (and write-version commit))
+(define-fun reference () Bool (and cas-live commit))
+
+(push)
+(assert (and independent (not cas-live)))
+(echo "IS01_separate_commit_leaves_unlinked_secret sat")
+(check-sat)
+(pop)
+(push)
+(assert (or (xor metadata ciphertext) (xor ciphertext reference)))
+(echo "IS02_staged_secret_pair_iff_link_committed unsat")
+(check-sat)
+(pop)
+(push)
+(assert (and both-staged (not cas-live) (or metadata ciphertext)))
+(echo "IS03_lost_callback_claim_rolls_back_both_rows unsat")
+(check-sat)
+(pop)
+
+; Integration setup uses an exact snapshot containing an increasing
+; setup_revision. Two requests start at the same revision. Serialize them
+; in either order and compare the second with the state left by the first.
+(declare-const start Int)
+(declare-const second-ready Bool)
+(define-fun after-first () Int (ite commit (+ start 1) start))
+(define-fun commit-second () Bool (and second-ready (= start after-first)))
+(define-fun count ((b Bool)) Int (ite b 1 0))
+(push)
+(assert (> (+ (count metadata) (count commit-second)) 1))
+(echo "IS04_same_revision_can_attach_at_most_one_secret unsat")
+(check-sat)
+(pop)
+(push)
+(assert (and reference second-ready (not commit-second)))
+(echo "IS05_first_wins_second_stale sat")
+(check-sat)
+(pop)
+(push)
+(assert (and (not db-commit) commit-second))
+(echo "IS06_second_can_win_after_rollback sat")
+(check-sat)
+(pop)
+
+; Provider updates compare the selected row under the organization lock.
+; Unlike setup_revision, no provider counter is required. Each candidate
+; links a fresh ID. Equality of full rows implies equality of the ID field.
+; Starting from the same snapshot with no intervening third writer, consider
+; the first of either ordering and then the writer that acquires the lock last.
+(declare-const old-id Int)
+(declare-const first-id Int)
+(declare-const second-id Int)
+(assert (distinct old-id first-id second-id))
+(define-fun locked-id () Int (ite commit first-id old-id))
+(define-fun second-saves () Bool (and second-ready (= locked-id old-id)))
+(define-fun final-id () Int (ite second-saves second-id locked-id))
+(push)
+(assert (and reference second-ready))
+(assert (or second-saves (not (= final-id first-id))))
+(echo "IS07_provider_snapshot_has_one_writer unsat")
+(check-sat)
+(pop)
+(push)
+(assert (and both-staged (not db-commit) second-ready))
+(assert (not (= final-id second-id)))
+(echo "IS08_failed_credential_write_leaves_snapshot_available unsat")
+(check-sat)
+(pop)
+(push)
+(assert (or (xor metadata (= final-id first-id)) (xor second-saves (= final-id second-id))))
+(echo "IS09_only_the_linked_provider_credential_commits unsat")
+(check-sat)
+(pop)
+(push)
+; Without comparing the locked ID, the first writer's new secret becomes
+; unreferenced even though both transactions were individually atomic.
+(assert (and metadata second-ready (not (= first-id (ite second-ready second-id locked-id)))))
+(echo "IS10_unchecked_provider_replacement_orphans_the_first_write sat")
+(check-sat)
+(pop)

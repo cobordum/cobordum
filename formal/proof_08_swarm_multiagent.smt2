@@ -1,7 +1,7 @@
 ; =============================================================================
 ; Proof 08: Multi-Agent Swarm Governance, Spawn Quotas & Lineage Safety
 ; =============================================================================
-; Mirrors 1:1 Cobordum's pure domain & runtime invariants in:
+; Models selected pure functions and postconditions from:
 ;   - crates/cobordum-domain/src/swarm.rs
 ;   - crates/cobordum-domain/src/agent_config.rs
 ;   - crates/cobordum-domain/src/sandbox_contract.rs
@@ -43,8 +43,8 @@
 ;        compile_agent_config_definition and inductively at depth + 1.
 ;   (8f) Swarm DAG Strict Acyclicity:
 ;        Under Kahn's topological rank postcondition dep(u, v) => rank(v) <
-;        rank(u) from validate_swarm_dag, NO self-loop, 2-cycle, 3-cycle, or
-;        4-cycle can ever exist.
+;        rank(u) from validate_swarm_dag, NO nonempty dependency path
+;        can return to its starting node.
 ;   (8g) Cascade Archive Zero Active Orphans:
 ;        When stop_agent(archive=true) archives target and all descendants
 ;        collected by collect_descendant_ids, NO agent in target's subtree
@@ -58,7 +58,7 @@
 ;   (8i) Taint Monotonicity & No Laundering Across Multi-Hop Agent Boundaries:
 ;        Under the 3-point join-semilattice TaintTrusted < TaintInternal <
 ;        TaintUntrusted (join_taint), propagating taint across spawn_agent /
-;        send_agent_message is strictly monotonic and Untrusted-absorbing: NO
+;        send_agent_message is monotone and Untrusted-absorbing: NO
 ;        multi-hop sequence (hop1 -> hop2 -> hop3) can ever downgrade
 ;        Untrusted taint back to Trusted or Internal.
 ;   (8j) Swarm all_peers Strict Cross-Swarm Isolation (H2):
@@ -123,51 +123,43 @@
     (pa_target_profile_match Bool)))
 ))
 
-; Exact 1:1 translation of swarm::classify_agent_relation
-(define-fun classify_agent_relation
-    ((caller AgentView)
-     (target AgentView)
-     (peers PeerAccessView)
-     (target_is_descendant Bool)) AgentRelation
-  (ite (or (not (= (av_org caller) (av_org target)))
-           (not (= (av_project caller) (av_project target))))
-       RelUnauthorized
-  (ite (= (av_id caller) (av_id target))
-       RelSelfAgent
-  (ite (and (av_has_parent target)
-            (= (av_parent target) (av_id caller)))
-       RelDirectChild
-  (ite (and target_is_descendant
-            (= (av_root target) (av_root caller)))
-       RelDescendant
+; Equality and membership tests are the only observations of the IDs.
+; The compiled probe supplies real PublicIds, including unrelated IDs,
+; and compares the full Boolean decision table to these two functions.
+(define-fun relation_for
+    ((same_org Bool) (same_project Bool) (same_agent Bool) (direct Bool)
+     (same_root Bool) (descendant Bool) (peers PeerAccessView)) AgentRelation
+  (ite (not (and same_org same_project)) RelUnauthorized
+  (ite same_agent RelSelfAgent
+  (ite direct RelDirectChild
+  (ite (and descendant same_root) RelDescendant
   (ite (and (pa_has_config peers)
             (or (pa_all_project_agents peers)
                 (pa_target_in_agent_ids peers)
                 (pa_target_profile_match peers)))
-       RelAuthorizedPeer
-       RelUnauthorized)))))
-)
+       RelAuthorizedPeer RelUnauthorized))))))
 
-; Exact 1:1 translation of swarm::authorize_inter_agent_action (Ok => true)
+(define-fun permits ((rel AgentRelation) (active Bool) (action InterAgentAction)) Bool
+  (let ((child (or (= rel RelDirectChild) (= rel RelDescendant))))
+    (ite (= action IaStop) child
+         (and (or child (= rel RelAuthorizedPeer))
+              (or (distinct action IaSendMessage) active)))))
+
+(define-fun classify_agent_relation
+    ((caller AgentView) (target AgentView) (peers PeerAccessView)
+     (target_is_descendant Bool)) AgentRelation
+  (relation_for (= (av_org caller) (av_org target))
+                (= (av_project caller) (av_project target))
+                (= (av_id caller) (av_id target))
+                (and (av_has_parent target) (= (av_parent target) (av_id caller)))
+                (= (av_root target) (av_root caller))
+                target_is_descendant peers))
+
 (define-fun authorize_inter_agent_action
-    ((caller AgentView)
-     (target AgentView)
-     (peers PeerAccessView)
-     (target_is_descendant Bool)
-     (action InterAgentAction)) Bool
-  (let ((rel (classify_agent_relation caller target peers target_is_descendant)))
-    (ite (= action IaStop)
-         (or (= rel RelDirectChild) (= rel RelDescendant))
-    (ite (or (= action IaRead) (= action IaList))
-         (or (= rel RelDirectChild)
-             (= rel RelDescendant)
-             (= rel RelAuthorizedPeer))
-         ; IaSendMessage
-         (and (or (= rel RelDirectChild)
-                  (= rel RelDescendant)
-                  (= rel RelAuthorizedPeer))
-              (av_active target)))))
-)
+    ((caller AgentView) (target AgentView) (peers PeerAccessView)
+     (target_is_descendant Bool) (action InterAgentAction)) Bool
+  (permits (classify_agent_relation caller target peers target_is_descendant)
+           (av_active target) action))
 
 ; =============================================================================
 ; THEOREM 8a: Inter-Agent Tenant Isolation
@@ -514,33 +506,39 @@
 ; -----------------------------------------------------------------------------
 (declare-sort SwarmNode 0)
 
-; =============================================================================
-; THEOREM 8f: Swarm DAG Strict Acyclicity
-; For any topological rank assignment topo_rank(u) satisfying Kahn's algorithm
-; postcondition `dep(u, v) => topo_rank(v) < topo_rank(u)`, NO self-loop,
-; NO 2-cycle, NO 3-cycle, and NO 4-cycle can ever exist in the depends_on graph.
-; =============================================================================
-(echo "THEOREM 8f_swarm_dag_strict_acyclicity: Kahn topological rank postcondition dep(u,v) => rank(v) < rank(u) forbids self-loops, 2-cycles, 3-cycles, and 4-cycles")
+; A node's dependencies must precede it in the returned order.
+(define-fun precedes ((edge Bool) (node Int) (dependency Int)) Bool
+  (=> edge (< dependency node)))
+
+; Finite adapter for validate_swarm_dag. All 2^9 edge sets, including
+; self-dependencies. A graph is sortable iff some permutation is valid.
+(declare-datatype Graph3 ((Edges (aa Bool) (ab Bool) (ac Bool) (ba Bool) (bb Bool)
+                                 (bc Bool) (ca Bool) (cb Bool) (cc Bool))))
+(define-fun ranks3 ((g Graph3) (a Int) (b Int) (c Int)) Bool
+  (and (distinct a b c) (<= 0 a 2) (<= 0 b 2) (<= 0 c 2)
+       (precedes (aa g) a a) (precedes (ab g) a b) (precedes (ac g) a c)
+       (precedes (ba g) b a) (precedes (bb g) b b) (precedes (bc g) b c)
+       (precedes (ca g) c a) (precedes (cb g) c b) (precedes (cc g) c c)))
+(define-fun sortable3 ((g Graph3)) Bool
+  (or (ranks3 g 0 1 2) (ranks3 g 0 2 1) (ranks3 g 1 0 2)
+      (ranks3 g 1 2 0) (ranks3 g 2 0 1) (ranks3 g 2 1 0)))
+
+; THEOREM 8f. A nonempty path following dependency edges ends at a
+; strictly smaller rank than its origin. Base: the current node is the
+; origin. Step: the path to the current node already decreased the rank.
+; A cycle of any finite length would violate the induction invariant.
+(echo "THEOREM 8f_swarm_dag_strict_acyclicity: Strictly decreasing dependency ranks exclude cycles of any finite length")
 (push)
 (declare-fun dep (SwarmNode SwarmNode) Bool)
 (declare-fun topo_rank (SwarmNode) Int)
-
-; Kahn's algorithm postcondition from swarm::validate_swarm_dag
+(declare-const origin SwarmNode)
+(declare-const current SwarmNode)
+(declare-const next SwarmNode)
 (assert (forall ((u SwarmNode) (v SwarmNode))
-  (=> (dep u v) (< (topo_rank v) (topo_rank u)))))
-
-(declare-const a SwarmNode)
-(declare-const b SwarmNode)
-(declare-const c SwarmNode)
-(declare-const d SwarmNode)
-
-; Negated acyclicity: existence of a cycle of length 1, 2, 3, or 4
-(assert (or
-  (dep a a)
-  (and (dep a b) (dep b a))
-  (and (dep a b) (dep b c) (dep c a))
-  (and (dep a b) (dep b c) (dep c d) (dep d a))
-))
+  (precedes (dep u v) (topo_rank u) (topo_rank v))))
+(assert (or (= current origin) (< (topo_rank current) (topo_rank origin))))
+(assert (dep current next))
+(assert (or (= next origin) (>= (topo_rank next) (topo_rank origin))))
 (check-sat)
 (pop)
 
@@ -550,6 +548,15 @@
 (declare-datatypes ((AgentLifecycle 0)) (
   ((AgActive) (AgArchived))
 ))
+
+; Finite cross-check of the closure assumed below. For three agents,
+; a simple strict path to agent 0 has one or two parent links. A missing
+; parent (3) remains missing. This also covers malformed cycles.
+(define-fun parent3 ((i Int) (a Int) (b Int) (c Int)) Int
+  (ite (= i 0) a (ite (= i 1) b (ite (= i 2) c 3))))
+(define-fun descendant3 ((i Int) (a Int) (b Int) (c Int)) Bool
+  (let ((p (parent3 i a b c)))
+    (and (distinct i 0) (or (= p 0) (= (parent3 p a b c) 0)))))
 
 ; =============================================================================
 ; THEOREM 8g: Cascade Archive Zero Active Orphans
@@ -725,13 +732,13 @@
 ; =============================================================================
 ; THEOREM 8i: Taint Monotonicity & Zero Laundering Across Agent Boundaries
 ; Under the 3-point join-semilattice TaintTrusted < TaintInternal <
-; TaintUntrusted, join_taint is commutative, associative, idempotent, strictly
-; monotonic, and Untrusted-absorbing. Propagating taint across spawn_agent /
+; TaintUntrusted, join_taint is commutative, associative, idempotent,
+; monotone, and Untrusted-absorbing. Propagating taint across spawn_agent /
 ; send_agent_message (hop_{k+1} = join_taint(hop_k, input_{k+1})) can NEVER
 ; downgrade Untrusted taint back to TaintTrusted or TaintInternal across any
 ; multi-hop chain (hop1 -> hop2 -> hop3).
 ; =============================================================================
-(echo "THEOREM 8i_taint_monotonic_no_laundering: join_taint is strictly monotonic and Untrusted-absorbing; no multi-hop spawn/message chain can downgrade Untrusted taint")
+(echo "THEOREM 8i_taint_monotonic_no_laundering: join_taint is monotone and Untrusted-absorbing; no multi-hop spawn/message chain can downgrade Untrusted taint")
 (push)
 (declare-const a TaintLevel)
 (declare-const b TaintLevel)
@@ -752,6 +759,8 @@
 ; Negated semilattice monotonicity or taint laundering across 3 hops
 (assert (or
   ; Join-semilattice laws
+  (and (<= (taint_rank a) (taint_rank b))
+       (> (taint_rank (join_taint a c)) (taint_rank (join_taint b c))))
   (< (taint_rank (join_taint a b)) (taint_rank a))
   (< (taint_rank (join_taint a b)) (taint_rank b))
   (not (= (join_taint a b) (join_taint b a)))

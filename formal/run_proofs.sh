@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 Z3_BIN="${Z3_BIN:-$(command -v z3 2>/dev/null || echo /opt/homebrew/bin/z3)}"
-EVIDENCE_OUT="${SCRIPT_DIR}/evidence.json"
+EVIDENCE_OUT="${COBORDUM_PROOF_OUTPUT:-${SCRIPT_DIR}/evidence.json}"
 
 if [[ ! -x "${Z3_BIN}" ]]; then
   echo "ERROR: Z3 binary not found or not executable at: ${Z3_BIN}" >&2
@@ -12,7 +12,7 @@ fi
 
 export SCRIPT_DIR Z3_BIN EVIDENCE_OUT
 
-python3 - <<'PY'
+python3 -B - <<'PY'
 import datetime
 import hashlib
 import json
@@ -23,6 +23,9 @@ import sys
 import time
 
 script_dir = os.environ["SCRIPT_DIR"]
+sys.path.insert(0, script_dir)
+from proof_inventory import theorem_labels
+
 z3_bin = os.environ["Z3_BIN"]
 evidence_out = os.environ["EVIDENCE_OUT"]
 
@@ -38,7 +41,7 @@ proof_files = [
     "proof_09_open_factory.smt2",
 ]
 
-ver_proc = subprocess.run([z3_bin, "--version"], capture_output=True, text=True, check=True)
+ver_proc = subprocess.run([z3_bin, "--version"], capture_output=True, text=True, timeout=10, check=True)
 z3_version = ver_proc.stdout.strip()
 
 print("=" * 84)
@@ -57,8 +60,13 @@ all_passed = True
 
 file_reports = []
 
-check_sat_re = re.compile(r"^\s*\(check-sat\)\s*$")
 theorem_re = re.compile(r"^THEOREM\s+([^:]+):\s*(.*)$")
+seen_ids = set()
+extras = sorted(f for f in os.listdir(script_dir) if f.endswith(".smt2") and f not in proof_files)
+if extras:
+    print(f"[FAIL] Unregistered proof files: {extras}", file=sys.stderr)
+    all_passed = False
+    total_errors += 1
 
 for fname in proof_files:
     fpath = os.path.join(script_dir, fname)
@@ -73,15 +81,23 @@ for fname in proof_files:
     sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
     source_text = raw_bytes.decode("utf-8")
 
-    # Count non-comment (check-sat) invocations in the SMT-LIB2 source
-    expected_checks = 0
-    for src_line in source_text.splitlines():
-        code_only = src_line.split(";", 1)[0]
-        if check_sat_re.match(code_only):
-            expected_checks += 1
+    unexpected_lines = []
+    try:
+        labels = theorem_labels(source_text, seen_ids)
+    except ValueError as exc:
+        unexpected_lines.append(str(exc))
+        labels = []
+    expected_checks = len(labels)
 
+    # Solve the exact source whose bytes were fingerprinted, even if a file
+    # changes on disk during the run.
     t0 = time.perf_counter()
-    proc = subprocess.run([z3_bin, fpath], capture_output=True, text=True)
+    try:
+        proc = subprocess.run(
+            [z3_bin, "-T:45", "-in"], input=source_text, capture_output=True, text=True, timeout=60
+        )
+    except subprocess.TimeoutExpired:
+        proc = subprocess.CompletedProcess([z3_bin], 124, "", "Z3 timed out after 60s")
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
     stdout_lines = [ln.replace("\r", "").strip() for ln in proc.stdout.splitlines() if ln.strip()]
@@ -93,8 +109,7 @@ for fname in proof_files:
     file_unsat = 0
     file_sat = 0
     file_unknown = 0
-    file_errors = 0
-    unexpected_lines = []
+    file_errors = len(unexpected_lines)
 
     if proc.returncode != 0:
         file_errors += 1
@@ -104,14 +119,19 @@ for fname in proof_files:
     for line in stdout_lines:
         m = theorem_re.match(line)
         if m:
+            if current_id is not None:
+                file_errors += 1
+                unexpected_lines.append(f"missing result for {current_id}")
             current_id = m.group(1).strip()
             current_desc = m.group(2).strip()
             continue
 
         if line in ("unsat", "sat", "unknown"):
-            tid = current_id or f"{fname}#check_{len(theorems) + 1}"
-            tdesc = current_desc or "(unnamed theorem)"
-            passed = (line == "unsat")
+            named = len(theorems) < len(labels) and labels[len(theorems)] == (current_id, current_desc)
+            if not named:
+                file_errors += 1
+                unexpected_lines.append(f"missing or incorrect theorem label at query {len(theorems) + 1}")
+            passed = named and line == "unsat"
             if line == "unsat":
                 file_unsat += 1
             elif line == "sat":
@@ -119,8 +139,8 @@ for fname in proof_files:
             else:
                 file_unknown += 1
             theorems.append({
-                "id": tid,
-                "description": tdesc,
+                "id": current_id or "(missing)",
+                "description": current_desc or "(missing)",
                 "result": line,
                 "status": "PROVED" if passed else "FAILED",
             })
@@ -130,7 +150,7 @@ for fname in proof_files:
             file_errors += 1
             unexpected_lines.append(line)
 
-    if len(theorems) != expected_checks or expected_checks == 0:
+    if current_id is not None or len(theorems) != expected_checks or expected_checks == 0:
         file_errors += 1
 
     file_passed = (

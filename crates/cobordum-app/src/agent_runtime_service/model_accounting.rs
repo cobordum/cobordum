@@ -1,0 +1,459 @@
+//! Model selection and spend admission for normal turns, evaluation and factories.
+use super::{
+    AgentRecord, AgentRuntimeService, KIND_CONFIGURED_MODEL, KIND_MODEL_PROVIDER, KIND_USAGE_RECORD,
+};
+use crate::platform_service::usage::Ledger;
+use crate::platform_service::{
+    ConfiguredModel, KIND_BUDGET, KIND_MODEL_GRANT, ModelProviderConfig, validate_model_grant,
+};
+use chrono::{DateTime, Utc};
+use cobordum_domain::agent_config::{CacheRetention, CompiledAgentConfig};
+use cobordum_domain::budget::{ModelPricing, check_budget_enforcement};
+use cobordum_domain::compaction::estimate_text_tokens;
+use cobordum_domain::error::{DomainError, DomainResult};
+use cobordum_domain::events::ModelUsage;
+use cobordum_domain::model_limits::{ModelLimits, RequestBudget};
+use cobordum_domain::public_id::PublicId;
+use cobordum_ports::model_provider::{
+    ModelApiFormat, ModelChatMessage, ModelInvokeRequest, ModelInvokeResponse,
+};
+use cobordum_ports::storage::StoredResource;
+use rust_decimal::Decimal;
+
+/// Policy and price are snapshotted together before dispatch. A concurrent
+/// change applies to the next dispatch and cannot reprice a completed call.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct SelectedModel {
+    pub(super) provider: Option<ModelProviderConfig>,
+    pub(super) configured_model_id: Option<PublicId>,
+    revision_id: Option<PublicId>,
+    pub(super) provider_slug: String,
+    pub(super) limits: ModelLimits,
+    max_tokens_per_turn: Option<u32>,
+    pricing: Option<ModelPricing>,
+}
+
+pub(super) fn check_config_limits(
+    limits: &ModelLimits,
+    compiled: &CompiledAgentConfig,
+) -> DomainResult<()> {
+    let has_tools = compiled
+        .effective_tools
+        .values()
+        .any(|t| t.enabled != Some(false))
+        || compiled
+            .definition
+            .mcp
+            .iter()
+            .flat_map(|m| m.values())
+            .any(|s| s.has_enabled_tools(false) || s.has_enabled_tools(true));
+    let model = &compiled.definition.model;
+    for (requested, allowed, field) in [
+        (
+            model.context_window_tokens,
+            limits.context_window_tokens,
+            "context_window_tokens",
+        ),
+        (
+            model.default_max_output_tokens,
+            limits.options.max_output_tokens,
+            "default_max_output_tokens",
+        ),
+    ] {
+        if let (Some(requested), Some(allowed)) = (requested, allowed)
+            && requested > allowed
+        {
+            return Err(DomainError::validation(format!(
+                "{field} exceeds the current model grant"
+            )));
+        }
+    }
+    let reasoning = compiled
+        .definition
+        .model
+        .reasoning
+        .as_ref()
+        .map(|r| r.effort.as_str());
+    limits.check_capabilities(has_tools, reasoning)
+}
+
+impl SelectedModel {
+    pub(super) fn apply_options(
+        &self,
+        req: &mut ModelInvokeRequest,
+        agent_id: PublicId,
+        cache: Option<CacheRetention>,
+    ) {
+        req.options.cache_retention = cache
+            .or(self.limits.options.default_cache_retention)
+            .unwrap_or_default();
+        req.options.conversation_key = self
+            .configured_model_id
+            .filter(|_| req.options.cache_retention != CacheRetention::None)
+            .map(|_| agent_id.encode());
+        req.options.variant = self.limits.options.api_variant_options.clone();
+    }
+
+    pub(super) fn request_budget(
+        &self,
+        req: &ModelInvokeRequest,
+        context: Option<u32>,
+        tokens_used: u64,
+    ) -> DomainResult<RequestBudget> {
+        self.limits
+            .check_capabilities(!req.tools.is_empty(), req.reasoning_effort.as_deref())?;
+        let preferred = self
+            .limits
+            .output_allowance(req.max_output_tokens)
+            .or_else(|| (req.api_format == ModelApiFormat::AnthropicMessages).then_some(64_000));
+        RequestBudget::new(
+            context.or(self.limits.context_window_tokens),
+            self.max_tokens_per_turn,
+            tokens_used,
+            preferred,
+        )
+    }
+}
+
+pub(super) fn estimate_request_tokens(request: &ModelInvokeRequest) -> DomainResult<u64> {
+    let payload = serde_json::to_string(&(&request.messages, &request.tools))
+        .map_err(|e| DomainError::internal(e.to_string()))?;
+    Ok(estimate_text_tokens(&request.system_instruction)
+        .saturating_add(estimate_text_tokens(&payload)))
+}
+
+impl AgentRuntimeService {
+    /// A provider without a configured catalog keeps the original raw-name
+    /// workflow for local manifests. Once managed, a missing or deleted model
+    /// never becomes an unmanaged fallback, including after the last deletion.
+    pub(super) async fn select_model(
+        &self,
+        org: PublicId,
+        project: PublicId,
+        provider: &str,
+        name: &str,
+        binding: Option<PublicId>,
+    ) -> DomainResult<SelectedModel> {
+        let org_id = org.encode();
+        let store = &self.deps.resources;
+        let unavailable = || DomainError::forbidden("model is not available in this project");
+        // Resolve existing configurations by immutable model and provider IDs.
+        // A later rename or name reuse must not retarget a pinned agent.
+        let (provider_row, models) = if let Some(model_id) = binding {
+            let model = store
+                .get(KIND_CONFIGURED_MODEL, &model_id.encode())
+                .await?
+                .filter(|m| m.org_id.as_deref() == Some(&org_id))
+                .ok_or_else(unavailable)?;
+            let provider_id = model.parent_id.as_deref().ok_or_else(unavailable)?;
+            let row = store
+                .get(KIND_MODEL_PROVIDER, provider_id)
+                .await?
+                .ok_or_else(unavailable)?;
+            (Some(row), vec![model])
+        } else if let Some(record) = self.named_provider(org, provider).await? {
+            let models = store
+                .list(
+                    KIND_CONFIGURED_MODEL,
+                    Some(&org_id),
+                    None,
+                    Some(&record.id),
+                    true,
+                )
+                .await?;
+            (Some(record), models)
+        } else {
+            (None, Vec::new())
+        };
+        let config = provider_row
+            .map(|r| ModelProviderConfig::from_row(org, r))
+            .transpose()?;
+        if models.is_empty() {
+            let local = super::model_connection::is_local_alias(provider)
+                && config
+                    .as_ref()
+                    .is_none_or(|r| r.api_format == ModelApiFormat::OllamaNative);
+            return Ok(SelectedModel {
+                provider: config,
+                configured_model_id: None,
+                revision_id: None,
+                provider_slug: name.to_owned(),
+                limits: ModelLimits::default(),
+                max_tokens_per_turn: None,
+                pricing: local.then_some(ModelPricing {
+                    input_mtok: Decimal::ZERO,
+                    output_mtok: Decimal::ZERO,
+                    cache_read_mtok: None,
+                    cache_write_mtok: None,
+                }),
+            });
+        }
+        let mut matches = models.into_iter().filter(|row| {
+            row.deleted_at.is_none()
+                && row.state.as_deref() == Some("active")
+                && (binding.is_some()
+                    || row.name.as_deref() == Some(name)
+                    || row.payload["provider_model_slug"] == name)
+        });
+        let row = matches.next().ok_or_else(unavailable)?;
+        if matches.next().is_some() {
+            return Err(DomainError::conflict(
+                "ambiguous model name or provider slug",
+            ));
+        }
+        let model: ConfiguredModel = serde_json::from_value(row.payload)
+            .map_err(|e| DomainError::internal(e.to_string()))?;
+        model.validate()?;
+        if model.org_id != org
+            || model.id.encode() != row.id
+            || config
+                .as_ref()
+                .is_none_or(|c| c.id != model.model_provider_config_id)
+        {
+            return Err(unavailable());
+        }
+        let grants = store
+            .list(
+                KIND_MODEL_GRANT,
+                Some(&org_id),
+                Some(&project.encode()),
+                Some(&row.id),
+                false,
+            )
+            .await?;
+        let [grant] = grants.as_slice() else {
+            return Err(unavailable());
+        };
+        let settings = validate_model_grant(&model, &grant.payload)?;
+        if !settings.enabled || grant.state.as_deref() != Some("active") {
+            return Err(unavailable());
+        }
+        Ok(SelectedModel {
+            provider: config,
+            configured_model_id: Some(model.id),
+            revision_id: model.current_revision_id,
+            provider_slug: model.provider_model_slug,
+            limits: settings.limits,
+            max_tokens_per_turn: settings.max_tokens_per_turn,
+            pricing: model.pricing,
+        })
+    }
+
+    pub(super) async fn select_for_agent(
+        &self,
+        org: PublicId,
+        project: PublicId,
+        compiled: &CompiledAgentConfig,
+        binding: Option<PublicId>,
+    ) -> DomainResult<SelectedModel> {
+        let model = &compiled.definition.model;
+        let selection = self
+            .select_model(org, project, &model.provider_config, &model.name, binding)
+            .await?;
+        check_config_limits(&selection.limits, compiled)?;
+        Ok(selection)
+    }
+
+    pub(crate) async fn resolve_agent_model_binding(
+        &self,
+        org: PublicId,
+        project: PublicId,
+        compiled: &CompiledAgentConfig,
+    ) -> DomainResult<Option<PublicId>> {
+        self.select_for_agent(org, project, compiled, None)
+            .await
+            .map(|model| model.configured_model_id)
+    }
+
+    pub(crate) async fn invoke_metered(
+        &self,
+        agent_id: PublicId,
+        provider_config: &str,
+        name: &str,
+        instruction: String,
+        content: String,
+        limit: u32,
+    ) -> DomainResult<ModelInvokeResponse> {
+        let agent = self.get_agent_internal(agent_id).await?;
+        let cfg = self.get_agent_config(agent.current_config_id).await?;
+        let configured = &cfg.compiled.definition.model;
+        let binding = if configured.provider_config == provider_config && configured.name == name {
+            cfg.configured_model_id
+        } else {
+            None
+        };
+        let selected = self
+            .select_model(
+                agent.org_id,
+                agent.project_id,
+                provider_config,
+                name,
+                binding,
+            )
+            .await?;
+        if let Some(target) = &agent.factory_provider_target {
+            self.check_selected_target(target, &selected)?;
+        }
+        let connection = self.selected_connection(&selected, provider_config).await?;
+        let mut req = connection.request(selected.provider_slug.clone(), instruction);
+        req.messages = vec![ModelChatMessage::User { content }];
+        req.max_output_tokens = Some(limit);
+        selected.apply_options(&mut req, agent_id, None);
+        req.reasoning_effort
+            .clone_from(&selected.limits.options.default_reasoning_effort);
+        req.max_output_tokens = selected
+            .request_budget(&req, None, 0)?
+            .fit(estimate_request_tokens(&req)?)?;
+        let scope = self
+            .authorize_model_dispatch(&agent, &selected, provider_config, name, binding, &mut req)
+            .await?;
+        let started_at = self.deps.clock.now();
+        let response = self.deps.model_provider.invoke(req).await?;
+        self.record_usage(
+            &agent,
+            provider_config,
+            name,
+            &response.usage,
+            &selected,
+            scope,
+            started_at,
+        )
+        .await?;
+        Ok(response)
+    }
+
+    /// Preparing history, discovering tools and waiting to retry may take
+    /// time. A call still being prepared has not yet been admitted. Recheck
+    /// policy before every attempt and use the latest committed spend.
+    pub(super) async fn authorize_model_dispatch(
+        &self,
+        agent: &AgentRecord,
+        selected: &SelectedModel,
+        provider: &str,
+        name: &str,
+        binding: Option<PublicId>,
+        req: &mut ModelInvokeRequest,
+    ) -> DomainResult<Option<PublicId>> {
+        let live = self
+            .select_model(agent.org_id, agent.project_id, provider, name, binding)
+            .await?;
+        if &live != selected {
+            return Err(DomainError::conflict(
+                "model policy changed before dispatch",
+            ));
+        }
+        // Secret rotation can change credentials without a provider
+        // revision. Never replay resolved old values.
+        let connection = self.selected_connection(&live, provider).await?;
+        (req.auth_header_name, req.auth_header_value) = connection.auth.unzip();
+        req.extra_headers = connection.headers;
+        req.options.transport = connection.transport;
+        self.admit_model(agent, &live).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn record_usage(
+        &self,
+        agent: &AgentRecord,
+        provider_config_name: &str,
+        model_name: &str,
+        usage: &ModelUsage,
+        selected: &SelectedModel,
+        root_profile: Option<PublicId>,
+        started_at: DateTime<Utc>,
+    ) -> DomainResult<()> {
+        let now = self.deps.clock.now();
+        let norm = usage.clone().normalize();
+        let effective_usd = selected.pricing.as_ref().map(|p| p.calculate_usd(&norm));
+        self.deps
+            .resources
+            .upsert(StoredResource {
+                id: self.deps.ids.next_uuid().to_string(),
+                org_id: Some(agent.org_id.encode()),
+                project_id: Some(agent.project_id.encode()),
+                parent_id: Some(agent.id.encode()),
+                kind: KIND_USAGE_RECORD.to_owned(),
+                name: Some(model_name.to_owned()),
+                state: Some("committed".to_owned()),
+                payload: serde_json::json!({
+                    "agent_id": agent.id,
+                    "agent_profile_id": agent.agent_profile_id,
+                    "root_agent_id": agent.root_agent_id,
+                    "root_agent_profile_id": root_profile,
+                    "provider_config": selected.provider.as_ref().map(|p|p.name.as_str()).unwrap_or(provider_config_name),
+                    "model_provider_config_id":selected.provider.as_ref().map(|p|p.id),
+                    "reasoning_output_tokens":norm.reasoning_output_tokens,
+                    "model_name": model_name,
+                    "configured_model_id": selected.configured_model_id,
+                    "configured_model_revision_id": selected.revision_id,
+                    "provider_model_slug": selected.provider_slug,
+                    "input_tokens_total": norm.input_tokens_total,
+                    "uncached_input_tokens": norm.uncached_input_tokens,
+                    "output_tokens_total": norm.output_tokens_total,
+                    "cache_read_input_tokens": norm.cache_read_input_tokens,
+                    "cache_write_input_tokens": norm.cache_write_input_tokens,
+                    "effective_usd": effective_usd.map(|d| d.to_string()),
+                    "timestamp": started_at.to_rfc3339(),
+                }),
+                created_at: started_at,
+                updated_at: now,
+                deleted_at: None,
+            })
+            .await
+    }
+
+    /// Check existing spend, including descendants. Calls already in flight
+    /// are permitted to finish under the public API budget contract.
+    pub(super) async fn admit_model(
+        &self,
+        agent: &AgentRecord,
+        selected: &SelectedModel,
+    ) -> DomainResult<Option<PublicId>> {
+        if let Some(target) = &agent.factory_provider_target {
+            self.check_selected_target(target, selected)?;
+        }
+        let root_profile = if agent.root_agent_id == agent.id {
+            agent.agent_profile_id
+        } else {
+            let root = self.get_agent_internal(agent.root_agent_id).await?;
+            if root.project_id != agent.project_id || root.org_id != agent.org_id {
+                return Err(DomainError::internal("agent tree is inconsistent"));
+            }
+            root.agent_profile_id
+        };
+        let org = agent.org_id.encode();
+        let store = &self.deps.resources;
+        let budget_rows = store
+            .list(KIND_BUDGET, Some(&org), None, None, false)
+            .await?;
+        let mut budgets = Vec::new();
+        for row in budget_rows {
+            let b = crate::platform_service::decode_budget(&row)?;
+            if b.org_id != agent.org_id {
+                return Err(DomainError::internal("inconsistent budget scope"));
+            }
+            if b.covers_turn(
+                agent.project_id,
+                agent.root_agent_id,
+                root_profile,
+                agent.id,
+            ) {
+                budgets.push(b);
+            }
+        }
+        if budgets.is_empty() || selected.pricing.as_ref().is_some_and(ModelPricing::is_zero) {
+            return Ok(root_profile);
+        }
+        let ledger = Ledger::load(&self.deps, agent.org_id, None).await?;
+        let now = self.deps.clock.now();
+        let applicable: Vec<_> = budgets
+            .into_iter()
+            .map(|b| {
+                let spend = ledger.spend(&b, now);
+                (b, spend)
+            })
+            .collect();
+        check_budget_enforcement(&applicable, false, selected.pricing.is_some())?;
+        Ok(root_profile)
+    }
+}

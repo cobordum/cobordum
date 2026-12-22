@@ -1,0 +1,100 @@
+; The two loops in open_factory_service/blueprint.rs. This model covers the
+; saved visit identity and the order of effects inside one stage. It assumes
+; a successful claim, deterministic branch decisions and durable frames.
+; Agent state, taint, scheduling and external side effects are separate.
+(set-logic ALL)
+(declare-datatype Visit ((visit (agent Int) (stage Int) (first Int))))
+; gate is -1 for no gate (worker pause or waiting parent).
+(declare-datatype Frame ((frame (body Visit) (gate Int))))
+(declare-const live (Array Int Visit))
+(declare-const saved (Array Int Frame))
+(declare-const depth Int)
+(declare-const parents Int)
+(declare-const n Int)
+(declare-const index Int)
+(declare-const k Int)
+(assert (and (<= 1 depth 9) (<= 0 k) (< k depth) (<= -1 index)))
+
+; Parents are outermost first. Saved positions start with the innermost
+; visit. Prove the prefix invariant at an arbitrary position k by induction
+; on the number of frames emitted. parents = -1 denotes return from root.
+(define-fun expected ((i Int)) Frame
+  (frame (select live (- depth i 1)) (ite (= i 0) index (- 1))))
+(define-fun prefix ((stack (Array Int Frame)) (p Int) (length Int)) Bool
+  (and (<= -1 p) (<= 0 length) (= (+ p length 1) depth)
+       (=> (< k length) (= (select stack k) (expected k)))))
+(define-fun emit () (Array Int Frame)
+  (store saved n (frame (select live parents) (ite (= n 0) index (- 1)))))
+(push)
+(assert (not (prefix saved (- depth 1) 0)))
+(echo "UW01_no_ancestors_omitted_at_first_stop unsat")
+(check-sat)
+(pop)
+(assert (prefix saved parents n))
+(push)
+(assert (>= parents 0))
+(assert (or (not (prefix emit (- parents 1) (+ n 1)))
+            (not (< n depth)) (not (< (- parents 1) parents))))
+(echo "UW02_emitting_each_parent_preserves_every_saved_position_and_terminates unsat")
+(check-sat)
+(pop)
+(push)
+(assert (and (= depth 9) (= parents 0) (> index 0) (= k 0)))
+(echo "UW02_deep_gate_still_present_at_last_write sat")
+(check-sat)
+(pop)
+(push)
+(assert (= parents -1))
+; With j frames already popped from the end, we enter live[j].
+(declare-const j Int)
+(assert (and (<= 0 j) (< j depth) (= k (- n j 1))))
+(define-fun restored () Frame (select saved k))
+(assert (or (distinct n depth)
+            (distinct (body restored) (select live j))
+            (distinct (gate restored) (ite (= j (- depth 1)) index (- 1)))))
+(echo "UW03_round_trip_restores_owner_stage_range_and_only_the_innermost_gate unsat")
+(check-sat)
+(pop)
+
+; Effect counts local to one visit. A new stage starts its body once.
+; Re-entering a waiting parent continues the old child. Its body counters
+; belong to its own visits. Span insertion precedes human gates, while
+; transition charging follows the last gate. These are counts of successful
+; effects only. Errors and genuine revisits are outside this equivalence.
+(declare-datatype Entry ((Start) (ResumeChild) (WorkerCompleted) (GateResolved)))
+(declare-datatype Stop ((WaitingOnBody) (WaitingOnGate) (Routed)))
+(declare-datatype Counts ((counts (starts Int) (spans Int) (charges Int))))
+(define-fun step ((v Counts) (entry Entry) (stop Stop)) Counts
+  (counts (+ (starts v) (ite (= entry Start) 1 0))
+          (+ (spans v) (ite (or (= stop WaitingOnBody) (= entry GateResolved)) 0 1))
+          (+ (charges v) (ite (= stop Routed) 1 0))))
+(declare-const before Counts)
+(declare-const resumed Entry)
+(declare-const end-state Stop)
+(assert (or (= resumed ResumeChild) (= resumed WorkerCompleted)))
+(assert (distinct end-state WaitingOnBody))
+(define-fun waiting () Counts (step before Start WaitingOnBody))
+(define-fun at-gate () Counts (step before Start WaitingOnGate))
+(push)
+(assert (distinct (step waiting resumed end-state) (step before Start end-state)))
+(echo "UW04_body_stop_then_completion_agrees_with_uninterrupted_visit unsat")
+(check-sat)
+(pop)
+(push)
+(assert (or (distinct (step waiting ResumeChild WaitingOnBody) waiting)
+            (distinct (step at-gate GateResolved WaitingOnGate) at-gate)))
+(echo "UW05_any_further_child_or_gate_wait_preserves_visit_effects unsat")
+(check-sat)
+(pop)
+(push)
+(assert (distinct (step at-gate GateResolved Routed)
+                  (counts (+ 1 (starts before)) (+ 1 (spans before)) (+ 1 (charges before)))))
+(echo "UW06_final_answer_has_one_body_one_span_and_one_transition unsat")
+(check-sat)
+(pop)
+(push)
+(assert (and (= index -1) (= resumed WorkerCompleted) (= end-state WaitingOnGate)
+             (= before (counts 0 0 0)) (= (step waiting resumed end-state) (counts 1 1 0))))
+(echo "UW07_worker_answer_can_reach_a_human_gate_before_charging sat")
+(check-sat)
+(pop)

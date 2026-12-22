@@ -148,6 +148,16 @@ Cobordum enforces a transitive Action Implication DAG (see [Security & Dual-Sand
 
 > **Security invariant:** `machine_daemon` principals **never** hold organization or project API roles — they are strictly confined to `/api/v1/daemon/*` endpoints.
 
+### Membership and project visibility
+
+Use `GET /api/v1/orgs/{orgID}/projects` to list visible projects. The list and the individual project endpoint return the same `access` flags for reading, managing the project, managing grants and operating agents. Explicit project grants appear under `/members/{userID}/projects` and `/api-keys/{keyID}/projects`. Owners and admins inherit project permissions even when those grant lists are empty.
+
+`GET /api/v1/orgs/{orgID}/members/me` returns the member's active assistant when its project is readable. A missing, archived or inaccessible assistant appears as `null`. Send `PATCH` to the same URL with `{"welcome_pending": false}` to dismiss the welcome screen or `{"display_name": "Alex"}` to change the account and membership display name.
+
+The organization overview at `GET /api/v1/orgs/{orgID}/overview` shows up to 200 projects ordered by activity. Its recent lists include up to 20 active top-level agents and 20 profiles selected across all visible projects. Profile launch counts include archived top-level agents. Projects disappear from the overview after deletion.
+
+When updating a membership or API key, omit fields you want to keep. To update an external actor, repeat the same `provider_user_id` and `provider_tenant_id` (if used). Omitted actor attributes stay unchanged. Send `"display_name": ""` to clear the name or `"metadata": {}` to clear the metadata. All three operations reject the entire update if an optional field is `null`.
+
 ### Organization API Keys for CI/CD & Automation
 
 Create scoped non-human keys (`cobordum_org_v1_...`) per team or automation pipeline. Because `org_api_key` principals can never hold `owner`, assign `admin` or `member`, then grant specific project roles via `PUT /api/v1/orgs/{orgID}/api-keys/{keyID}/projects/{projectID}`:
@@ -157,7 +167,7 @@ Create scoped non-human keys (`cobordum_org_v1_...`) per team or automation pipe
 curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/api-keys" \
   -H "Authorization: Bearer ${COBORDUM_TOKEN}" \
   -H "Content-Type: application/json" \
-  -d '{"name":"ci-factory-bot","role":"member"}'
+  -d '{"name":"ci-factory-bot","org_role":"member"}'
 # Returns {"api_key": {"id": "oak_..."}, "token": "cobordum_org_v1_..."}
 
 # 2. Scope that key exclusively to one project as `developer`
@@ -213,20 +223,21 @@ curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/projects/${COBORDU
   }'
 ```
 
-2. **Hierarchical Budgets (`budgets`)**: Enforce hard USD caps evaluated broadest-scope-first: **`org` > `project` > `profile` > `agent`**, over `day`, `week`, `month`, or `lifetime` UTC windows. If an active budget applies to a model with no configured pricing (and non-zero pricing), execution fails closed with a `budget_model_unpriced` error.
+2. **Spend budgets** apply to the organization, project, profile or agent. Before dispatch, Cobordum compares committed spend with each applicable limit, starting with the broadest scope. Windows use UTC days, weeks starting Monday, calendar months or the entire lifetime. In-flight requests can complete after the limit is reached, so final spend can exceed it. An explicit zero price permits free calls. Missing prices block calls under a budget.
 
 ```bash
-# Org-wide monthly cap
-curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/budgets" \
+# Organization monthly budget
+curl -fsS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/budgets" \
   -H "Authorization: Bearer ${COBORDUM_TOKEN}" \
   -H "Content-Type: application/json" \
-  -d '{"scope":"org","interval":"month","amount_usd":"500.00"}'
+  -d '{"scope":{"type":"org"},"interval":"month","amount_usd":"500.00"}'
 
-# Project-level daily cap
-curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/budgets" \
-  -H "Authorization: Bearer ${COBORDUM_TOKEN}" \
-  -H "Content-Type: application/json" \
-  -d "{\"scope\":\"project\",\"project_id\":\"${COBORDUM_PROJECT}\",\"interval\":\"day\",\"amount_usd\":\"25.00\"}"
+# Project daily budget
+jq -nc --arg project "$COBORDUM_PROJECT" \
+  '{scope:{type:"project",project_id:$project},interval:"day",amount_usd:"25.00"}' | \
+  curl -fsS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/budgets" \
+    -H "Authorization: Bearer ${COBORDUM_TOKEN}" \
+    -H "Content-Type: application/json" --data-binary @-
 ```
 
 ---
@@ -272,29 +283,27 @@ Cobordum supports two machine topologies at the organization level, shared selec
 
 ### Connecting BYO Machines (`cobordum-daemon`)
 
-**Step 1: Register the machine and mint its `cobordum_daemon_v1_...` token** (both `/machines` and `/machines/connect` map to the same creation handler):
+**Step 1. Register the machine and mint its daemon token.**
 
 ```bash
-curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/machines" \
+curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/machines/connect" \
   -H "Authorization: Bearer ${COBORDUM_TOKEN}" \
   -H "Content-Type: application/json" \
-  -d '{"name":"build-host-eu-1"}'
-# Returns:
-# {
-#   "machine": {"id": "mch_...", "kind": "byo", "status": "offline", ...},
-#   "daemon_token_id": "mdt_...",
-#   "daemon_token": "cobordum_daemon_v1_<43-char-base62>_<6-char-crc32>"
-# }
+  -d '{"display_name":"build-host-eu-1","token_name":"eu-runner"}'
 ```
 
-Grant the machine to any project that should access it:
+The response contains `machine`, the one-time `token`, its `token_record` and `project_grants`. Store the token securely for the daemon. To grant access during registration, include `project_ids` with up to 100 unique project IDs. The machine, token record and grants commit together. Alternatively, grant access later by using the returned machine ID.
 
 ```bash
 curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/projects/${COBORDUM_PROJECT}/machine-grants" \
   -H "Authorization: Bearer ${COBORDUM_TOKEN}" \
   -H "Content-Type: application/json" \
-  -d '{"machine_id":"mch_...","notes":"EU build runner"}'
+  -d '{"machine_id":"mch_...","description":"EU build runner"}'
 ```
+
+To create a machine record without issuing a token, send `display_name` to `POST /machines`. Creation and grant requests accept an `Idempotency-Key`. A delayed retry after deletion returns HTTP 409, even if a replacement now has the same name. Use a fresh key for a new record. Token issuance rejects replay keys. Only BYO machines support manual daemon tokens. Revocation returns the updated token record with HTTP 200.
+
+Older clients sending `name` to either creation route still enroll immediately and receive `daemon_token` and `daemon_token_id`. Grants also accept `notes` as an alias for `description`. Send only one spelling per field.
 
 **Step 2: Install and start `cobordum-daemon` on the remote host:**
 
@@ -359,18 +368,13 @@ Each instance maintains its own `0o700` state directory (`config.json` with `0o6
 
 ### Important Implementation Boundary: What `cobordum-daemon` Executes Today vs. `run_command`
 
-> [!IMPORTANT]
-> Be clear about the exact execution path implemented today (see [System Architecture](./design/architecture.md) for protocol details):
->
-> - **What `cobordum-daemon` handles over outbound WebSocket (`GET /api/v1/daemon/runtimes/{runtimeID}/socket`) today:**
->   - Outbound runtime registration (`POST /api/v1/daemon/bootstrap`, `POST /api/v1/daemon/runtimes`), heartbeats (`Heartbeat`/`HeartbeatAck` staleness detection), and exponential-backoff reconnects.
->   - Daemon-side `ProcessOffer` execution (including PQC `ExecutionGrant` + `ExecutionIntent` verification under `--require-pqc-grants`, replay protection, and 1 MiB bounded output capture) and `ProcessTerminate` (`stop_process`).
->   - Signed **skill archive delivery** (`SkillOffer` -> `GET /api/v1/daemon/skills/{skillID}/archive` -> `SkillReport`).
->   - Local Unix domain socket IPC tool calls via **`cobordum-daemon call <tool> [json]`** (`ToolCallOffer` <-> `ToolCallReport`).
->   - `ActionOffer` frames for `action_kind` values `"write_stdin"`/`"stdin"` and `"stop"`/`"kill"`/`"terminate"`/`"signal"`.
-> - **Current control-plane / daemon dispatch boundaries:**
->   - The control plane dispatches `ActionOffer` frames with `action_kind` `"write"` (`write_process`), `"storage_upload"`, and `"storage_download"`, for which `cobordum-daemon` currently returns `unsupported action_kind`.
->   - The built-in `run_command` tool currently executes locally on the worker host (gated by `COBORDUM_ALLOW_LOCAL_HOST_EXEC=1` or `--allow-local-exec` on `cobordum run` / `swarm run` / `eval run`) rather than dispatching `ProcessOffer` over the daemon WebSocket hub. When `machine_id` is passed to `run_command`, Cobordum verifies the agent's machine grant before executing locally and records the resulting process record. Do **not** assume `run_command` ships shell commands over the daemon WebSocket until remote `ProcessOffer` dispatch is wired into `run_command`.
+An agent with `machine_sources` runs commands over the selected machine's outbound WebSocket. The agent needs an active project grant, an online machine and a live connection in the same API process as the dispatching worker. Use `machine_id` when multiple targets are online or when dual sandbox grants are enabled. Missing, disabled and disconnected targets fail the request. The local execution option applies only to commands without `machine_id` or machine sources.
+
+1. The daemon bootstraps, registers a runtime and connects to `GET /api/v1/daemon/runtimes/{runtimeID}/socket`. A replacement registration invalidates earlier sessions.
+2. `run_command` sends a `ProcessOffer`. The daemon accepts after spawn and returns a final report with output and exit status. The command deadline is 30 seconds. Set `wait_ms` from 0 to 30,000 to choose how long the tool waits before returning the process ID and current state.
+3. `write_process` sends UTF-8 bytes to stdin. Include a newline when the program reads lines. `stop_process` can interrupt a Unix process group or terminate a process. Use `read_process` or `watch_process` for the final outcome. A lost session can leave it `unknown`.
+
+The daemon also accepts skill offers. Its current process interface supports pipes only. Machine file-transfer tools and daemon-initiated programmatic execution return explicit errors. See [System Architecture](./design/architecture.md#command-execution-and-process-outcomes) for the transport and ownership checks.
 
 ### Managed Machine Pool Providers (14 Real HTTP REST Providers)
 
@@ -407,9 +411,8 @@ curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/machine-pools/chec
   -H "Authorization: Bearer ${COBORDUM_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{
-    "name": "e2b-prod-pool",
     "provider": "e2b",
-    "provider_config": {"template_id": "base"},
+    "default_machine_provider_options": {"template_id": "base"},
     "provider_auth_secret_id": "sec_..."
   }'
 
@@ -420,15 +423,28 @@ curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/machine-pools" \
   -d '{
     "name": "e2b-prod-pool",
     "provider": "e2b",
-    "provider_config": {"template_id": "base"},
-    "provider_auth_secret_id": "sec_..."
+    "default_machine_provider_options": {"template_id": "base"},
+    "provider_auth_secret_id": "sec_...",
+    "default_machine_cpu": 2,
+    "default_machine_memory_mb": 2048,
+    "max_machine_cpu": 4,
+    "max_machine_memory_mb": 8192,
+    "max_total_machines": 20,
+    "max_total_cpu": 40,
+    "max_total_memory_mb": 40960
   }'
 
 curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/projects/${COBORDUM_PROJECT}/machine-pool-grants" \
   -H "Authorization: Bearer ${COBORDUM_TOKEN}" \
   -H "Content-Type: application/json" \
-  -d '{"machine_pool_id":"mpo_...","max_machines":10}'
+  -d '{"machine_pool_id":"mpo_...","max_total_machines":10}'
 ```
+
+An HTTP 204 from `check-connection` confirms a successful provider health request. It does not create a sandbox. E2B and Novita accept `template_id`. Other adapters accept `image`. A project or agent can override these options. Only the pool can set the provider endpoint. Unsupported options, including startup scripts, fail validation.
+
+The control plane reserves the requested CPU, memory and machine count before it contacts the provider. A request must fit both the pool and its project grant. A zero total blocks new reservations for that resource. Usage includes provisioning and pending deletion until cleanup succeeds. Resizing defaults leaves earlier charges unchanged. For older machines with unknown sizes, bounded CPU or memory admission stays closed until those machines are removed. Check the provider's actual machine size separately. For example, the E2B adapter records CPU and memory in metadata. Blaxel rejects CPU settings.
+
+Disabling or withdrawing a pool grant revokes the generated access grants and daemon credentials, and queues machines for deletion. Provider cleanup can lag access withdrawal. A failed deletion remains visible as `delete_failed` and maintenance retries against the recorded provider resource ID. Remove the pool once cleanup completes. Existing clients can still send `max_machines` for the grant's `max_total_machines`.
 
 ### Attaching Machines & Pools in Agent YAML (`machine_sources`)
 
@@ -445,6 +461,12 @@ machine_sources:
     delete_after_idle_minutes: 15
     description: On-demand E2B sandboxes
 ```
+
+**Launch and cleanup.** Each pool source requests one machine by default, unless `max_machines` is zero. Set `initial_num_machines: 0` for on-demand use. Launch records the requests with the agent and rejects impossible counts or a missing grant. Ordinary launches try up to eight allocations per source immediately. Maintenance processes the remainder, cron requests and requests waiting for capacity. Once fulfilled, a request stays complete even after a machine is deleted. A failed or interrupted provider attempt is never resubmitted automatically. Check the provider for an unreported resource if a worker fails during provisioning.
+
+For new machines the idle timeout comes from the source, then the grant, then the pool. Use zero on a source or grant to disable the timer. A pool can leave it unset. An enabled timer requires at least five minutes. The timer measures time since provisioning or the latest process activity. Heartbeats alone do not keep machines busy. With `runtime_protection_enabled`, maintenance can also delete a previously connected machine after five minutes offline when the provider explicitly reports it running. Both paths skip queued, starting or running work.
+
+**Process settings.** A process can set its own `cwd`. Otherwise it inherits the source directory, then machine defaults. Plain pool and grant variables plus source overrides reach the provider at startup. Never put secrets in these maps. Provider startup secret variables are unsupported. BYO `secret_env` and agent `secret_env_overlay` resolve project-accessible generic secrets with a `value` field for daemon process offers only. For those processes the control plane withholds stdout and stderr, including partial frames. Other processes retain normal output. Signed dual-sandbox commands reject inherited variables or a directory that changes the approved command.
 
 **Notes on Docker pools & offline dev simulation:**
 - **Docker pools** are disabled by default and return `403 Forbidden` unless `COBORDUM_DOCKER_POOLS_ENABLED=1` is set on the control plane (and private endpoints are explicitly allowlisted via `COBORDUM_PRIVATE_ENDPOINT_CIDRS` when running outside dev defaults).
@@ -464,17 +486,29 @@ All Kubernetes pods run the exact same `cobordum` binary with different subcomma
 
 | Workload | Command | Purpose & Scaling |
 |---|---|---|
-| `migrate` Job | `cobordum migrate` | One-shot idempotent SQL schema migration job before rollout. |
+| `migrate` Job | `cobordum migrate` | One-shot SQL migration. Sequence it separately on upgrades. |
 | `api` Deployment | `cobordum api` | Stateless HTTP/SSE/WS/MCP control plane (`:8000` public + `:9090` internal `/metrics`, `/healthz`, `/readyz`). Scales horizontally behind Ingress or Gateway API. |
 | `worker` Deployment | `cobordum worker` | Unified direct-mode execution worker (used in `base`, `local-kind`, and `gateway-api` overlays). |
 | `llm-worker` Deployment | `cobordum llm-worker --sandbox-mode dual` | **Dual-Sandbox Zone A** (LLM reasoning only). Zero local exec, zero machine providers, zero outbound MCP/web adapters; mounts only `cobordum-llm-secrets`. |
 | `exec-worker` Deployment | `cobordum exec-worker --sandbox-mode dual` | **Dual-Sandbox Zone B** (tool execution only). Zero LLM provider keys; verifies PQC `ExecutionGrant`s; mounts only `cobordum-exec-secrets`. |
-| `maintenance` Deployment | `cobordum maintenance` | Runs all 30 periodic maintenance jobs under a lease-based leader lock in the `maintenance_leases` SQL table (30-second TTL atomic upsert, working identically on both SQLite and PostgreSQL; safe with multiple replicas). |
+| `maintenance` Deployment | `cobordum maintenance` | Renews a 30-second leadership lease in `maintenance_leases` on SQLite and PostgreSQL. The cycle report lists six of its 30 registered jobs under `jobs_observed_only`. These jobs count candidates without applying changes. |
 
 > [!WARNING]
 > **Split-Process Completeness:** Running `cobordum api` alone will **not** execute asynchronous agent turns or fire cron triggers. In split-workload deployments, you **must** also run:
 > - `cobordum worker` (in `direct` mode), **or both** `cobordum llm-worker` **and** `cobordum exec-worker` together (in `dual` mode — running Zone A without Zone B causes Zone A to time out after 60 seconds waiting for Zone B execution receipts), **AND**
 > - `cobordum maintenance` (for cron triggers, lock reaping, webhook/OTel delivery, and cleanup jobs).
+
+### Queue handoff and shutdown
+
+All server roles store asynchronous agent inputs in SQL. A unified worker or a Zone A worker selects the next runnable input and takes the agent lease. When Zone B spawns a child or sends another agent a message, the input stays queued until a reasoning worker picks it up. A worker can discover the input by polling even if it missed the wake-up notification.
+
+On SIGTERM or Ctrl-C, workers stop accepting new work and allow up to 25 seconds for current tasks. Follow-up inputs stay in the queue. The API ends event streams, waits for daemon session cleanup and allows up to 20 seconds for HTTP requests to finish. Maintenance allows up to 10 seconds for its active cycle. The all-in-one `serve` process drains these components concurrently with a 30-second overall limit. A drain timeout returns an error. If a tool was already claimed, check its [execution receipt](./design/security-and-dual-sandbox.md) before considering a retry. The external effect may have happened even if the worker exited before publishing the receipt.
+
+### Upgrading an existing database
+
+1. Back up the database and keep the installation's existing encryption and signing keys. Drain work and stop all older database writers, including `serve`, the API, every worker role, maintenance and local CLI sessions. Keep autoscaling or deployment controllers from restarting them during the migration.
+2. Run `cobordum migrate` once with the new binary and the existing database configuration. Wait for success before starting any service. When using Kubernetes, run a separate migration Job for this release. Applying the whole overlay creates the Job and Deployments together and provides no ordering guarantee.
+3. Start only the new versions. For existing root event streams that combined multiple agents with overlapping sequence numbers, [replay from zero once](./design/architecture.md#sse-replay-cratescobordum-httpsrcssers) and deduplicate by the event's JSON `id`. Thereafter, retain the SSE frame's `id` for the next reconnect.
 
 ### Built-In Kustomize Overlays
 
@@ -483,6 +517,10 @@ All Kubernetes pods run the exact same `cobordum` binary with different subcomma
 | `deploy/k8s/overlays/local-kind` | Base + in-cluster local Postgres (`postgres-local.yaml`) + dev Secret (`secret-local.yaml`); patches `COBORDUM_ALLOW_INSECURE_DEV_DEFAULTS="1"` and `COBORDUM_PUBLIC_URL="http://localhost:8000"`. |
 | `deploy/k8s/overlays/gateway-api` | Base + `deploy/k8s/gateway-api` component (`HTTPRoute` with Kubernetes Gateway API). |
 | `deploy/k8s/overlays/production` | Base + `deploy/k8s/dual-sandbox` (`cobordum-llm-worker` & `cobordum-exec-worker` Deployments + PDBs), sets `COBORDUM_SANDBOX_MODE="dual"`, and deletes the unified `cobordum-worker` Deployment and HPA. |
+
+**Keep `local-kind` isolated.** Its database password, encryption keys and shared signing seed are public test fixtures. The seed lets local replicas agree on a single signer after restarts. Never reuse these values for real workloads. The local PostgreSQL volume is ephemeral.
+
+The local overlay omits `ServiceMonitor` and `PrometheusRule` so it can run on a stock kind cluster. Install the Prometheus Operator CRDs before applying the base, production or Gateway API manifests. In production, configure matching signing identities across replicas that must verify each other's grants, receipts or checkpoints. The sandbox network policies expect PostgreSQL pods in the same namespace labeled `cobordum.io/zone: control-plane`. Adapt the database egress rule for an external database.
 
 ```bash
 # Deploy local kind cluster

@@ -10,6 +10,7 @@ pub const MAX_RECURSION_DEPTH_CAP: u8 = 5;
 
 /// Bounded, eval-gated self-recursive learning policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecursiveLearningPolicy {
     pub max_recursion_depth: u8,
     /// Minimum eval score improvement (percentage points) required to continue recursing.
@@ -41,6 +42,11 @@ impl RecursiveLearningPolicy {
             return Err(DomainError::validation(format!(
                 "max_recursion_depth must be between 1 and {MAX_RECURSION_DEPTH_CAP}"
             )));
+        }
+        if self.min_improvement_delta_pct > 100 {
+            return Err(DomainError::validation(
+                "min_improvement_delta_pct must be between 0 and 100",
+            ));
         }
         if self.target_score_pct > 100 {
             return Err(DomainError::validation(
@@ -76,6 +82,12 @@ pub enum GenerationOutcome {
     ConvergedNoMarginalGain,
 }
 
+impl GenerationOutcome {
+    pub fn is_promoted(self) -> bool {
+        matches!(self, Self::Promoted | Self::ConvergedTargetReached)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LearningGenerationRecord {
     pub generation: u8,
@@ -97,6 +109,9 @@ pub struct RecursiveLearningCycle {
     pub org_id: PublicId,
     pub project_id: PublicId,
     pub eval_suite_id: Uuid,
+    /// Older cycles recorded the baseline only on their first generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_eval_run_id: Option<Uuid>,
     pub initial_config_id: PublicId,
     pub promoted_config_id: PublicId,
     pub policy: RecursiveLearningPolicy,
@@ -117,6 +132,22 @@ pub fn verify_no_permission_weakening(
     base: &CompiledAgentConfig,
     candidate: &CompiledAgentConfig,
 ) -> DomainResult<()> {
+    // Compare every other capability, including future config fields, by value.
+    // The learning engine edits instructions only. Tool and memory restrictions
+    // are compared separately so callers can also narrow existing access.
+    let mut permitted = base.definition.clone();
+    permitted
+        .instruction
+        .clone_from(&candidate.definition.instruction);
+    permitted.tools.clone_from(&candidate.definition.tools);
+    permitted
+        .memory_stores
+        .clone_from(&candidate.definition.memory_stores);
+    if candidate.definition != permitted {
+        return Err(DomainError::contract_violation(
+            "recursive learning cannot change model, MCP servers or other capabilities",
+        ));
+    }
     // Reject newly introduced tools
     for tool_name in candidate.effective_tools.keys() {
         if !base.effective_tools.contains_key(tool_name) {
@@ -134,6 +165,14 @@ pub fn verify_no_permission_weakening(
             .as_ref()
             .map_or(ToolPermissionMode::AlwaysAllow, |p| p.mode);
         if let Some(cand_entry) = candidate.effective_tools.get(tool_name) {
+            let mut permitted = base_entry.clone();
+            permitted.enabled = cand_entry.enabled;
+            permitted.permission.clone_from(&cand_entry.permission);
+            if cand_entry != &permitted {
+                return Err(DomainError::contract_violation(format!(
+                    "recursive learning cannot change the implementation of '{tool_name}'"
+                )));
+            }
             let cand_enabled = cand_entry.enabled.unwrap_or(true);
             if !base_enabled && cand_enabled {
                 return Err(DomainError::contract_violation(format!(
@@ -162,42 +201,21 @@ pub fn verify_no_permission_weakening(
         }
     }
 
-    // Reject newly added writable memory stores
-    let base_rw_stores: std::collections::BTreeSet<&str> = base
-        .definition
-        .memory_stores
-        .iter()
-        .flatten()
-        .filter(|m| m.access == crate::agent_config::MemoryStoreAccess::ReadWrite)
-        .map(|m| m.name.as_str())
-        .collect();
-    for m in candidate.definition.memory_stores.iter().flatten() {
-        if m.access == crate::agent_config::MemoryStoreAccess::ReadWrite
-            && !base_rw_stores.contains(m.name.as_str())
-        {
+    for attachment in candidate.definition.memory_stores.iter().flatten() {
+        let allowed = base
+            .definition
+            .memory_stores
+            .iter()
+            .flatten()
+            .any(|original| {
+                original.name == attachment.name
+                    && (original.access == crate::agent_config::MemoryStoreAccess::ReadWrite
+                        || original.access == attachment.access)
+            });
+        if !allowed {
             return Err(DomainError::contract_violation(format!(
-                "recursive learning rejected: candidate added unauthorized read_write memory store '{}'",
-                m.name
-            )));
-        }
-    }
-
-    // Reject newly added MCP servers
-    let base_mcp: std::collections::BTreeSet<&str> = base
-        .definition
-        .mcp
-        .iter()
-        .flat_map(|m| m.keys().map(String::as_str))
-        .collect();
-    for k in candidate
-        .definition
-        .mcp
-        .iter()
-        .flat_map(|m| m.keys().map(String::as_str))
-    {
-        if !base_mcp.contains(k) {
-            return Err(DomainError::contract_violation(format!(
-                "recursive learning rejected: candidate added unauthorized MCP server '{k}'"
+                "recursive learning cannot add access to memory store '{}'",
+                attachment.name
             )));
         }
     }
@@ -213,17 +231,21 @@ pub fn decide_generation_promotion(
     candidate_score_pct: u8,
     candidate_contract_violations: usize,
 ) -> GenerationOutcome {
-    if !policy.require_eval_gate || candidate_contract_violations > 0 {
+    if policy.validate().is_err()
+        || base_score_pct > 100
+        || candidate_score_pct > 100
+        || candidate_contract_violations > 0
+    {
         return GenerationOutcome::RolledBack;
     }
-    if candidate_score_pct >= policy.target_score_pct && candidate_score_pct >= base_score_pct {
+    if candidate_score_pct >= policy.target_score_pct && candidate_score_pct > base_score_pct {
         return GenerationOutcome::ConvergedTargetReached;
     }
     let delta = i16::from(candidate_score_pct) - i16::from(base_score_pct);
     if delta < 0 {
         return GenerationOutcome::RolledBack;
     }
-    if delta < i16::from(policy.min_improvement_delta_pct) {
+    if delta == 0 || delta < i16::from(policy.min_improvement_delta_pct) {
         return GenerationOutcome::ConvergedNoMarginalGain;
     }
     GenerationOutcome::Promoted
@@ -257,6 +279,17 @@ mod tests {
             GenerationOutcome::ConvergedTargetReached
         );
 
+        for target in [50, 70, 100] {
+            let zero = RecursiveLearningPolicy {
+                min_improvement_delta_pct: 0,
+                target_score_pct: target,
+                ..Default::default()
+            };
+            assert_eq!(
+                decide_generation_promotion(&zero, 70, 70, 0),
+                GenerationOutcome::ConvergedNoMarginalGain
+            );
+        }
         let ungated = RecursiveLearningPolicy {
             require_eval_gate: false,
             ..RecursiveLearningPolicy::default()

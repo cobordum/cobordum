@@ -1,0 +1,45 @@
+; Finite model of assistant visibility under the organization lock.
+; Role change and grant revocation may happen after a request snapshot.
+; Assume the binding belongs to this user and project, and the organization
+; lock keeps live role, grant, and project state fixed during lookup.
+(set-logic ALL)
+(declare-datatype Role ((Absent)(Member)(Admin)(Owner)))
+(declare-const snapshot Role)
+(declare-const current Role)
+(declare-const snapshotGrant Bool)
+(declare-const currentGrant Bool)
+(declare-const liveProject Bool)
+(declare-const liveAgent Bool)
+(define-fun canRead ((role Role) (grant Bool)) Bool
+  (or (= role Admin) (= role Owner) (and (= role Member) grant)))
+(define-fun cachedLookup () Bool
+  (and (canRead snapshot snapshotGrant) liveProject liveAgent))
+(define-fun membershipChecked () Bool
+  (and cachedLookup (= current snapshot)))
+(define-fun visible () Bool
+  (and membershipChecked (=> (= snapshot Member) currentGrant)))
+(push)
+(assert (and membershipChecked (not (canRead current currentGrant))))
+(echo "AC07_membership_but_no_fresh_grant_check_can_show_a_stale_binding sat")
+(check-sat)
+(pop)
+(push)
+(assert (and visible (not (canRead current currentGrant))))
+(echo "AC07_fresh_membership_and_grant_reject_stale_read_access unsat")
+(check-sat)
+(pop)
+(push)
+(assert (and visible (or (not liveProject) (not liveAgent))))
+(echo "AC07_deleted_projects_and_archived_agents_are_not_visible unsat")
+(check-sat)
+(pop)
+(push)
+(assert (and visible (= current Member)))
+(echo "AC07_control_member_with_explicit_grant_sees_assistant sat")
+(check-sat)
+(pop)
+(push)
+(assert (and visible (= current Admin) (not currentGrant)))
+(echo "AC07_control_admin_inherits_project_read_access sat")
+(check-sat)
+(pop)

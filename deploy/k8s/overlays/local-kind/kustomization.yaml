@@ -5,6 +5,21 @@ resources:
   - postgres-local.yaml
   - secret-local.yaml
 patches:
+  # A stock kind cluster does not install Prometheus Operator custom resources.
+  - patch: |-
+      $patch: delete
+      apiVersion: monitoring.coreos.com/v1
+      kind: ServiceMonitor
+      metadata:
+        name: cobordum-api
+        namespace: cobordum
+  - patch: |-
+      $patch: delete
+      apiVersion: monitoring.coreos.com/v1
+      kind: PrometheusRule
+      metadata:
+        name: cobordum-alerts
+        namespace: cobordum
   - target:
       kind: ConfigMap
       name: cobordum-config

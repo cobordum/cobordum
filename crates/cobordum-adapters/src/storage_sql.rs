@@ -4,19 +4,44 @@
 //! Eliminates Redis, S3/RustFS (default DB-backed blobs), and shared RWX NFS/EFS volumes
 //! (DB-backed virtual memory stores).
 
+// PostgreSQL's JSON selectors decode unrelated fields and reject escaped
+// U+0000. Only use this expression to project system metadata (IDs, labels,
+// counts and types) that never relies on arbitrary string contents. The
+// transformed JSON is local to the selector. Always return the original
+// payload, including literal backslash-u0000 sequences, to callers.
+macro_rules! pg_json {
+    ($selector:literal) => {
+        concat!(
+            "replace(payload, chr(92)||'u0000', chr(92)||'ufffd')::json",
+            $selector
+        )
+    };
+}
+
+mod access;
+mod audit;
+mod backlog;
+mod budgets;
+mod catalog;
+mod factory_runs;
+mod memory;
+mod owned;
+mod timeline;
+mod transactions;
+
+use self::audit::{AUDIT_TIP_SQL, audit_tip};
+use self::transactions::{WriteTx, db_error};
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Duration, Utc};
-use cobordum_domain::audit::{
-    AuditCategory, AuditCheckpoint, AuditEntry, AuditOutcome, AuditRecordInput, GENESIS_AUDIT_HASH,
-};
-use cobordum_domain::error::{DomainError, DomainResult};
-use cobordum_domain::events::AgentEvent;
+use cobordum_domain::error::{DomainError, DomainResult, ErrorCode};
+use cobordum_domain::events::{AgentEvent, EventPage, EventWindow, TurnPage, TurnWindow};
+use cobordum_domain::factory_checkpoint::{FactoryRunPhase, FactoryRunSummary};
 use cobordum_domain::memory::content_digest;
 use cobordum_domain::public_id::PublicId;
 use cobordum_ports::storage::{
-    AgentEventStorePort, AuditLogPort, BlobStorePort, ClusterHealthPort, MemoryFileStorePort,
-    ResourceStorePort, StoredResource,
+    AgentEventStorePort, BlobStorePort, ClusterHealthPort, ModelUsageCounts, PendingInputs,
+    ResourceCursor, ResourceStorePort, ResourceWritePort, RuntimeLeaseStatus, StoredResource,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
@@ -37,6 +62,16 @@ pub struct UnifiedSqlStore {
     backend: SqlBackend,
     audit_append_lock: Mutex<()>,
     instance_id: String,
+}
+
+/// Inspectors must not create an empty store or upgrade the database under
+/// review. Continuations also need an existing store, but can append to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DatabaseAccess {
+    #[default]
+    Initialize,
+    Existing,
+    ReadOnly,
 }
 
 /// Normalizes Windows-style `sqlite://C:\path\db.sqlite?...` and `sqlite:///C:/path/db.sqlite?...`
@@ -73,28 +108,64 @@ fn normalize_sqlite_url(database_url: &str) -> String {
 impl UnifiedSqlStore {
     /// Connects to either `sqlite://...` (or `:memory:`) or `postgres://...` and runs embedded migrations.
     pub async fn connect(database_url: &str) -> DomainResult<Self> {
+        Self::connect_with_access(database_url, DatabaseAccess::Initialize).await
+    }
+
+    pub async fn connect_with_access(
+        database_url: &str,
+        access: DatabaseAccess,
+    ) -> DomainResult<Self> {
+        let store = Self::open(database_url, access).await?;
+        if access == DatabaseAccess::Initialize {
+            store.migrate_schema(false).await?;
+        }
+        Ok(store)
+    }
+
+    /// Initialize or upgrade a database and reconcile legacy event writers
+    /// in a single transaction, including when the stream is partly indexed.
+    pub async fn migrate_database(database_url: &str) -> DomainResult<()> {
+        Self::open(database_url, DatabaseAccess::Initialize)
+            .await?
+            .migrate()
+            .await
+    }
+
+    async fn open(database_url: &str, access: DatabaseAccess) -> DomainResult<Self> {
         let instance_id = Uuid::new_v4().to_string();
-        if database_url.starts_with("postgres://") || database_url.starts_with("postgresql://") {
-            let pool = PgPoolOptions::new()
-                .max_connections(32)
+        let initialize = access == DatabaseAccess::Initialize;
+        let read_only = access == DatabaseAccess::ReadOnly;
+        let backend = if database_url.starts_with("postgres://")
+            || database_url.starts_with("postgresql://")
+        {
+            let mut opts = PgPoolOptions::new().max_connections(32);
+            if read_only {
+                opts = opts.after_connect(|conn, _| {
+                    Box::pin(async move {
+                        sqlx::query("SET default_transaction_read_only = on")
+                            .execute(conn)
+                            .await?;
+                        Ok(())
+                    })
+                });
+            }
+            let pool = opts
                 .connect(database_url)
                 .await
                 .map_err(|e| DomainError::internal(format!("postgres connect failed: {e}")))?;
-            let store = Self {
-                backend: SqlBackend::Postgres(pool),
-                audit_append_lock: Mutex::new(()),
-                instance_id,
-            };
-            store.migrate().await?;
-            Ok(store)
+            SqlBackend::Postgres(pool)
         } else {
             let normalized = normalize_sqlite_url(database_url);
-            let opts = SqliteConnectOptions::from_str(&normalized)
+            let mut opts = SqliteConnectOptions::from_str(&normalized)
                 .map_err(|e| DomainError::internal(format!("invalid sqlite url: {e}")))?
-                .create_if_missing(true)
+                .create_if_missing(initialize)
                 .foreign_keys(true)
-                .journal_mode(SqliteJournalMode::Wal)
                 .busy_timeout(StdDuration::from_secs(5));
+            if initialize {
+                opts = opts.journal_mode(SqliteJournalMode::Wal);
+            } else if read_only {
+                opts = opts.read_only(true);
+            }
             let pool = SqlitePoolOptions::new()
                 .max_connections(if database_url.contains(":memory:") {
                     1
@@ -104,14 +175,13 @@ impl UnifiedSqlStore {
                 .connect_with(opts)
                 .await
                 .map_err(|e| DomainError::internal(format!("sqlite connect failed: {e}")))?;
-            let store = Self {
-                backend: SqlBackend::Sqlite(pool),
-                audit_append_lock: Mutex::new(()),
-                instance_id,
-            };
-            store.migrate().await?;
-            Ok(store)
-        }
+            SqlBackend::Sqlite(pool)
+        };
+        Ok(Self {
+            backend,
+            audit_append_lock: Mutex::new(()),
+            instance_id,
+        })
     }
 
     pub fn pg_pool(&self) -> Option<&PgPool> {
@@ -121,8 +191,12 @@ impl UnifiedSqlStore {
         }
     }
 
-    /// Idempotent schema migration supporting both SQLite and PostgreSQL cleanly.
+    /// Explicit upgrades check every event for missing stream positions.
     pub async fn migrate(&self) -> DomainResult<()> {
+        self.migrate_schema(true).await
+    }
+
+    async fn migrate_schema(&self, check_event_stream: bool) -> DomainResult<()> {
         let stmts: &[&str] = match &self.backend {
             SqlBackend::Sqlite(_) => &[
                 "CREATE TABLE IF NOT EXISTS resources (
@@ -143,6 +217,12 @@ impl UnifiedSqlStore {
                 "CREATE INDEX IF NOT EXISTS idx_resources_proj ON resources(kind, org_id, project_id)",
                 "CREATE INDEX IF NOT EXISTS idx_resources_parent ON resources(kind, parent_id)",
                 "CREATE INDEX IF NOT EXISTS idx_resources_kind_state ON resources(kind, state)",
+                "CREATE INDEX IF NOT EXISTS idx_agent_tool_turn
+                    ON resources(parent_id, json_extract(payload, '$.turn_id'))
+                    WHERE kind='tool_call' AND state='completed' AND deleted_at IS NULL",
+                "CREATE INDEX IF NOT EXISTS idx_agent_input_order
+                    ON resources(parent_id, CAST(json_extract(payload, '$.backlog_order') AS INTEGER))
+                    WHERE kind='agent_input' AND deleted_at IS NULL",
                 "CREATE INDEX IF NOT EXISTS idx_resources_name ON resources(kind, org_id, project_id, name)",
                 "CREATE TABLE IF NOT EXISTS agent_events (
                     agent_id TEXT NOT NULL,
@@ -225,6 +305,12 @@ impl UnifiedSqlStore {
                 "CREATE INDEX IF NOT EXISTS idx_resources_proj ON resources(kind, org_id, project_id)",
                 "CREATE INDEX IF NOT EXISTS idx_resources_parent ON resources(kind, parent_id)",
                 "CREATE INDEX IF NOT EXISTS idx_resources_kind_state ON resources(kind, state)",
+                concat!("CREATE INDEX IF NOT EXISTS idx_agent_tool_turn
+                    ON resources(parent_id, (", pg_json!("->>'turn_id'"), "))
+                    WHERE kind='tool_call' AND state='completed' AND deleted_at IS NULL"),
+                concat!("CREATE INDEX IF NOT EXISTS idx_agent_input_order
+                    ON resources(parent_id, ((", pg_json!("->>'backlog_order'"), ")::bigint))
+                    WHERE kind='agent_input' AND deleted_at IS NULL"),
                 "CREATE INDEX IF NOT EXISTS idx_resources_name ON resources(kind, org_id, project_id, name)",
                 "CREATE TABLE IF NOT EXISTS agent_events (
                     agent_id TEXT NOT NULL,
@@ -290,20 +376,61 @@ impl UnifiedSqlStore {
             ],
         };
 
-        for sql in stmts {
-            match &self.backend {
-                SqlBackend::Sqlite(p) => {
-                    sqlx::query(*sql).execute(p).await.map_err(|e| {
-                        DomainError::internal(format!("sqlite migration error: {e}"))
-                    })?;
+        // A single transaction serializes concurrent process startup and
+        // prevents exposing a partially populated stream index.
+        const STATE_PAGE_INDEX: &str = "CREATE INDEX IF NOT EXISTS idx_resources_state_page
+            ON resources(kind, state, created_at, id) WHERE deleted_at IS NULL";
+        const PENDING_TOOLS_INDEX: &str = "CREATE INDEX IF NOT EXISTS idx_agent_pending_tools
+            ON resources(parent_id) WHERE kind='tool_call'
+            AND COALESCE(state,'')<>'completed' AND deleted_at IS NULL";
+        const PENDING_FORMS_INDEX: &str = "CREATE INDEX IF NOT EXISTS idx_agent_pending_forms
+            ON resources(parent_id) WHERE kind='agent_interaction'
+            AND state IN ('open','pending') AND deleted_at IS NULL";
+        const PENDING_INPUT_INDEX: &str = "CREATE INDEX IF NOT EXISTS idx_agent_pending_inputs
+            ON resources(parent_id, org_id, project_id) WHERE kind='agent_input'
+            AND state IN ('received','scheduled') AND deleted_at IS NULL";
+        const EXPIRED_INPUT_INDEX: &str = "CREATE INDEX IF NOT EXISTS idx_agent_expired_inputs
+            ON resources(updated_at, id) WHERE kind='agent_input'
+            AND state IN ('resolved','consumed','canceled') AND deleted_at IS NULL";
+        const FACTORY_PAGE_INDEX: &str = "CREATE INDEX IF NOT EXISTS idx_factory_run_page
+            ON resources(org_id, project_id, created_at, id)
+            WHERE kind = 'open_factory_run' AND deleted_at IS NULL";
+        const STREAM_TABLE: &str = "CREATE TABLE IF NOT EXISTS agent_event_stream (
+            root_agent_id TEXT NOT NULL,
+            tree_position BIGINT NOT NULL,
+            agent_id TEXT NOT NULL,
+            sequence BIGINT NOT NULL,
+            PRIMARY KEY (root_agent_id, tree_position),
+            UNIQUE (agent_id, sequence)
+        )";
+        let mut tx = WriteTx::begin(&self.backend).await?;
+        if let WriteTx::Postgres(pg) = &mut tx {
+            sqlx::query("SELECT pg_advisory_xact_lock(739182647)")
+                .execute(&mut **pg)
+                .await
+                .map_err(db_error)?;
+        }
+        for sql in stmts.iter().copied().chain([
+            STATE_PAGE_INDEX,
+            PENDING_TOOLS_INDEX,
+            PENDING_FORMS_INDEX,
+            PENDING_INPUT_INDEX,
+            EXPIRED_INPUT_INDEX,
+            FACTORY_PAGE_INDEX,
+            STREAM_TABLE,
+        ]) {
+            match &mut tx {
+                WriteTx::Sqlite(t) => {
+                    sqlx::query(sql).execute(&mut **t).await.map_err(db_error)?;
                 }
-                SqlBackend::Postgres(p) => {
-                    sqlx::query(*sql).execute(p).await.map_err(|e| {
-                        DomainError::internal(format!("postgres migration error: {e}"))
-                    })?;
+                WriteTx::Postgres(t) => {
+                    sqlx::query(sql).execute(&mut **t).await.map_err(db_error)?;
                 }
             }
         }
+        tx.backfill_budget_projects().await?;
+        tx.backfill_event_stream(check_event_stream).await?;
+        tx.commit().await?;
         Ok(())
     }
 }
@@ -314,79 +441,86 @@ fn fmt_ts(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
 }
 
-fn parse_dt(s: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|d| d.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now())
-}
-
 fn parse_dt_strict(s: &str, field: &str) -> DomainResult<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .map(|d| d.with_timezone(&Utc))
         .map_err(|e| DomainError::internal(format!("corrupt {field} timestamp '{s}': {e}")))
 }
 
-fn escape_like_prefix(prefix: &str) -> String {
-    let mut escaped = String::with_capacity(prefix.len() + 1);
-    for ch in prefix.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                escaped.push('\\');
-                escaped.push(ch);
-            }
-            _ => escaped.push(ch),
+/// A malformed timestamp is not a new update. Substituting wall time
+/// makes reads of one row disagree and can shift cursors across pages.
+fn row_to_resource<'r, R: Row>(row: &'r R) -> DomainResult<StoredResource>
+where
+    &'static str: sqlx::ColumnIndex<R>,
+    String: sqlx::Decode<'r, R::Database> + sqlx::Type<R::Database>,
+    Option<String>: sqlx::Decode<'r, R::Database> + sqlx::Type<R::Database>,
+{
+    let payload: String = row.try_get("payload").map_err(db_error)?;
+    let created: String = row.try_get("created_at").map_err(db_error)?;
+    let updated: String = row.try_get("updated_at").map_err(db_error)?;
+    let deleted: Option<String> = row.try_get("deleted_at").map_err(db_error)?;
+    Ok(StoredResource {
+        id: row.try_get("id").map_err(db_error)?,
+        org_id: row.try_get("org_id").map_err(db_error)?,
+        project_id: row.try_get("project_id").map_err(db_error)?,
+        parent_id: row.try_get("parent_id").map_err(db_error)?,
+        kind: row.try_get("kind").map_err(db_error)?,
+        name: row.try_get("name").map_err(db_error)?,
+        state: row.try_get("state").map_err(db_error)?,
+        payload: serde_json::from_str(&payload)
+            .map_err(|e| DomainError::internal(format!("invalid resource payload: {e}")))?,
+        created_at: parse_dt_strict(&created, "resources.created_at")?,
+        updated_at: parse_dt_strict(&updated, "resources.updated_at")?,
+        deleted_at: deleted
+            .as_deref()
+            .map(|ts| parse_dt_strict(ts, "resources.deleted_at"))
+            .transpose()?,
+    })
+}
+
+/// A terminal tool must become durable with its matching result. Validate
+/// the entire ordered batch before publishing any entry to an agent stream.
+fn validate_tool_results<'a>(
+    rows: impl Iterator<Item = &'a StoredResource>,
+    results: &[AgentEvent],
+) -> DomainResult<()> {
+    use cobordum_domain::events::{AgentEventKind, AgentEventPayload};
+    let invalid = || DomainError::validation("tool result does not match the terminal claim");
+    let mut pending =
+        rows.filter(|row| row.kind == "tool_call" && row.state.as_deref() == Some("completed"));
+    for event in results {
+        let row = pending.next().ok_or_else(invalid)?;
+        let AgentEventPayload::ToolResult {
+            tool_call_id,
+            outcome,
+            ..
+        } = &event.payload
+        else {
+            return Err(invalid());
+        };
+        if event.event_kind != AgentEventKind::ToolResult
+            || row.id != tool_call_id.encode()
+            || row.org_id.as_deref() != Some(&event.org_id.encode())
+            || row.project_id.as_deref() != Some(&event.project_id.encode())
+            || row.parent_id.as_deref() != Some(&event.agent_id.encode())
+            || row.payload["turn_id"] != event.turn_id.encode()
+            || row.payload["outcome"] != serde_json::json!(outcome)
+        {
+            return Err(invalid());
         }
     }
-    escaped.push('%');
-    escaped
-}
-
-fn row_to_resource_sqlite(row: &sqlx::sqlite::SqliteRow) -> DomainResult<StoredResource> {
-    let payload_str: String = row.get("payload");
-    let payload: serde_json::Value = serde_json::from_str(&payload_str)
-        .map_err(|e| DomainError::internal(format!("invalid json payload: {e}")))?;
-    let created_str: String = row.get("created_at");
-    let updated_str: String = row.get("updated_at");
-    let deleted_str: Option<String> = row.get("deleted_at");
-    Ok(StoredResource {
-        id: row.get("id"),
-        org_id: row.get("org_id"),
-        project_id: row.get("project_id"),
-        parent_id: row.get("parent_id"),
-        kind: row.get("kind"),
-        name: row.get("name"),
-        state: row.get("state"),
-        payload,
-        created_at: parse_dt(&created_str),
-        updated_at: parse_dt(&updated_str),
-        deleted_at: deleted_str.as_deref().map(parse_dt),
-    })
-}
-
-fn row_to_resource_pg(row: &sqlx::postgres::PgRow) -> DomainResult<StoredResource> {
-    let payload_str: String = row.get("payload");
-    let payload: serde_json::Value = serde_json::from_str(&payload_str)
-        .map_err(|e| DomainError::internal(format!("invalid json payload: {e}")))?;
-    let created_str: String = row.get("created_at");
-    let updated_str: String = row.get("updated_at");
-    let deleted_str: Option<String> = row.get("deleted_at");
-    Ok(StoredResource {
-        id: row.get("id"),
-        org_id: row.get("org_id"),
-        project_id: row.get("project_id"),
-        parent_id: row.get("parent_id"),
-        kind: row.get("kind"),
-        name: row.get("name"),
-        state: row.get("state"),
-        payload,
-        created_at: parse_dt(&created_str),
-        updated_at: parse_dt(&updated_str),
-        deleted_at: deleted_str.as_deref().map(parse_dt),
-    })
+    if pending.next().is_some() {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 #[async_trait]
 impl ResourceStorePort for UnifiedSqlStore {
+    async fn begin_resource_write(&self) -> DomainResult<Box<dyn ResourceWritePort>> {
+        Ok(Box::new(WriteTx::begin(&self.backend).await?))
+    }
+
     async fn upsert(&self, rec: StoredResource) -> DomainResult<()> {
         let payload_str = serde_json::to_string(&rec.payload)
             .map_err(|e| DomainError::internal(e.to_string()))?;
@@ -457,6 +591,98 @@ impl ResourceStorePort for UnifiedSqlStore {
         Ok(())
     }
 
+    async fn compare_and_write(
+        &self,
+        mut changes: Vec<(Option<StoredResource>, StoredResource)>,
+    ) -> DomainResult<bool> {
+        // Acquire locks in one order regardless of caller order. Factory
+        // transitions lock their checkpoint before its interaction.
+        let key = |row: &StoredResource| row.kind != "open_factory_run";
+        changes.sort_unstable_by(|(_, a), (_, b)| {
+            (key(a), &a.kind, &a.id).cmp(&(key(b), &b.kind, &b.id))
+        });
+        if changes.windows(2).any(|pair| {
+            let (a, b) = (&pair[0].1, &pair[1].1);
+            a.kind == b.kind && a.id == b.id
+        }) {
+            return Err(DomainError::validation(
+                "resource appears twice in one transaction",
+            ));
+        }
+        let mut tx = WriteTx::begin(&self.backend).await?;
+        for (prior, next) in &changes {
+            if !tx.replace_if_unchanged(prior.as_ref(), next).await? {
+                return Ok(false);
+            }
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn save_catalog_entry(
+        &self,
+        parent: &StoredResource,
+        siblings: &[StoredResource],
+        entry: &StoredResource,
+        snapshot: Option<&StoredResource>,
+    ) -> DomainResult<()> {
+        catalog::save(&self.backend, parent, siblings, entry, snapshot).await
+    }
+
+    async fn update_if_state(&self, rec: StoredResource, expected: &str) -> DomainResult<bool> {
+        let mut tx = WriteTx::begin(&self.backend).await?;
+        let updated = tx.update_if_state(&rec, expected).await?;
+        tx.commit().await?;
+        Ok(updated)
+    }
+
+    async fn release_scheduled_input(
+        &self,
+        id: &str,
+        agent_id: &str,
+        now: DateTime<Utc>,
+        limit: usize,
+    ) -> DomainResult<Option<StoredResource>> {
+        let mut tx = WriteTx::begin(&self.backend).await?;
+        let agent = tx.get_for_update("agent", agent_id).await?;
+        let Some(mut input) = tx.get_for_update("agent_input", id).await? else {
+            return Ok(None);
+        };
+        if input.parent_id.as_deref() != Some(agent_id)
+            || input.state.as_deref() != Some("scheduled")
+            || input.payload["scheduled_for"]
+                .as_str()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .is_none_or(|due| due > now)
+        {
+            return Ok(None);
+        }
+        if !agent.is_some_and(|agent| {
+            agent.org_id == input.org_id
+                && agent.project_id == input.project_id
+                && agent.state.as_deref() == Some("active")
+        }) {
+            tx.change_state(&input, "scheduled", "canceled", now)
+                .await?;
+            tx.commit().await?;
+            return Ok(None);
+        }
+        let order = match tx.next_input_order(agent_id, "received", limit).await {
+            Ok(order) => order,
+            Err(err) if err.code == ErrorCode::AgentBacklogFull => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        input.payload["backlog_order"] = order.into();
+        input.payload["state"] = "received".into();
+        input.state = Some("received".to_owned());
+        input.updated_at = now;
+        if !tx.update_if_state(&input, "scheduled").await? {
+            return Ok(None);
+        }
+        tx.commit().await?;
+        Ok(Some(input))
+    }
+
     async fn get(&self, kind: &str, id: &str) -> DomainResult<Option<StoredResource>> {
         match &self.backend {
             SqlBackend::Sqlite(p) => {
@@ -469,7 +695,7 @@ impl ResourceStorePort for UnifiedSqlStore {
                 .fetch_optional(p)
                 .await
                 .map_err(|e| DomainError::internal(e.to_string()))?;
-                row.as_ref().map(row_to_resource_sqlite).transpose()
+                row.as_ref().map(row_to_resource).transpose()
             }
             SqlBackend::Postgres(p) => {
                 let row = sqlx::query(
@@ -481,9 +707,71 @@ impl ResourceStorePort for UnifiedSqlStore {
                 .fetch_optional(p)
                 .await
                 .map_err(|e| DomainError::internal(e.to_string()))?;
-                row.as_ref().map(row_to_resource_pg).transpose()
+                row.as_ref().map(row_to_resource).transpose()
             }
         }
+    }
+
+    async fn count_live(&self, kind: &str, state: Option<&str>) -> DomainResult<u64> {
+        const QUERY: &str = "SELECT COUNT(*) FROM resources
+            WHERE kind=$1 AND deleted_at IS NULL AND (CAST($2 AS TEXT) IS NULL OR state=$2)";
+        let count: i64 = match &self.backend {
+            SqlBackend::Sqlite(p) => {
+                sqlx::query_scalar(QUERY)
+                    .bind(kind)
+                    .bind(state)
+                    .fetch_one(p)
+                    .await
+            }
+            SqlBackend::Postgres(p) => {
+                sqlx::query_scalar(QUERY)
+                    .bind(kind)
+                    .bind(state)
+                    .fetch_one(p)
+                    .await
+            }
+        }
+        .map_err(db_error)?;
+        Ok(count.cast_unsigned())
+    }
+
+    async fn model_usage_counts(&self, since: DateTime<Utc>) -> DomainResult<ModelUsageCounts> {
+        // Keep decimal values as strings, including explicit zero. This uses
+        // the same provider fallback as the application's usage ledger.
+        let since = fmt_ts(since);
+        let (recent, unpriced): (i64, i64) = match &self.backend {
+            SqlBackend::Sqlite(p) => {
+                sqlx::query_as(
+                    "SELECT COUNT(*) FILTER (WHERE created_at >= $1),
+                        COUNT(*) FILTER (WHERE json_type(payload,'$.effective_usd') IS NOT 'text'
+                           AND json_type(payload,'$.provider_reported_usd') IS NOT 'text')
+                 FROM resources WHERE kind='model_usage_record' AND deleted_at IS NULL",
+                )
+                .bind(since)
+                .fetch_one(p)
+                .await
+            }
+            SqlBackend::Postgres(p) => {
+                sqlx::query_as(concat!(
+                    "SELECT COUNT(*) FILTER (WHERE created_at >= $1),
+                        COUNT(*) FILTER (WHERE json_typeof(",
+                    pg_json!("->'effective_usd'"),
+                    ") IS DISTINCT FROM 'string'
+                           AND json_typeof(",
+                    pg_json!("->'provider_reported_usd'"),
+                    ") IS DISTINCT FROM 'string')
+                 FROM resources WHERE kind='model_usage_record' AND deleted_at IS NULL",
+                ))
+                .bind(since)
+                .fetch_one(p)
+                .await
+            }
+        }
+        .map_err(db_error)?;
+        Ok(ModelUsageCounts {
+            recent: recent.cast_unsigned(),
+            unpriced: unpriced.cast_unsigned(),
+        })
     }
 
     async fn list(
@@ -515,7 +803,7 @@ impl ResourceStorePort for UnifiedSqlStore {
                 .fetch_all(p)
                 .await
                 .map_err(|e| DomainError::internal(e.to_string()))?;
-                rows.iter().map(row_to_resource_sqlite).collect()
+                rows.iter().map(row_to_resource).collect()
             }
             SqlBackend::Postgres(p) => {
                 let rows = sqlx::query(
@@ -536,9 +824,100 @@ impl ResourceStorePort for UnifiedSqlStore {
                 .fetch_all(p)
                 .await
                 .map_err(|e| DomainError::internal(e.to_string()))?;
-                rows.iter().map(row_to_resource_pg).collect()
+                rows.iter().map(row_to_resource).collect()
             }
         }
+    }
+
+    async fn pending_controls(
+        &self,
+        org: PublicId,
+        project: PublicId,
+        agent: PublicId,
+        include_forms: bool,
+    ) -> DomainResult<Vec<StoredResource>> {
+        const SQL: &str = "SELECT * FROM resources WHERE kind='tool_call'
+            AND COALESCE(state,'')<>'completed' AND deleted_at IS NULL
+            AND org_id=$1 AND project_id=$2 AND parent_id=$3
+            UNION ALL
+            SELECT * FROM resources WHERE kind='agent_interaction'
+            AND state IN ('open','pending') AND deleted_at IS NULL
+            AND org_id=$1 AND project_id=$2 AND parent_id=$3 AND $4
+            ORDER BY created_at,id";
+        macro_rules! read {
+            ($pool:expr) => {
+                sqlx::query(SQL)
+                    .bind(org.encode())
+                    .bind(project.encode())
+                    .bind(agent.encode())
+                    .bind(include_forms)
+                    .fetch_all($pool)
+                    .await
+                    .map_err(db_error)?
+                    .iter()
+                    .map(row_to_resource)
+                    .collect()
+            };
+        }
+        match &self.backend {
+            SqlBackend::Sqlite(p) => read!(p),
+            SqlBackend::Postgres(p) => read!(p),
+        }
+    }
+
+    async fn pending_inputs(
+        &self,
+        org: PublicId,
+        project: PublicId,
+        agent: PublicId,
+        selection: PendingInputs,
+    ) -> DomainResult<Vec<StoredResource>> {
+        backlog::pending_inputs(&self.backend, org, project, agent, selection).await
+    }
+
+    async fn expired_inputs(
+        &self,
+        cutoff: DateTime<Utc>,
+        after: Option<ResourceCursor>,
+        limit: u16,
+    ) -> DomainResult<Vec<StoredResource>> {
+        let (updated, id) = after.map(|(at, id)| (fmt_ts(at), id)).unwrap_or_default();
+        const SQL: &str = "SELECT * FROM resources WHERE kind='agent_input'
+            AND state IN ('resolved','consumed','canceled') AND deleted_at IS NULL
+            AND updated_at < $1 AND (updated_at,id) > ($2,$3)
+            ORDER BY updated_at,id LIMIT $4";
+        macro_rules! read {
+            ($pool:expr) => {
+                sqlx::query(SQL)
+                    .bind(fmt_ts(cutoff))
+                    .bind(updated)
+                    .bind(id)
+                    .bind(i64::from(limit))
+                    .fetch_all($pool)
+                    .await
+                    .map_err(db_error)?
+                    .iter()
+                    .map(row_to_resource)
+                    .collect()
+            };
+        }
+        match &self.backend {
+            SqlBackend::Sqlite(p) => read!(p),
+            SqlBackend::Postgres(p) => read!(p),
+        }
+    }
+
+    async fn retire_input(
+        &self,
+        expected: &StoredResource,
+        now: DateTime<Utc>,
+    ) -> DomainResult<bool> {
+        let mut tx = WriteTx::begin(&self.backend).await?;
+        if !tx.retire_input(expected, now).await? {
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn soft_delete(&self, kind: &str, id: &str) -> DomainResult<bool> {
@@ -566,6 +945,20 @@ impl ResourceStorePort for UnifiedSqlStore {
             .rows_affected(),
         };
         Ok(affected > 0)
+    }
+
+    async fn soft_delete_if_unchanged(
+        &self,
+        expected: &StoredResource,
+        now: DateTime<Utc>,
+    ) -> DomainResult<bool> {
+        let mut tx = WriteTx::begin(&self.backend).await?;
+        if !tx.replace_if_unchanged(Some(expected), expected).await? {
+            return Ok(false);
+        }
+        let deleted = tx.mark_deleted(expected, now).await?;
+        tx.commit().await?;
+        Ok(deleted)
     }
 
     async fn hard_delete(&self, kind: &str, id: &str) -> DomainResult<bool> {
@@ -619,7 +1012,7 @@ impl ResourceStorePort for UnifiedSqlStore {
                 .fetch_optional(p)
                 .await
                 .map_err(|e| DomainError::internal(e.to_string()))?;
-                row.as_ref().map(row_to_resource_sqlite).transpose()
+                row.as_ref().map(row_to_resource).transpose()
             }
             SqlBackend::Postgres(p) => {
                 let row = sqlx::query(
@@ -640,51 +1033,63 @@ impl ResourceStorePort for UnifiedSqlStore {
                 .fetch_optional(p)
                 .await
                 .map_err(|e| DomainError::internal(e.to_string()))?;
-                row.as_ref().map(row_to_resource_pg).transpose()
+                row.as_ref().map(row_to_resource).transpose()
             }
         }
     }
 
-    async fn list_by_state(
+    async fn page_factory_runs(
+        &self,
+        org: PublicId,
+        project: PublicId,
+        status: Option<FactoryRunPhase>,
+        before: Option<(DateTime<Utc>, PublicId)>,
+        limit: u8,
+    ) -> DomainResult<Vec<FactoryRunSummary>> {
+        factory_runs::page(&self.backend, org, project, status, before, limit).await
+    }
+
+    async fn list_by_state_after(
         &self,
         kind: &str,
         state: &str,
+        after: Option<ResourceCursor>,
         limit: usize,
     ) -> DomainResult<Vec<StoredResource>> {
-        let lim = limit.clamp(1, 5000) as i64;
+        if limit == 0 {
+            return Ok(vec![]);
+        }
+        let (created, id) = after.map(|(at, id)| (fmt_ts(at), id)).unwrap_or_default();
+        let lim = limit.min(5000) as i64;
+        const SQL: &str = "SELECT * FROM resources
+            WHERE kind = $1 AND state = $2 AND deleted_at IS NULL
+              AND (created_at, id) > ($3, $4)
+            ORDER BY created_at, id LIMIT $5";
         match &self.backend {
-            SqlBackend::Sqlite(p) => {
-                let rows = sqlx::query(
-                    "SELECT kind, id, org_id, project_id, parent_id, name, state, payload, created_at, updated_at, deleted_at
-                     FROM resources
-                     WHERE kind = ?1 AND state = ?2 AND deleted_at IS NULL
-                     ORDER BY created_at ASC
-                     LIMIT ?3",
-                )
+            SqlBackend::Sqlite(p) => sqlx::query(SQL)
                 .bind(kind)
                 .bind(state)
+                .bind(&created)
+                .bind(&id)
                 .bind(lim)
                 .fetch_all(p)
                 .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
-                rows.iter().map(row_to_resource_sqlite).collect()
-            }
-            SqlBackend::Postgres(p) => {
-                let rows = sqlx::query(
-                    "SELECT kind, id, org_id, project_id, parent_id, name, state, payload, created_at, updated_at, deleted_at
-                     FROM resources
-                     WHERE kind = $1 AND state = $2 AND deleted_at IS NULL
-                     ORDER BY created_at ASC
-                     LIMIT $3",
-                )
+                .map_err(db_error)?
+                .iter()
+                .map(row_to_resource)
+                .collect(),
+            SqlBackend::Postgres(p) => sqlx::query(SQL)
                 .bind(kind)
                 .bind(state)
+                .bind(&created)
+                .bind(&id)
                 .bind(lim)
                 .fetch_all(p)
                 .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
-                rows.iter().map(row_to_resource_pg).collect()
-            }
+                .map_err(db_error)?
+                .iter()
+                .map(row_to_resource)
+                .collect(),
         }
     }
 
@@ -696,128 +1101,117 @@ impl ResourceStorePort for UnifiedSqlStore {
         to_state: &str,
         updated_at: DateTime<Utc>,
     ) -> DomainResult<bool> {
-        let ts = fmt_ts(updated_at);
-        let affected = match &self.backend {
-            SqlBackend::Sqlite(p) => sqlx::query(
-                "UPDATE resources SET state = ?1, updated_at = ?2
-                 WHERE kind = ?3 AND id = ?4 AND state = ?5 AND deleted_at IS NULL",
-            )
-            .bind(to_state)
-            .bind(&ts)
-            .bind(kind)
-            .bind(id)
-            .bind(from_state)
-            .execute(p)
-            .await
-            .map_err(|e| DomainError::internal(e.to_string()))?
-            .rows_affected(),
-            SqlBackend::Postgres(p) => sqlx::query(
-                "UPDATE resources SET state = $1, updated_at = $2
-                 WHERE kind = $3 AND id = $4 AND state = $5 AND deleted_at IS NULL",
-            )
-            .bind(to_state)
-            .bind(&ts)
-            .bind(kind)
-            .bind(id)
-            .bind(from_state)
-            .execute(p)
-            .await
-            .map_err(|e| DomainError::internal(e.to_string()))?
-            .rows_affected(),
+        let mut tx = WriteTx::begin(&self.backend).await?;
+        let Some(record) = tx.get_for_update(kind, id).await? else {
+            return Ok(false);
         };
-        Ok(affected == 1)
+        let updated = tx
+            .change_state(&record, from_state, to_state, updated_at)
+            .await?;
+        tx.commit().await?;
+        Ok(updated)
     }
 }
 
 #[async_trait]
 impl AgentEventStorePort for UnifiedSqlStore {
     async fn append_event(&self, event: &AgentEvent) -> DomainResult<i64> {
-        let agent_id = event.agent_id.encode();
-        let turn_id = event.turn_id.encode();
-        let kind = serde_json::to_string(&event.event_kind)
-            .unwrap_or_default()
-            .trim_matches('"')
-            .to_owned();
-        let payload =
-            serde_json::to_string(event).map_err(|e| DomainError::internal(e.to_string()))?;
-        let created = fmt_ts(event.created_at);
-
-        match &self.backend {
-            SqlBackend::Sqlite(p) => {
-                sqlx::query(
-                    "INSERT INTO agent_events (agent_id, sequence, turn_id, event_kind, payload, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                )
-                .bind(&agent_id)
-                .bind(event.sequence)
-                .bind(&turn_id)
-                .bind(&kind)
-                .bind(&payload)
-                .bind(&created)
-                .execute(p)
-                .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
-            }
-            SqlBackend::Postgres(p) => {
-                sqlx::query(
-                    "INSERT INTO agent_events (agent_id, sequence, turn_id, event_kind, payload, created_at)
-                     VALUES ($1, $2, $3, $4, $5, $6)",
-                )
-                .bind(&agent_id)
-                .bind(event.sequence)
-                .bind(&turn_id)
-                .bind(&kind)
-                .bind(&payload)
-                .bind(&created)
-                .execute(p)
-                .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
-            }
-        }
-        Ok(event.sequence)
+        let mut tx = WriteTx::begin(&self.backend).await?;
+        let sequence = tx.append_event(&mut event.clone(), false).await?;
+        tx.commit().await?;
+        Ok(sequence)
     }
 
-    async fn list_events(
+    async fn append_sequenced_event(&self, event: &mut AgentEvent) -> DomainResult<i64> {
+        let mut tx = WriteTx::begin(&self.backend).await?;
+        let sequence = tx.append_event(event, true).await?;
+        tx.commit().await?;
+        Ok(sequence)
+    }
+
+    async fn list_tree_events(
         &self,
-        agent_id: PublicId,
-        after_sequence: i64,
+        root_agent_id: PublicId,
+        after_cursor: i64,
         limit: usize,
-    ) -> DomainResult<Vec<AgentEvent>> {
-        let aid = agent_id.encode();
-        let lim = limit.clamp(1, 500) as i64;
-        let payloads: Vec<String> = match &self.backend {
+    ) -> DomainResult<Vec<(i64, AgentEvent)>> {
+        const SQL: &str = "SELECT s.tree_position, e.payload
+            FROM agent_event_stream s
+            JOIN agent_events e ON e.agent_id = s.agent_id AND e.sequence = s.sequence
+            WHERE s.root_agent_id = $1 AND s.tree_position > $2
+            ORDER BY s.tree_position LIMIT $3";
+        let root = root_agent_id.encode();
+        let limit = limit.min(500) as i64;
+        let rows: Vec<(i64, String)> = match &self.backend {
             SqlBackend::Sqlite(p) => {
-                let rows = sqlx::query(
-                    "SELECT payload FROM agent_events WHERE agent_id = ?1 AND sequence > ?2 ORDER BY sequence ASC LIMIT ?3",
-                )
-                .bind(&aid)
-                .bind(after_sequence)
-                .bind(lim)
-                .fetch_all(p)
-                .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
-                rows.into_iter().map(|r| r.get("payload")).collect()
+                sqlx::query_as(SQL)
+                    .bind(&root)
+                    .bind(after_cursor)
+                    .bind(limit)
+                    .fetch_all(p)
+                    .await
             }
             SqlBackend::Postgres(p) => {
-                let rows = sqlx::query(
-                    "SELECT payload FROM agent_events WHERE agent_id = $1 AND sequence > $2 ORDER BY sequence ASC LIMIT $3",
-                )
-                .bind(&aid)
-                .bind(after_sequence)
-                .bind(lim)
-                .fetch_all(p)
-                .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
-                rows.into_iter().map(|r| r.get("payload")).collect()
+                sqlx::query_as(SQL)
+                    .bind(&root)
+                    .bind(after_cursor)
+                    .bind(limit)
+                    .fetch_all(p)
+                    .await
             }
-        };
-        payloads
-            .into_iter()
-            .map(|s| {
-                serde_json::from_str(&s)
-                    .map_err(|e| DomainError::internal(format!("event deserialize error: {e}")))
+        }
+        .map_err(db_error)?;
+        rows.into_iter()
+            .map(|(cursor, payload)| {
+                let event = serde_json::from_str(&payload)
+                    .map_err(|e| DomainError::internal(format!("event deserialize error: {e}")))?;
+                Ok((cursor, event))
             })
             .collect()
+    }
+
+    async fn tree_cursor(
+        &self,
+        root_agent_id: PublicId,
+        agent_id: PublicId,
+        sequence: i64,
+    ) -> DomainResult<Option<i64>> {
+        const SQL: &str = "SELECT tree_position FROM agent_event_stream
+            WHERE root_agent_id = $1 AND agent_id = $2 AND sequence = $3";
+        let root = root_agent_id.encode();
+        let aid = agent_id.encode();
+        match &self.backend {
+            SqlBackend::Sqlite(p) => {
+                sqlx::query_scalar(SQL)
+                    .bind(&root)
+                    .bind(&aid)
+                    .bind(sequence)
+                    .fetch_optional(p)
+                    .await
+            }
+            SqlBackend::Postgres(p) => {
+                sqlx::query_scalar(SQL)
+                    .bind(&root)
+                    .bind(&aid)
+                    .bind(sequence)
+                    .fetch_optional(p)
+                    .await
+            }
+        }
+        .map_err(db_error)
+    }
+
+    async fn page_events(
+        &self,
+        agent: PublicId,
+        turn: Option<PublicId>,
+        window: EventWindow,
+    ) -> DomainResult<EventPage> {
+        timeline::events(&self.backend, agent, turn, window).await
+    }
+
+    async fn page_turns(&self, agent: PublicId, window: TurnWindow) -> DomainResult<TurnPage> {
+        timeline::turns(&self.backend, agent, window).await
     }
 
     async fn list_turn_events(
@@ -878,7 +1272,7 @@ impl AgentEventStorePort for UnifiedSqlStore {
                     .map_err(|e| DomainError::internal(e.to_string()))?
             }
         };
-        Ok(max_seq.unwrap_or(0) + 1)
+        cobordum_domain::events::next_agent_sequence(max_seq.unwrap_or(0))
     }
 
     async fn try_acquire_runtime_lock(
@@ -944,24 +1338,28 @@ impl AgentEventStorePort for UnifiedSqlStore {
     ) -> DomainResult<bool> {
         let aid = agent_id.encode();
         let lid = lock_id.to_string();
-        let exp = fmt_ts(Utc::now() + Duration::seconds(lease_seconds));
+        let now = Utc::now();
+        let exp = fmt_ts(now + Duration::seconds(lease_seconds));
+        let now_s = fmt_ts(now);
         let affected = match &self.backend {
             SqlBackend::Sqlite(p) => sqlx::query(
-                "UPDATE agent_runtime_locks SET lease_expires_at = ?1 WHERE agent_id = ?2 AND lock_id = ?3 AND cancel_requested_at IS NULL",
+                "UPDATE agent_runtime_locks SET lease_expires_at = ?1 WHERE agent_id = ?2 AND lock_id = ?3 AND cancel_requested_at IS NULL AND lease_expires_at >= ?4",
             )
             .bind(&exp)
             .bind(&aid)
             .bind(&lid)
+            .bind(&now_s)
             .execute(p)
             .await
             .map_err(|e| DomainError::internal(e.to_string()))?
             .rows_affected(),
             SqlBackend::Postgres(p) => sqlx::query(
-                "UPDATE agent_runtime_locks SET lease_expires_at = $1 WHERE agent_id = $2 AND lock_id = $3 AND cancel_requested_at IS NULL",
+                "UPDATE agent_runtime_locks SET lease_expires_at = $1 WHERE agent_id = $2 AND lock_id = $3 AND cancel_requested_at IS NULL AND lease_expires_at >= $4",
             )
             .bind(&exp)
             .bind(&aid)
             .bind(&lid)
+            .bind(&now_s)
             .execute(p)
             .await
             .map_err(|e| DomainError::internal(e.to_string()))?
@@ -1017,32 +1415,86 @@ impl AgentEventStorePort for UnifiedSqlStore {
         Ok(affected as usize)
     }
 
-    async fn request_cancel_runtime_lock(&self, agent_id: PublicId) -> DomainResult<()> {
+    async fn request_cancel_runtime_lock(&self, agent_id: PublicId) -> DomainResult<Option<Uuid>> {
+        self.cancel_runtime_lock(agent_id, None).await
+    }
+
+    async fn request_cancel_runtime_lock_if_turn(
+        &self,
+        agent_id: PublicId,
+        target_turn_counter: i64,
+    ) -> DomainResult<Option<Uuid>> {
+        self.cancel_runtime_lock(agent_id, Some(target_turn_counter))
+            .await
+    }
+
+    async fn runtime_lease_status(
+        &self,
+        agent_id: PublicId,
+        lock_id: Option<Uuid>,
+    ) -> DomainResult<RuntimeLeaseStatus> {
         let aid = agent_id.encode();
-        let now = fmt_ts(Utc::now());
-        match &self.backend {
+        let lid = lock_id.map(|id| id.to_string());
+        const SQL: &str = "SELECT lease_expires_at, cancel_requested_at FROM agent_runtime_locks
+            WHERE agent_id = $1 AND (lock_id = $2 OR $2 IS NULL)";
+        let row = match &self.backend {
             SqlBackend::Sqlite(p) => {
-                sqlx::query(
-                    "UPDATE agent_runtime_locks SET cancel_requested_at = ?1 WHERE agent_id = ?2",
-                )
-                .bind(&now)
-                .bind(&aid)
-                .execute(p)
-                .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
+                sqlx::query_as(SQL)
+                    .bind(&aid)
+                    .bind(&lid)
+                    .fetch_optional(p)
+                    .await
             }
             SqlBackend::Postgres(p) => {
-                sqlx::query(
-                    "UPDATE agent_runtime_locks SET cancel_requested_at = $1 WHERE agent_id = $2",
-                )
-                .bind(&now)
-                .bind(&aid)
-                .execute(p)
-                .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
+                sqlx::query_as(SQL)
+                    .bind(&aid)
+                    .bind(&lid)
+                    .fetch_optional(p)
+                    .await
             }
         }
-        Ok(())
+        .map_err(db_error)?;
+        lease_status(row)
+    }
+}
+
+fn lease_status(row: Option<(String, Option<String>)>) -> DomainResult<RuntimeLeaseStatus> {
+    let Some((expires, canceled)) = row else {
+        return Ok(RuntimeLeaseStatus::Lost);
+    };
+    if parse_dt_strict(&expires, "lease expiry")? < Utc::now() {
+        return Ok(RuntimeLeaseStatus::Lost);
+    }
+    Ok(if canceled.is_some() {
+        RuntimeLeaseStatus::CancelRequested
+    } else {
+        RuntimeLeaseStatus::Active
+    })
+}
+
+impl UnifiedSqlStore {
+    async fn cancel_runtime_lock(
+        &self,
+        agent_id: PublicId,
+        expected: Option<i64>,
+    ) -> DomainResult<Option<Uuid>> {
+        let aid = agent_id.encode();
+        let mut tx = WriteTx::begin(&self.backend).await?;
+        if let Some(expected) = expected {
+            let agent = tx.get_for_update("agent", &aid).await?;
+            if !agent.is_some_and(|row| {
+                row.payload["turn_counter"].as_i64() == Some(expected)
+                    && matches!(
+                        row.payload["activity_state"].as_str(),
+                        Some("running" | "waiting_on_interaction")
+                    )
+            }) {
+                return Ok(None);
+            }
+        }
+        let generation = tx.cancel_runtime_lock(&aid).await?;
+        tx.commit().await?;
+        Ok(generation)
     }
 }
 
@@ -1134,617 +1586,6 @@ impl BlobStorePort for UnifiedSqlStore {
 }
 
 #[async_trait]
-impl MemoryFileStorePort for UnifiedSqlStore {
-    async fn list_files(
-        &self,
-        store_id: PublicId,
-        prefix: Option<&str>,
-    ) -> DomainResult<Vec<(String, i64, String, DateTime<Utc>)>> {
-        let sid = store_id.encode();
-        let like_pat = prefix.filter(|s| !s.is_empty()).map(escape_like_prefix);
-        let rows: Vec<(String, i64, String, String)> = match &self.backend {
-            SqlBackend::Sqlite(p) => {
-                let res = if let Some(ref pat) = like_pat {
-                    sqlx::query(
-                        "SELECT path, size_bytes, digest, updated_at
-                         FROM memory_files
-                         WHERE store_id = ?1 AND path LIKE ?2 ESCAPE '\\'
-                         ORDER BY path ASC",
-                    )
-                    .bind(&sid)
-                    .bind(pat)
-                    .fetch_all(p)
-                    .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?
-                } else {
-                    sqlx::query(
-                        "SELECT path, size_bytes, digest, updated_at
-                         FROM memory_files
-                         WHERE store_id = ?1
-                         ORDER BY path ASC",
-                    )
-                    .bind(&sid)
-                    .fetch_all(p)
-                    .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?
-                };
-                res.into_iter()
-                    .map(|r| {
-                        (
-                            r.get("path"),
-                            r.get("size_bytes"),
-                            r.get("digest"),
-                            r.get("updated_at"),
-                        )
-                    })
-                    .collect()
-            }
-            SqlBackend::Postgres(p) => {
-                let res = if let Some(ref pat) = like_pat {
-                    sqlx::query(
-                        "SELECT path, size_bytes, digest, updated_at
-                         FROM memory_files
-                         WHERE store_id = $1 AND path LIKE $2 ESCAPE '\\'
-                         ORDER BY path ASC",
-                    )
-                    .bind(&sid)
-                    .bind(pat)
-                    .fetch_all(p)
-                    .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?
-                } else {
-                    sqlx::query(
-                        "SELECT path, size_bytes, digest, updated_at
-                         FROM memory_files
-                         WHERE store_id = $1
-                         ORDER BY path ASC",
-                    )
-                    .bind(&sid)
-                    .fetch_all(p)
-                    .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?
-                };
-                res.into_iter()
-                    .map(|r| {
-                        (
-                            r.get("path"),
-                            r.get("size_bytes"),
-                            r.get("digest"),
-                            r.get("updated_at"),
-                        )
-                    })
-                    .collect()
-            }
-        };
-        Ok(rows
-            .into_iter()
-            .map(|(p, sz, dg, ts)| (p, sz, dg, parse_dt(&ts)))
-            .collect())
-    }
-
-    async fn read_file(
-        &self,
-        store_id: PublicId,
-        path: &str,
-    ) -> DomainResult<Option<(Bytes, String)>> {
-        let sid = store_id.encode();
-        match &self.backend {
-            SqlBackend::Sqlite(p) => {
-                let row = sqlx::query(
-                    "SELECT content, digest FROM memory_files WHERE store_id = ?1 AND path = ?2",
-                )
-                .bind(&sid)
-                .bind(path)
-                .fetch_optional(p)
-                .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
-                Ok(row.map(|r| {
-                    let b: Vec<u8> = r.get("content");
-                    (Bytes::from(b), r.get("digest"))
-                }))
-            }
-            SqlBackend::Postgres(p) => {
-                let row = sqlx::query(
-                    "SELECT content, digest FROM memory_files WHERE store_id = $1 AND path = $2",
-                )
-                .bind(&sid)
-                .bind(path)
-                .fetch_optional(p)
-                .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
-                Ok(row.map(|r| {
-                    let b: Vec<u8> = r.get("content");
-                    (Bytes::from(b), r.get("digest"))
-                }))
-            }
-        }
-    }
-
-    async fn write_file(
-        &self,
-        store_id: PublicId,
-        path: &str,
-        content: Bytes,
-        digest: &str,
-    ) -> DomainResult<()> {
-        let sid = store_id.encode();
-        let sz = content.len() as i64;
-        let now = fmt_ts(Utc::now());
-        // Always enforce canonical content_digest so empty or mismatched digests cannot corrupt metadata.
-        let computed = content_digest(&content);
-        let effective_digest = if digest.trim().is_empty() || digest != computed {
-            computed
-        } else {
-            digest.to_owned()
-        };
-        let raw = content.to_vec();
-        match &self.backend {
-            SqlBackend::Sqlite(p) => {
-                sqlx::query(
-                    "INSERT INTO memory_files (store_id, path, content, size_bytes, digest, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT(store_id, path) DO UPDATE SET
-                        content = excluded.content,
-                        size_bytes = excluded.size_bytes,
-                        digest = excluded.digest,
-                        updated_at = excluded.updated_at",
-                )
-                .bind(&sid)
-                .bind(path)
-                .bind(&raw)
-                .bind(sz)
-                .bind(&effective_digest)
-                .bind(&now)
-                .execute(p)
-                .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
-            }
-            SqlBackend::Postgres(p) => {
-                sqlx::query(
-                    "INSERT INTO memory_files (store_id, path, content, size_bytes, digest, updated_at)
-                     VALUES ($1, $2, $3, $4, $5, $6)
-                     ON CONFLICT(store_id, path) DO UPDATE SET
-                        content = excluded.content,
-                        size_bytes = excluded.size_bytes,
-                        digest = excluded.digest,
-                        updated_at = excluded.updated_at",
-                )
-                .bind(&sid)
-                .bind(path)
-                .bind(&raw)
-                .bind(sz)
-                .bind(&effective_digest)
-                .bind(&now)
-                .execute(p)
-                .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
-            }
-        }
-        Ok(())
-    }
-
-    async fn delete_file(&self, store_id: PublicId, path: &str) -> DomainResult<bool> {
-        let sid = store_id.encode();
-        let affected = match &self.backend {
-            SqlBackend::Sqlite(p) => {
-                sqlx::query("DELETE FROM memory_files WHERE store_id = ?1 AND path = ?2")
-                    .bind(&sid)
-                    .bind(path)
-                    .execute(p)
-                    .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?
-                    .rows_affected()
-            }
-            SqlBackend::Postgres(p) => {
-                sqlx::query("DELETE FROM memory_files WHERE store_id = $1 AND path = $2")
-                    .bind(&sid)
-                    .bind(path)
-                    .execute(p)
-                    .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?
-                    .rows_affected()
-            }
-        };
-        Ok(affected > 0)
-    }
-
-    async fn purge_store(&self, store_id: PublicId) -> DomainResult<usize> {
-        let sid = store_id.encode();
-        let affected = match &self.backend {
-            SqlBackend::Sqlite(p) => sqlx::query("DELETE FROM memory_files WHERE store_id = ?1")
-                .bind(&sid)
-                .execute(p)
-                .await
-                .map_err(|e| DomainError::internal(e.to_string()))?
-                .rows_affected(),
-            SqlBackend::Postgres(p) => sqlx::query("DELETE FROM memory_files WHERE store_id = $1")
-                .bind(&sid)
-                .execute(p)
-                .await
-                .map_err(|e| DomainError::internal(e.to_string()))?
-                .rows_affected(),
-        };
-        Ok(affected as usize)
-    }
-}
-
-#[async_trait]
-impl AuditLogPort for UnifiedSqlStore {
-    async fn append(&self, input: AuditRecordInput) -> DomainResult<AuditEntry> {
-        let _guard = self.audit_append_lock.lock().await;
-
-        match &self.backend {
-            SqlBackend::Sqlite(p) => {
-                // Serialize concurrent SQLite writers across connections/processes with BEGIN IMMEDIATE.
-                let mut conn = p
-                    .acquire()
-                    .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?;
-                sqlx::query("BEGIN IMMEDIATE")
-                    .execute(&mut *conn)
-                    .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?;
-
-                let result: DomainResult<AuditEntry> = async {
-                    let tip: Option<(i64, String)> = sqlx::query(
-                        "SELECT sequence, entry_hash FROM audit_entries ORDER BY sequence DESC LIMIT 1",
-                    )
-                    .fetch_optional(&mut *conn)
-                    .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?
-                    .map(|r| (r.get("sequence"), r.get("entry_hash")));
-
-                    let (next_seq, prev_hash) = match tip {
-                        Some((s, h)) => ((s as u64) + 1, h),
-                        None => (1u64, GENESIS_AUDIT_HASH.to_owned()),
-                    };
-                    let entry = AuditEntry::chain_next(next_seq, prev_hash, input);
-                    let cat = serde_json::to_string(&entry.category)
-                        .map_err(|e| DomainError::internal(e.to_string()))?;
-                    let out = serde_json::to_string(&entry.outcome)
-                        .map_err(|e| DomainError::internal(e.to_string()))?;
-                    let det = serde_json::to_string(&entry.details)
-                        .map_err(|e| DomainError::internal(e.to_string()))?;
-                    let ts = fmt_ts(entry.occurred_at);
-                    sqlx::query(
-                        "INSERT INTO audit_entries (sequence, org_id, project_id, actor_id, category, action, resource_id, outcome, trace_id, sandbox_zone, details, occurred_at, prev_hash, entry_hash)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-                    )
-                    .bind(entry.sequence as i64)
-                    .bind(entry.org_id.map(|id| id.encode()))
-                    .bind(entry.project_id.map(|id| id.encode()))
-                    .bind(entry.actor_id.map(|id| id.encode()))
-                    .bind(&cat)
-                    .bind(&entry.action)
-                    .bind(&entry.resource_id)
-                    .bind(&out)
-                    .bind(&entry.trace_id)
-                    .bind(&entry.sandbox_zone)
-                    .bind(&det)
-                    .bind(&ts)
-                    .bind(&entry.prev_hash)
-                    .bind(&entry.entry_hash)
-                    .execute(&mut *conn)
-                    .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?;
-                    Ok(entry)
-                }
-                .await;
-
-                match result {
-                    Ok(entry) => {
-                        sqlx::query("COMMIT")
-                            .execute(&mut *conn)
-                            .await
-                            .map_err(|e| DomainError::internal(e.to_string()))?;
-                        Ok(entry)
-                    }
-                    Err(err) => {
-                        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                        Err(err)
-                    }
-                }
-            }
-            SqlBackend::Postgres(p) => {
-                // Multi-pod serialized audit chain append via transaction-scoped PG advisory lock!
-                let mut tx = p
-                    .begin()
-                    .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?;
-                sqlx::query("SELECT pg_advisory_xact_lock(739182645)")
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?;
-                let tip: Option<(i64, String)> = sqlx::query(
-                    "SELECT sequence, entry_hash FROM audit_entries ORDER BY sequence DESC LIMIT 1",
-                )
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| DomainError::internal(e.to_string()))?
-                .map(|r| (r.get("sequence"), r.get("entry_hash")));
-
-                let (next_seq, prev_hash) = match tip {
-                    Some((s, h)) => ((s as u64) + 1, h),
-                    None => (1u64, GENESIS_AUDIT_HASH.to_owned()),
-                };
-                let entry = AuditEntry::chain_next(next_seq, prev_hash, input);
-                let cat = serde_json::to_string(&entry.category).unwrap_or_default();
-                let out = serde_json::to_string(&entry.outcome).unwrap_or_default();
-                let det = serde_json::to_string(&entry.details).unwrap_or_else(|_| "{}".to_owned());
-                let ts = entry
-                    .occurred_at
-                    .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-                sqlx::query(
-                    "INSERT INTO audit_entries (sequence, org_id, project_id, actor_id, category, action, resource_id, outcome, trace_id, sandbox_zone, details, occurred_at, prev_hash, entry_hash)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
-                )
-                .bind(entry.sequence as i64)
-                .bind(entry.org_id.map(|id| id.encode()))
-                .bind(entry.project_id.map(|id| id.encode()))
-                .bind(entry.actor_id.map(|id| id.encode()))
-                .bind(&cat)
-                .bind(&entry.action)
-                .bind(&entry.resource_id)
-                .bind(&out)
-                .bind(&entry.trace_id)
-                .bind(&entry.sandbox_zone)
-                .bind(&det)
-                .bind(&ts)
-                .bind(&entry.prev_hash)
-                .bind(&entry.entry_hash)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
-                tx.commit()
-                    .await
-                    .map_err(|e| DomainError::internal(e.to_string()))?;
-                Ok(entry)
-            }
-        }
-    }
-
-    async fn list(
-        &self,
-        org_id: Option<PublicId>,
-        after_sequence: u64,
-        limit: usize,
-    ) -> DomainResult<Vec<AuditEntry>> {
-        let lim = limit.clamp(1, 5000) as i64;
-        let org_str = org_id.map(|id| id.encode());
-        let rows: Vec<AuditEntry> = match &self.backend {
-            SqlBackend::Sqlite(p) => {
-                let raw = sqlx::query(
-                    "SELECT sequence, org_id, project_id, actor_id, category, action, resource_id, outcome, trace_id, sandbox_zone, details, occurred_at, prev_hash, entry_hash
-                     FROM audit_entries
-                     WHERE sequence > ?1 AND (?2 IS NULL OR org_id = ?2)
-                     ORDER BY sequence ASC LIMIT ?3",
-                )
-                .bind(after_sequence as i64)
-                .bind(org_str.as_deref())
-                .bind(lim)
-                .fetch_all(p)
-                .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
-                raw.into_iter()
-                    .map(|r| {
-                        parse_audit_entry(
-                            r.get("sequence"),
-                            r.get("org_id"),
-                            r.get("project_id"),
-                            r.get("actor_id"),
-                            r.get("category"),
-                            r.get("action"),
-                            r.get("resource_id"),
-                            r.get("outcome"),
-                            r.get("trace_id"),
-                            r.get("sandbox_zone"),
-                            r.get("details"),
-                            r.get("occurred_at"),
-                            r.get("prev_hash"),
-                            r.get("entry_hash"),
-                        )
-                    })
-                    .collect::<DomainResult<Vec<_>>>()?
-            }
-            SqlBackend::Postgres(p) => {
-                let raw = sqlx::query(
-                    "SELECT sequence, org_id, project_id, actor_id, category, action, resource_id, outcome, trace_id, sandbox_zone, details, occurred_at, prev_hash, entry_hash
-                     FROM audit_entries
-                     WHERE sequence > $1 AND ($2::TEXT IS NULL OR org_id = $2)
-                     ORDER BY sequence ASC LIMIT $3",
-                )
-                .bind(after_sequence as i64)
-                .bind(org_str.as_deref())
-                .bind(lim)
-                .fetch_all(p)
-                .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
-                raw.into_iter()
-                    .map(|r| {
-                        parse_audit_entry(
-                            r.get("sequence"),
-                            r.get("org_id"),
-                            r.get("project_id"),
-                            r.get("actor_id"),
-                            r.get("category"),
-                            r.get("action"),
-                            r.get("resource_id"),
-                            r.get("outcome"),
-                            r.get("trace_id"),
-                            r.get("sandbox_zone"),
-                            r.get("details"),
-                            r.get("occurred_at"),
-                            r.get("prev_hash"),
-                            r.get("entry_hash"),
-                        )
-                    })
-                    .collect::<DomainResult<Vec<_>>>()?
-            }
-        };
-        Ok(rows)
-    }
-
-    async fn save_checkpoint(&self, cp: AuditCheckpoint) -> DomainResult<()> {
-        let ts = fmt_ts(cp.signed_at);
-        // Audit checkpoints are strictly append-only / immutable: reject overwriting an existing sequence!
-        let inserted = match &self.backend {
-            SqlBackend::Sqlite(p) => sqlx::query(
-                "INSERT INTO audit_checkpoints (sequence, tip_hash, signed_at, signer_key_id, hybrid_signature_b64)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(sequence) DO NOTHING",
-            )
-            .bind(cp.sequence as i64)
-            .bind(&cp.tip_hash)
-            .bind(&ts)
-            .bind(&cp.signer_key_id)
-            .bind(&cp.hybrid_signature_b64)
-            .execute(p)
-            .await
-            .map_err(|e| DomainError::internal(e.to_string()))?
-            .rows_affected(),
-            SqlBackend::Postgres(p) => sqlx::query(
-                "INSERT INTO audit_checkpoints (sequence, tip_hash, signed_at, signer_key_id, hybrid_signature_b64)
-                 VALUES ($1, $2, $3, $4, $5)
-                 ON CONFLICT(sequence) DO NOTHING",
-            )
-            .bind(cp.sequence as i64)
-            .bind(&cp.tip_hash)
-            .bind(&ts)
-            .bind(&cp.signer_key_id)
-            .bind(&cp.hybrid_signature_b64)
-            .execute(p)
-            .await
-            .map_err(|e| DomainError::internal(e.to_string()))?
-            .rows_affected(),
-        };
-        if inserted == 0 {
-            return Err(DomainError::conflict(format!(
-                "audit checkpoint at sequence {} already exists and is immutable",
-                cp.sequence
-            )));
-        }
-        Ok(())
-    }
-
-    async fn latest_checkpoint(&self) -> DomainResult<Option<AuditCheckpoint>> {
-        match &self.backend {
-            SqlBackend::Sqlite(p) => {
-                let row = sqlx::query(
-                    "SELECT sequence, tip_hash, signed_at, signer_key_id, hybrid_signature_b64
-                     FROM audit_checkpoints ORDER BY sequence DESC LIMIT 1",
-                )
-                .fetch_optional(p)
-                .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
-                Ok(row.map(|r| {
-                    let seq: i64 = r.get("sequence");
-                    let ts: String = r.get("signed_at");
-                    AuditCheckpoint {
-                        sequence: seq as u64,
-                        tip_hash: r.get("tip_hash"),
-                        signed_at: parse_dt(&ts),
-                        signer_key_id: r.get("signer_key_id"),
-                        hybrid_signature_b64: r.get("hybrid_signature_b64"),
-                    }
-                }))
-            }
-            SqlBackend::Postgres(p) => {
-                let row = sqlx::query(
-                    "SELECT sequence, tip_hash, signed_at, signer_key_id, hybrid_signature_b64
-                     FROM audit_checkpoints ORDER BY sequence DESC LIMIT 1",
-                )
-                .fetch_optional(p)
-                .await
-                .map_err(|e| DomainError::internal(e.to_string()))?;
-                Ok(row.map(|r| {
-                    let seq: i64 = r.get("sequence");
-                    let ts: String = r.get("signed_at");
-                    AuditCheckpoint {
-                        sequence: seq as u64,
-                        tip_hash: r.get("tip_hash"),
-                        signed_at: parse_dt(&ts),
-                        signer_key_id: r.get("signer_key_id"),
-                        hybrid_signature_b64: r.get("hybrid_signature_b64"),
-                    }
-                }))
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn parse_audit_entry(
-    seq: i64,
-    org_id: Option<String>,
-    project_id: Option<String>,
-    actor_id: Option<String>,
-    category_str: String,
-    action: String,
-    resource_id: Option<String>,
-    outcome_str: String,
-    trace_id: Option<String>,
-    sandbox_zone: Option<String>,
-    details_str: String,
-    occurred_at_str: String,
-    prev_hash: String,
-    entry_hash: String,
-) -> DomainResult<AuditEntry> {
-    if seq < 0 {
-        return Err(DomainError::internal(format!(
-            "corrupt audit_entries sequence {seq}"
-        )));
-    }
-    let category: AuditCategory = serde_json::from_str(&category_str).map_err(|e| {
-        DomainError::internal(format!("corrupt audit_entries category at seq {seq}: {e}"))
-    })?;
-    let outcome: AuditOutcome = serde_json::from_str(&outcome_str).map_err(|e| {
-        DomainError::internal(format!("corrupt audit_entries outcome at seq {seq}: {e}"))
-    })?;
-    let details: serde_json::Value = serde_json::from_str(&details_str).map_err(|e| {
-        DomainError::internal(format!(
-            "corrupt audit_entries details JSON at seq {seq}: {e}"
-        ))
-    })?;
-    let parsed_org_id = match org_id {
-        Some(s) => Some(PublicId::parse_any(&s).map_err(|e| {
-            DomainError::internal(format!("corrupt audit_entries org_id at seq {seq}: {e}"))
-        })?),
-        None => None,
-    };
-    let parsed_project_id = match project_id {
-        Some(s) => Some(PublicId::parse_any(&s).map_err(|e| {
-            DomainError::internal(format!(
-                "corrupt audit_entries project_id at seq {seq}: {e}"
-            ))
-        })?),
-        None => None,
-    };
-    let parsed_actor_id = match actor_id {
-        Some(s) => Some(PublicId::parse_any(&s).map_err(|e| {
-            DomainError::internal(format!("corrupt audit_entries actor_id at seq {seq}: {e}"))
-        })?),
-        None => None,
-    };
-    let occurred_at = parse_dt_strict(&occurred_at_str, "audit_entries.occurred_at")?;
-    Ok(AuditEntry {
-        sequence: seq as u64,
-        org_id: parsed_org_id,
-        project_id: parsed_project_id,
-        actor_id: parsed_actor_id,
-        category,
-        action,
-        resource_id,
-        outcome,
-        trace_id,
-        sandbox_zone,
-        details,
-        occurred_at,
-        prev_hash,
-        entry_hash,
-    })
-}
-
-#[async_trait]
 impl ClusterHealthPort for UnifiedSqlStore {
     async fn ping(&self) -> DomainResult<()> {
         match &self.backend {
@@ -1810,12 +1651,16 @@ impl ClusterHealthPort for UnifiedSqlStore {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use super::audit::parse_audit_entry;
     use super::*;
-    use cobordum_domain::audit::verify_audit_chain;
+    use cobordum_domain::audit::{
+        AuditCategory, AuditCheckpoint, AuditOutcome, AuditRecordInput, verify_audit_chain,
+    };
     use cobordum_domain::public_id::IdKind;
+    use cobordum_ports::storage::AuditLogPort;
 
     #[tokio::test]
-    async fn sqlite_storage_blobs_memory_and_audit_chain() {
+    async fn sqlite_storage_blobs_and_audit_chain() {
         let store = UnifiedSqlStore::connect("sqlite::memory:").await.unwrap();
         store.ping().await.unwrap();
 
@@ -1827,23 +1672,6 @@ mod tests {
         let (data, dg2) = store.get_blob("art_1").await.unwrap().unwrap();
         assert_eq!(data.as_ref(), b"hello world");
         assert_eq!(dg, dg2);
-
-        // Virtual memory files (verifying digest recomputation + SQL LIKE prefix escape)
-        let ms = PublicId::new(IdKind::MemoryStore);
-        store
-            .write_file(ms, "notes/todo.md", Bytes::from_static(b"- ship"), "")
-            .await
-            .unwrap();
-        store
-            .write_file(ms, "notes_other/x.md", Bytes::from_static(b"x"), "wrong")
-            .await
-            .unwrap();
-        let files = store.list_files(ms, Some("notes/")).await.unwrap();
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].2, content_digest(b"- ship"));
-        let escaped = store.list_files(ms, Some("notes_")).await.unwrap();
-        assert_eq!(escaped.len(), 1);
-        assert_eq!(escaped[0].0, "notes_other/x.md");
 
         // Tamper-evident audit chain + immutable checkpoints
         for i in 0..3 {

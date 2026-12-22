@@ -47,6 +47,10 @@ cobordum run examples/agent-assistant.yaml \
   --ephemeral
 ```
 
+In a new workspace, `local-ollama` and `ollama` both select the built-in Ollama endpoint. After registering either name, use the exact provider name and capitalization. Deleting that registration keeps the aliases reserved. Register the provider again to use it.
+
+Once a provider has a configured model, each project needs a grant for the model it uses. With MCP, pass grant overrides inside `settings` on `grant_models_add`. Use `grant_models_edit` to change them. A provider retry stops if the agent configuration or model policy changed during the wait. Send the next message after reviewing the change.
+
 ---
 
 ## 1. AgentConfig YAML v1 Schema
@@ -73,7 +77,7 @@ machine_sources:
     env_overlay:
       RUST_BACKTRACE: "1"
     secret_env_overlay:
-      NPM_TOKEN: npm-token      # Org/project secret name (not sec_... ID); COBORDUM_* keys are forbidden
+      NPM_TOKEN: npm-token      # Generic secret name. Process output will be withheld.
     max_machines: 2
     initial_num_machines: 1
     delete_after_idle_minutes: 30
@@ -119,10 +123,8 @@ mcp:
   linear:
     url: https://mcp.linear.app/mcp
     auth:
-      type: bearer              # bearer | oauth | sigv4
+      type: bearer              # bearer | oauth
       secret_id: sec_01j...
-      # service: execute-api    # optional, for sigv4
-      # region: us-east-1       # optional, for sigv4
     default_enabled: true
     deferred: true
     code_mode: false
@@ -168,9 +170,11 @@ interaction_handlers: {}
 
 - **`version`**: Optional; if provided, must be `"v1"`.
 - **`instruction`** and **`model`** (`provider_config` + `name`): Required and non-empty.
-- **`machine_sources`**: Each entry must specify **exactly one** of `machine_name` (BYO daemon machine) OR `machine_pool_name` (ephemeral sandbox pool). Pool sizing fields (`max_machines`, `initial_num_machines`, `delete_after_idle_minutes`, `machine_cpu`, `machine_memory_mb`) are **forbidden** on `machine_name` sources. On pool sources, `initial_num_machines` cannot exceed `max_machines`. Environment variable keys in `env_overlay` and `secret_env_overlay` cannot use the reserved `COBORDUM_` prefix.
+- Each **`machine_sources`** entry selects one unique BYO `machine_name` or `machine_pool_name`. Only pool sources accept sizing and idle settings. `max_machines` and `initial_num_machines` default to one. A zero maximum also disables initial allocation. The initial count cannot exceed the maximum. See [pool launch and cleanup](./multi-installation.md#attaching-machines--pools-in-agent-yaml-machine_sources).
+- **`env_overlay`** supplies plain variables. Pool providers also receive them at startup. **`secret_env_overlay`** names project-accessible generic secrets for daemon processes. The control plane withholds stdout and stderr when these processes use a secret. A null entry removes an inherited variable from the corresponding map. Keep each name in only one effective map. The daemon reserves `PATH`, `COBORDUM_*` and process-loader variables.
 - **`tools`**: Keys starting with `mcp__` are rejected here (configure MCP servers under `mcp:`). Custom tools (`type: custom`) require non-empty `description` and `input_schema`, and cannot use reserved names (`tool_search`, `call_deferred_tool`, or `int__*`). `tool_search` cannot be deferred and only supports `always_allow` permission.
 - **`subagents`**: `type` must be `"self"` or `"profile"`. `type: profile` requires a non-empty `profile` field. `max_subagents` cannot be set when `subagents` is empty. `max_depth` must be in `1..=8` (defaults to `1`).
+- `archive_after_idle_minutes` on a subagent applies only to a quiet subtree. Maintenance defers archival while a member is recently active, running, awaiting input, holding a live lease or process, or has queued or scheduled work. An enabled cron targeting a member also keeps the subtree active. Explicit archive still cancels work.
 
 > **Important — What does NOT belong in Agent YAML:**
 > `budgets`, `cron-triggers`, `event-webhooks`, `otel-exporters`, and `integrations` are **HTTP API resources**, and default guardrails are enforced by the platform runtime (see [System Architecture](./design/architecture.md)). Placing any of those keys in an Agent YAML file fails validation because unknown top-level keys are strictly rejected.
@@ -185,12 +189,14 @@ Cobordum ships 33 static built-in tools (queryable live at `GET /api/v1/tool-cat
 
 | Tool | Implicit? | Code Mode? | Capability | Description |
 |---|---|---|---|---|
-| `run_command` | Yes | No | `shell_exec` | Execute a shell command (`default`, `sh`, `bash`, `zsh`, `pwsh`, `powershell`, `cmd`; `pipe` or `pty`) on an attached machine. |
-| `write_process` | Yes | No | `process_control` | Write input data to a running PTY process. |
-| `read_process` | Yes | No | `process_control` | Read output bytes from a running or exited process. |
-| `watch_process` | Yes | No | `process_control` | Watch process output matching a regex pattern. |
-| `stop_process` | Yes | No | `process_control` | Interrupt (`interrupt`) or terminate (`terminate`) a running process. |
+| `run_command` | Yes | No | `shell_exec` | Run a command with pipe I/O. Specify `machine_id` for multiple online targets or dual sandbox grants. |
+| `write_process` | Yes | No | `process_control` | Write UTF-8 data to the standard input of a running daemon process. |
+| `read_process` | Yes | No | `process_control` | Read buffered output from a UTF-8 byte offset and return the next offset. |
+| `watch_process` | Yes | No | `process_control` | Wait for output or a matching regex, completion or a timeout. |
+| `stop_process` | Yes | No | `process_control` | Request `interrupt` (Unix) or `terminate`. Check the process state for the final outcome. |
 | `list_processes` | Yes | No | `process_control` | List processes started by this agent. |
+
+A configured target always requires its daemon. Host execution is available only for untargeted commands without machine sources and with local execution explicitly enabled. See [command dispatch and outcomes](./design/architecture.md#command-execution-and-process-outcomes).
 
 ### Machine Lifecycle (4)
 
@@ -209,8 +215,8 @@ Cobordum ships 33 static built-in tools (queryable live at `GET /api/v1/tool-cat
 | `storage_read` | Yes | Yes | `memory_read` | Read lines or character ranges from `/memory` or `/artifacts`. |
 | `storage_write` | Yes | No | `memory_write` | Write or append a file in a writable `/memory` store (`content` must be supplied; `script` edits are not supported). |
 | `storage_search` | Yes | Yes | `memory_read` | Search `/memory` or `/artifacts` using regex patterns. |
-| `storage_upload` | Yes | No | `file_transfer` | Upload a file from a machine into `/artifacts` or `/memory`. |
-| `storage_download` | Yes | No | `file_transfer` | Download a file from `/artifacts` or `/memory` onto a machine. |
+| `storage_upload` | Yes | No | `file_transfer` | Unavailable. The daemon has no machine file-upload action. |
+| `storage_download` | Yes | No | `file_transfer` | Unavailable. The daemon has no machine file-download action. |
 | `skill` | Yes | No | `memory_read` | Load a skill's `SKILL.md` instructions and sync supporting files. |
 
 ### Multi-Agent Subagents & Peers (5)
@@ -235,11 +241,17 @@ Cobordum ships 33 static built-in tools (queryable live at `GET /api/v1/tool-cat
 | `get_current_time` | No | No | `time_read` | Return current UTC timestamp, Unix seconds, and weekday. |
 | `list_scheduled_messages` | No | No | `schedule_manage` | List this agent's self-scheduled messages and cron schedules. |
 | `create_scheduled_message` | No | No | `schedule_manage` | Schedule a one-time (`timestamp`/`delay_seconds`) or recurring (`cron` + `timezone`) message for this agent. |
-| `delete_scheduled_message` | No | No | `schedule_manage` | Delete a scheduled message or cron schedule by ID. |
+| `delete_scheduled_message` | No | No | `schedule_manage` | Cancel a pending reminder or recurring schedule this agent created. |
 | `list_interaction_handlers` | No | No | `human_interaction` | List eligible human interaction routing handlers. |
 | `set_interaction_handler` | No | No | `human_interaction` | Set the active human interaction routing handler. |
 
 ---
+
+### Reminder ownership and timing
+
+Use exactly one of `timestamp` (RFC 3339), `delay_seconds` or `cron`. One-time reminders must be in the future and within 365 days. The optional IANA `timezone` applies only to cron expressions and defaults to UTC. The agent can hold up to 32 recurring reminders. Its one-time reminders share the 25 scheduled input slots.
+
+The listing and deletion tools use server-recorded ownership. Operator-created work, schedules from earlier versions without an ownership marker, and messages already released to the queue are managed through the project API. A recurring reminder preserves the trust level of its creator through subsequent edits and firings.
 
 ## 3. The 9 Implicit Tool Injection Rules
 
@@ -271,8 +283,8 @@ Every tool entry (built-in, custom, or MCP) supports one of 3 permission modes, 
 
 | Mode | Behavior |
 |---|---|
-| `always_allow` | Tool call transitions immediately to `ready` and executes without human approval. |
-| `always_ask` | Tool call pauses in `awaiting_permission` and opens an `AgentInteraction` (`kind: permission`). |
+| `always_allow` | The permission setting itself requires no approval. Guardrails and untrusted input can still require approval or block the call. |
+| `always_ask` | An otherwise eligible call needs approval before execution. The `ask_question` tool opens its own question form. |
 | `always_deny` | Tool call is immediately rejected (`completed` with `denied` outcome). |
 
 `permission.parameters` must be an empty JSON object `{}` (omitting it defaults to `{}`).
@@ -306,7 +318,9 @@ curl -sS -X POST \
   -d '{"answers":[{"option_indices":[1],"text":"Do not run migrations during freeze window."}]}' | jq .
 ```
 
-The same resolution endpoint answers structured `ask_question` interactions (one `InteractionAnswer` per question in positional order).
+The same resolution endpoint answers structured `ask_question` interactions (one `InteractionAnswer` per question in positional order). For a blueprint gate with `destination.open_factory_run_id`, use [Open Factory resume](./open-factory-spec.md) instead.
+
+The project lists contain open interactions and unfinished calls across active agents. Use the agent lists to inspect history, with `include_subagents=true` to include descendants at every depth. Read the rows in `data` and pass `next_cursor` back as `cursor` with the same filters until it is null.
 
 ---
 
@@ -314,7 +328,7 @@ The same resolution endpoint answers structured `ask_question` interactions (one
 
 ### Custom Tools
 
-When an agent calls an `always_allow` `type: custom` tool, the turn pauses (`paused_on_custom_tool`) with the tool call in **`ready`** state (note: only `ask_question` pauses in `waiting` state) until your application submits the result:
+A custom call becomes **`ready`** only after all required approvals. An `always_ask` custom tool needs approval. An untrusted context also requires approval for a custom tool in either sandbox mode, even with `always_allow`. An `always_deny` call never becomes ready. Once the call is ready, the turn stays paused until your application submits the result or the call times out.
 
 ```sh
 curl -sS -X POST \
@@ -329,7 +343,9 @@ curl -sS -X POST \
   }' | jq .
 ```
 
-Valid `outcome` values are `succeeded`, `failed`, `denied`, and `canceled`.
+Use `GET …/tool-calls?type=custom&state=ready` to poll the project queue. Add one `names` parameter per tool to restrict the queue. Route each result to the returned `agent_id` and tool call `id`. **If `input_redacted` is true, do not execute the changed arguments.** Report a failed result so the agent can request safe input.
+
+Submit `succeeded` or `failed` with up to 1 MiB of text and structured data combined. The runtime can also record `denied` and `canceled`. Media submissions return HTTP 415. A successful submission returns HTTP 201 with `tool_call` and the committed `tool_result`. A repeat submission returns HTTP 409 with `tool_call_already_completed`.
 
 ### Deferred Tools & `tool_search`
 
@@ -337,15 +353,29 @@ Mark large toolsets or MCP servers with `deferred: true` to keep the initial mod
 
 ### MCP Servers
 
-Attach remote Streamable HTTP MCP servers under `mcp:`. Authentication accepts `bearer`, `oauth` (via `POST /api/v1/orgs/{orgID}/secrets/mcp-oauth`), or `sigv4` (with `service` and `region`), always referencing an encrypted `secret_id`. Note: for `auth.type: sigv4`, the schema fields (`service`, `region`) are validated and stored, while runtime currently sends Bearer/raw token headers without native AWS SigV4 request signing. You can preview tools exposed by an MCP server before saving a config:
+Configure Streamable HTTP servers under `mcp`. A server key starts with a letter, may contain letters, digits and hyphens, and has a 32-character limit. Per-tool override names can also contain underscores and have a 64-character limit. For example, `mcp__linear__get_issue` selects `get_issue` on `linear`. The default permission is `always_ask`.
+
+Leave out `auth` for public endpoints. For `bearer`, use a generic secret containing the token in `value`. For `oauth`, use an `oauth_token_set` secret with a valid `access_token`. If the token declares `mcp_url` or `resource`, each must match the endpoint. The client rejects unsupported authentication modes, including SigV4, before sending credentials.
+
+Use a project-owned secret or an organization secret explicitly granted to the project. Existing configurations may use an unambiguous secret name. Prefer a secret ID to keep the reference stable across renames. To obtain an OAuth token for a project, start the public-client PKCE flow with `POST /api/v1/orgs/{orgID}/secrets/mcp-oauth` and provide `owner: {"kind":"project","project_id":"proj_..."}`, `mcp_url` and `name`. Open the returned `authorization_url` as the initiating user. Omitting `owner` creates a private user secret. A callback can exchange its code once. If an exchange fails or the token expires, start a new flow. Automatic refresh is unavailable.
+
+Preview an inventory before saving a configuration. Using a stored credential requires project management permission.
 
 ```sh
 curl -sS -X POST \
   "$COBORDUM_URL/api/v1/orgs/$COBORDUM_ORG/projects/$COBORDUM_PROJECT/mcp-servers/tools" \
   -H "Authorization: Bearer $COBORDUM_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"url": "https://mcp.example.com/mcp", "auth_secret_id": "sec_01j..."}' | jq .
+  -d '{"url":"https://mcp.example.com/mcp","auth":{"type":"bearer","secret_id":"sec_..."}}' | jq .
 ```
+
+Discovery and tool calls each share a 30-second deadline and a 5 MiB response budget across protocol fallback and pagination. Discovery rejects repeated cursors, duplicate tools and incomplete listings after 50 pages. The client checks JSON-RPC response IDs and accepts a matching SSE reply without waiting for the server to close the stream. Canceling a turn stops waiting for local requests. A server may already have applied a submitted operation.
+
+### Web access
+
+`web_fetch` accepts `markdown` or `text`, defaults to 30 seconds, and accepts a timeout of 1–120 seconds. Up to five redirects share that deadline. The client checks the installation's network rules and the agent's allowed and blocked domains before each request. Responses are limited to 5 MiB and extracted content to 100,000 characters.
+
+`web_search` requires `EXA_API_KEY` with the bundled adapter. It accepts 1–20 results and optional recency windows of `day`, `week`, `month` or `year`. The runtime filters result URLs against the same domain rules before adding hits to model history. This filter does not restrict queries sent to the configured search service.
 
 ---
 
@@ -384,7 +414,37 @@ curl -sS "$COBORDUM_URL/api/v1/orgs/$COBORDUM_ORG/projects/$COBORDUM_PROJECT/mem
 
 ### Skills (`SKILL.md`)
 
-Create reusable instruction packages with YAML frontmatter via `POST /api/v1/orgs/{orgID}/skills` (`skill_md`, `owner_kind`: `org|project|user`, optional `owner_project_id`), optionally grant org skills to projects (`POST /api/v1/orgs/{orgID}/skills/{skillID}/grants`), and list them under `skills:` in your Agent YAML.
+A package contains a UTF-8 `SKILL.md` with YAML frontmatter and optional supporting files. Put the files at the archive root or inside a single top-level directory. The frontmatter `name` identifies the skill for its owner. Uploading the same name again for that owner adds a revision.
+
+```markdown
+---
+name: build-helper
+description: Guide a release build.
+---
+Check the build output using scripts/check.sh.
+```
+
+With `SKILL.md` and `scripts/` in a local `build-helper/` directory, create an organization skill and then edit its instructions.
+
+```sh
+SKILLS="$COBORDUM_URL/api/v1/orgs/$COBORDUM_ORG/skills"
+tar -czf build-helper.tar.gz -C build-helper SKILL.md scripts
+SKILL_ID=$(curl -fsS "$SKILLS" \
+  -H "Authorization: Bearer $COBORDUM_TOKEN" \
+  -F 'owner={"kind":"org"};type=application/json' \
+  -F 'archive=@build-helper.tar.gz;type=application/gzip' | jq -r '.id')
+
+# After editing SKILL.md, keep every other file in the latest revision.
+curl -fsS "$SKILLS/$SKILL_ID" \
+  -H "Authorization: Bearer $COBORDUM_TOKEN" \
+  -F 'skill_md=<build-helper/SKILL.md' | jq '{revision, revision_id, files}'
+```
+
+Send exactly one of `skill_md` or `archive` when updating by ID. An archive replaces the entire package. Updates must keep the original name and owner. To create a project skill, use `{"kind":"project","project_id":"..."}` as the owner. For a personal skill, use `{"kind":"user"}`. Earlier JSON clients can send `skill_md` and, on creation, `owner_kind` and `owner_project_id`.
+
+The compressed archive limit is 25 MiB. A package may contain up to 1,000 regular files and directories, with up to 100 MiB of file contents in total and 256 KiB for `SKILL.md`. Use unique relative UTF-8 paths of at most 4,096 bytes. A single-skill GET returns `skill_md` and each file’s relative path and byte length.
+
+Grant organization skills to projects with `POST /api/v1/orgs/{orgID}/skills/{skillID}/grants`. Reference an available skill by name under `skills:` in your agent YAML.
 
 ---
 
@@ -474,7 +534,7 @@ curl -N -H "Authorization: Bearer $COBORDUM_TOKEN" \
   "$COBORDUM_URL/api/v1/orgs/$COBORDUM_ORG/projects/$COBORDUM_PROJECT/agents/$AGENT_ID/events/stream?stream_deltas=true&after_sequence=0"
 ```
 
-- **Replay & resume**: Pass `?after_sequence=<seq>` or the standard `Last-Event-ID: <seq>` header. Cobordum subscribes to the live event bus *before* reading durable replay pages so zero events are dropped across the boundary.
+- **Replay and resume** with `?after_sequence=<id>` or the `Last-Event-ID: <id>` header. Save the last durable SSE `id` for each stream. A root stream numbers all events from the root and its descendants together. A direct subagent stream uses its own sequence. A durable event's JSON `sequence` is local to the agent that emitted it.
 - **Named SSE event frames (7 total)**: `agent_input`, `model_output`, `tool_result`, `context_checkpoint`, `tool_call_update`, `model_output_delta` (when `stream_deltas=true`), and `error`, plus `:heartbeat` keep-alives every 10 seconds.
 
 ---

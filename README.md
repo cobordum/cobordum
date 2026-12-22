@@ -14,18 +14,24 @@ Download prebuilt binaries (`cobordum` + `cobordum-daemon` for Linux, macOS, and
 
 ```sh
 docker pull ghcr.io/cobordum/cobordum:latest   # latest stable release
-docker pull ghcr.io/cobordum/cobordum:edge     # latest verified main build
+docker pull ghcr.io/cobordum/cobordum:edge     # rolling build from main
 ```
 
-Or build from source (requires Rust 1.88+):
+To build from source, run these commands from the repository root with Rust 1.94+.
 
 ```sh
-cargo build --release --bin cobordum --bin cobordum-daemon
+cargo build --locked --release --bin cobordum --bin cobordum-daemon
+export PATH="$PWD/target/release:$PATH"
 ```
 
 ### 2. Validate & Run Your First Agent
 
+The examples use a local `cobordum` binary on your `PATH` and the [examples directory](examples/) from this repository. Run them from the repository root.
+
 ```sh
+# Select local execution if this shell previously targeted a server
+unset COBORDUM_URL
+
 # Validate an agent manifest offline
 cobordum validate examples/agent-assistant.yaml
 
@@ -34,11 +40,15 @@ cobordum validate examples/agent-assistant.yaml
 cobordum run examples/agent-assistant.yaml \
   -m "What is the current UTC date and weekday?" \
   --ephemeral
+```
 
-# Or run against OpenAI (swap model.name to an OpenAI model first)
-export OPENAI_API_KEY="sk-..."
-sed 's/inkling-2-mini:latest/gpt-4o-mini/' examples/agent-assistant.yaml > /tmp/agent-openai.yaml
-cobordum run /tmp/agent-openai.yaml \
+Alternatively, to call OpenAI from the embedded CLI, export `OPENAI_API_KEY` and use a temporary copy with an OpenAI model.
+
+```sh
+unset COBORDUM_URL
+agent_file="$(mktemp -d)/agent-openai.yaml"
+sed 's/inkling-2-mini:latest/gpt-4o-mini/' examples/agent-assistant.yaml > "$agent_file"
+cobordum run "$agent_file" \
   -m "Summarize our release checklist." \
   --provider-url https://api.openai.com/v1 \
   --api-format openai-chat-completions \
@@ -141,11 +151,13 @@ cobordum eval run examples/agent-factory-worker.yaml \
   --ephemeral
 
 # Or validate and run a portable Open Factory Spec (OFS v0.2.0) directory
-cobordum factory validate examples/open-factory --import shared=examples/open-factory-shared
-cobordum factory run examples/open-factory \
+cobordum factory validate examples/open-factory
+cobordum factory run examples/open-factory --stage spec \
   -m "Add a GET /healthz endpoint with a unit test." \
   --gate-answer "spec:plan_approval=approved" --run-scorers --ephemeral
 ```
+
+To [pause for review](docs/open-factory-spec.md#quickstart), keep `--stage spec` and omit `--gate-answer` and `--ephemeral`. The default triage route can skip the specification stage. If the terminal closed, recover the run ID with `cobordum factory list --status paused_on_gate`. Use `cobordum factory status <RUN_ID>` and [resume the saved gate](docs/open-factory-spec.md#resuming-a-human-gate) in the same database or remote project. Running `factory run` again starts separate work. For a tool pause, [finish the worker interaction and resume the saved stage](docs/open-factory-spec.md#resuming-a-worker-after-a-tool-pause).
 
 → Read **[Building Software Factories](docs/software-factories.md)**, **[Open Factory Spec (OFS v0.2.0)](docs/open-factory-spec.md)**, and **[Evals & Self-Recursive Learning](docs/evals-and-learning.md)**.
 
@@ -153,7 +165,9 @@ cobordum factory run examples/open-factory \
 
 ## Production Deployment
 
-Deploy to Kubernetes using the built-in manifests (PostgreSQL is the only stateful dependency):
+For a fresh Kubernetes deployment, choose one of the built-in overlays. PostgreSQL is the only stateful dependency.
+
+**Upgrading an existing database?** Stop all old writers and run `cobordum migrate` with the new binary before starting the new services. A single Kustomize apply does not order the migration Job ahead of the Deployments. See [database upgrades](docs/multi-installation.md#upgrading-an-existing-database) and [event replay](docs/design/architecture.md#sse-replay-cratescobordum-httpsrcssers).
 
 ```sh
 kubectl apply -k deploy/k8s/overlays/local-kind   # local kind / minikube / k3d

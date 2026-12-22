@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 const BASE32_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
-/// All 48 canonical Cobordum public ID kinds and their exact wire prefixes.
+/// All canonical Cobordum public ID kinds and their exact wire prefixes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum IdKind {
     Organization,
@@ -56,10 +56,11 @@ pub enum IdKind {
     OrgApiKey,
     McpOauthFlow,
     IntegrationOauthFlow,
+    OpenFactoryRun,
 }
 
 impl IdKind {
-    pub const ALL: [IdKind; 48] = [
+    pub const ALL: [IdKind; 49] = [
         Self::Organization,
         Self::Installation,
         Self::User,
@@ -108,6 +109,7 @@ impl IdKind {
         Self::OrgApiKey,
         Self::McpOauthFlow,
         Self::IntegrationOauthFlow,
+        Self::OpenFactoryRun,
     ];
 
     pub const fn prefix(self) -> &'static str {
@@ -160,6 +162,7 @@ impl IdKind {
             Self::OrgApiKey => "oak",
             Self::McpOauthFlow => "moaf",
             Self::IntegrationOauthFlow => "ioaf",
+            Self::OpenFactoryRun => "frun",
         }
     }
 
@@ -336,9 +339,9 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn all_48_prefixes_are_unique() {
+    fn all_prefixes_are_unique() {
         let prefixes: HashSet<&str> = IdKind::ALL.iter().map(|k| k.prefix()).collect();
-        assert_eq!(prefixes.len(), 48);
+        assert_eq!(prefixes.len(), IdKind::ALL.len());
     }
 
     #[test]
@@ -355,7 +358,7 @@ mod tests {
 
     proptest! {
         #[test]
-        fn prop_roundtrip_all_kinds(bytes in any::<[u8; 16]>(), kind_idx in 0usize..48) {
+        fn prop_roundtrip_all_kinds(bytes in any::<[u8; 16]>(), kind_idx in 0usize..IdKind::ALL.len()) {
             let uuid = Uuid::from_bytes(bytes);
             let kind = IdKind::ALL[kind_idx];
             if uuid.is_nil() {

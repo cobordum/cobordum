@@ -6,13 +6,21 @@ use cron::Schedule;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
+mod reminders;
+pub use reminders::{MAX_SELF_DELAY_SECONDS, Reminder};
+
 pub const MAX_TEMPLATE_BYTES: usize = 64 * 1024;
 
+fn queued() -> String {
+    "queued".into()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CronTriggerTarget {
     Agent {
         agent_id: PublicId,
+        #[serde(default = "queued")]
         delivery_mode: String, // queued | steering
     },
     Profile {
@@ -46,48 +54,32 @@ pub struct CronTrigger {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Validates a 5-field cron expression + IANA timezone (rejects `TZ=`/`CRON_TZ=`/`Local`).
-pub fn validate_cron_schedule(expr: &str, timezone: &str) -> DomainResult<(Schedule, Tz)> {
-    let trimmed = expr.trim();
-    if trimmed.starts_with("TZ=") || trimmed.starts_with("CRON_TZ=") {
-        return Err(DomainError::validation(
-            "cron expression must not include TZ= or CRON_TZ= prefix; use the timezone field",
-        ));
+impl CronTrigger {
+    /// Apply to a private copy and commit it together with the actual work.
+    /// A manual admission never consumes a pending scheduled occurrence.
+    pub fn record_firing(
+        &mut self,
+        now: DateTime<Utc>,
+        scheduled_for: Option<DateTime<Utc>>,
+    ) -> DomainResult<()> {
+        if let Some(due) = scheduled_for {
+            if !self.enabled || self.next_fire_at != Some(due) || due > now {
+                return Err(DomainError::conflict("schedule changed or is not yet due"));
+            }
+            // Coalesce missed times. Anchor the message to the oldest, then
+            // plan the next occurrence strictly after the scheduler's clock.
+            self.next_fire_at = calendar::following(&self.schedule, &self.timezone, now)?;
+            self.enabled = self.next_fire_at.is_some();
+        }
+        self.last_fired_at = Some(now);
+        self.failure_report = None;
+        self.updated_at = now.max(self.updated_at);
+        Ok(())
     }
-    let fields: Vec<&str> = trimmed.split_whitespace().collect();
-    if fields.len() != 5 {
-        return Err(DomainError::validation(
-            "cron schedule must be a standard 5-field expression (minute hour dom month dow)",
-        ));
-    }
-    if timezone.is_empty() || timezone.eq_ignore_ascii_case("Local") {
-        return Err(DomainError::validation(
-            "timezone must be a valid IANA timezone name (not empty or Local)",
-        ));
-    }
-    let tz: Tz = timezone
-        .parse()
-        .map_err(|_| DomainError::validation(format!("invalid IANA timezone '{timezone}'")))?;
-    // `cron` crate expects 6 or 7 fields (sec min hour dom month dow [year]); prepend "0 "
-    let six_field = format!("0 {trimmed}");
-    let schedule = Schedule::from_str(&six_field)
-        .map_err(|e| DomainError::validation(format!("invalid 5-field cron schedule: {e}")))?;
-    Ok((schedule, tz))
 }
 
-pub fn next_fire_utc(
-    expr: &str,
-    timezone: &str,
-    after: DateTime<Utc>,
-) -> DomainResult<DateTime<Utc>> {
-    let (schedule, tz) = validate_cron_schedule(expr, timezone)?;
-    let local_after = after.with_timezone(&tz);
-    let next = schedule
-        .after(&local_after)
-        .next()
-        .ok_or_else(|| DomainError::validation("cron schedule never fires"))?;
-    Ok(next.with_timezone(&Utc))
-}
+mod calendar;
+pub use calendar::{next_fire_utc, validate_cron_schedule};
 
 /// Safe sandboxed cron message template renderer supporting Cobordum's trigger variables:
 /// `{{.trigger.name}}`, `{{.trigger.fired_at}}`, `{{.trigger.last_fired_at}}`, `{{.trigger.local_date}}`.
@@ -108,31 +100,38 @@ pub fn render_cron_template(
             "cron message template cannot contain NUL bytes",
         ));
     }
-    if template.contains("{{template") || template.contains("{{block") {
-        return Err(DomainError::validation(
-            "nested template/block directives are forbidden in cron templates",
-        ));
-    }
-    let tz: Tz = timezone.parse().unwrap_or(chrono_tz::UTC);
+    let tz = calendar::parse_timezone(timezone)?;
     let local_date = due_at.with_timezone(&tz).format("%Y-%m-%d").to_string();
     let fired_at = due_at.to_rfc3339();
     let last_fired = last_fired_at.map(|t| t.to_rfc3339()).unwrap_or_default();
-
-    let rendered = template
-        .replace("{{.trigger.name}}", trigger_name)
-        .replace("{{ .trigger.name }}", trigger_name)
-        .replace("{{.trigger.fired_at}}", &fired_at)
-        .replace("{{ .trigger.fired_at }}", &fired_at)
-        .replace("{{.trigger.last_fired_at}}", &last_fired)
-        .replace("{{ .trigger.last_fired_at }}", &last_fired)
-        .replace("{{.trigger.local_date}}", &local_date)
-        .replace("{{ .trigger.local_date }}", &local_date);
-
-    if rendered.len() > MAX_TEMPLATE_BYTES {
-        return Err(DomainError::validation(
-            "rendered cron message exceeds 64 KiB",
-        ));
+    let mut rendered = String::with_capacity(template.len());
+    let mut rest = template;
+    let mut append = |text: &str| -> DomainResult<()> {
+        if text.len() > MAX_TEMPLATE_BYTES - rendered.len() {
+            return Err(DomainError::validation(
+                "rendered cron message exceeds 64 KiB",
+            ));
+        }
+        rendered.push_str(text);
+        Ok(())
+    };
+    // Visit the template once. Never interpret braces from substituted data.
+    while let Some((literal, tail)) = rest.split_once("{{") {
+        append(literal)?;
+        let (expression, remainder) = tail
+            .split_once("}}")
+            .ok_or_else(|| DomainError::validation("unterminated cron template expression"))?;
+        let text = match expression.trim() {
+            ".trigger.name" | "trigger_name" => trigger_name,
+            ".trigger.fired_at" => &fired_at,
+            ".trigger.last_fired_at" => &last_fired,
+            ".trigger.local_date" => &local_date,
+            _ => return Err(DomainError::validation("unknown cron template expression")),
+        };
+        append(text)?;
+        rest = remainder;
     }
+    append(rest)?;
     Ok(rendered)
 }
 
@@ -143,3 +142,7 @@ pub fn cron_idempotency_key(trigger_id: PublicId, due_at: DateTime<Utc>) -> Stri
         due_at.to_rfc3339()
     )
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests;

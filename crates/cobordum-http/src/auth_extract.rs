@@ -1,5 +1,6 @@
 use crate::error::ApiError;
-use axum::extract::FromRequestParts;
+use axum::extract::{FromRequestParts, OriginalUri};
+use axum::http::HeaderMap;
 use axum::http::Method;
 use axum::http::request::Parts;
 use cobordum_app::Application;
@@ -12,6 +13,26 @@ use cobordum_domain::rbac::AuthContext;
 #[derive(Debug, Clone)]
 pub struct AuthPrincipal(pub AuthContext);
 
+/// Only the row ID travels past authentication. The bearer itself never
+/// enters a runtime, an audit record or a WebSocket task.
+#[derive(Debug, Clone)]
+pub struct DaemonTokenId(pub String);
+
+impl FromRequestParts<Application> for DaemonTokenId {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _: &Application,
+    ) -> Result<Self, Self::Rejection> {
+        parts
+            .extensions
+            .get::<Self>()
+            .cloned()
+            .ok_or_else(|| ApiError(DomainError::forbidden("daemon token required")))
+    }
+}
+
 impl FromRequestParts<Application> for AuthPrincipal {
     type Rejection = ApiError;
 
@@ -20,7 +41,11 @@ impl FromRequestParts<Application> for AuthPrincipal {
         state: &Application,
     ) -> Result<Self, Self::Rejection> {
         let is_mutating = !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS);
-        let req_path = parts.uri.path();
+        // Axum strips /api/v1 before entering the nested router.
+        let req_path = parts
+            .extensions
+            .get::<OriginalUri>()
+            .map_or_else(|| parts.uri.path(), |uri| uri.0.path());
 
         // 1. Bearer token authentication
         if let Some(auth_hdr) = parts
@@ -48,52 +73,31 @@ impl FromRequestParts<Application> for AuthPrincipal {
             } else {
                 raw_token
             };
-            let ctx = state.auth_org.authenticate_bearer(token, req_path).await?;
+            let (ctx, oauth, daemon_token) = state
+                .auth_org
+                .authenticate_bearer_scoped(token, req_path)
+                .await?;
+            if let Some(id) = daemon_token {
+                parts.extensions.insert(DaemonTokenId(id));
+            }
+            if let Some(scope) = oauth {
+                parts.extensions.insert(scope);
+            }
             check_api_rate_limit(state, &ctx, is_mutating).await?;
             return Ok(AuthPrincipal(ctx));
         }
 
-        // 2. Browser session cookie + CSRF validation on mutating requests
-        // Prioritize `__Host-cobordum_session` over legacy/dev `cobordum_session`.
-        if let Some(cookie_hdr) = parts
-            .headers
-            .get(axum::http::header::COOKIE)
-            .and_then(|v| v.to_str().ok())
-        {
-            let mut host_cookie: Option<&str> = None;
-            let mut plain_cookie: Option<&str> = None;
-            for pair in cookie_hdr.split(';').map(str::trim) {
-                if let Some((k, v)) = pair.split_once('=') {
-                    let val = v.trim();
-                    if val.is_empty() {
-                        continue;
-                    }
-                    if k == "__Host-cobordum_session" && host_cookie.is_none() {
-                        host_cookie = Some(val);
-                    } else if k == "cobordum_session" && plain_cookie.is_none() {
-                        plain_cookie = Some(val);
-                    }
-                }
-            }
-            let allow_plain = state.deps.config.allow_insecure_dev_defaults
-                && !state.deps.config.public_url.starts_with("https://");
-            let session_candidate = if allow_plain {
-                host_cookie.or(plain_cookie)
-            } else {
-                host_cookie
-            };
-            if let Some(session_val) = session_candidate {
-                let csrf = parts
-                    .headers
-                    .get("x-cobordum-csrf")
-                    .and_then(|h| h.to_str().ok());
-                let ctx = state
-                    .auth_org
-                    .authenticate_session(session_val, csrf, is_mutating)
-                    .await?;
-                check_api_rate_limit(state, &ctx, is_mutating).await?;
-                return Ok(AuthPrincipal(ctx));
-            }
+        if let Some(token) = session_cookie(state, &parts.headers) {
+            let csrf = parts
+                .headers
+                .get("x-cobordum-csrf")
+                .and_then(|h| h.to_str().ok());
+            let ctx = state
+                .auth_org
+                .authenticate_session(token, csrf, is_mutating)
+                .await?;
+            check_api_rate_limit(state, &ctx, is_mutating).await?;
+            return Ok(AuthPrincipal(ctx));
         }
 
         Err(ApiError(DomainError::unauthorized(
@@ -125,4 +129,33 @@ async fn check_api_rate_limit(
         )));
     }
     Ok(())
+}
+
+/// Logout and request authentication must select the same cookie. Accept
+/// the plain cookie only for local HTTP development, even when it comes first.
+pub(crate) fn session_cookie<'a>(app: &Application, headers: &'a HeaderMap) -> Option<&'a str> {
+    let allow_plain = app.deps.config.allow_insecure_dev_defaults
+        && !app.deps.config.public_url.starts_with("https://");
+    let mut plain = None;
+    for header in headers.get_all(axum::http::header::COOKIE) {
+        let Ok(raw) = header.to_str() else {
+            continue;
+        };
+        for part in raw.split(';') {
+            let Some((name, value)) = part.trim().split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            if name == "__Host-cobordum_session" {
+                return Some(value);
+            }
+            if allow_plain && name == "cobordum_session" && plain.is_none() {
+                plain = Some(value);
+            }
+        }
+    }
+    plain
 }

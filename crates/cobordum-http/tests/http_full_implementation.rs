@@ -54,6 +54,21 @@ type HmacSha256 = Hmac<Sha256>;
 
 async fn spawn_server(allow_insecure: bool) -> (SocketAddr, Application) {
     let store = Arc::new(UnifiedSqlStore::connect("sqlite::memory:").await.unwrap());
+    spawn_server_with_store(allow_insecure, store).await
+}
+
+async fn spawn_server_with_store(
+    allow_insecure: bool,
+    store: Arc<UnifiedSqlStore>,
+) -> (SocketAddr, Application) {
+    spawn_server_with_bus(allow_insecure, store, Arc::new(InMemoryEventBus::new())).await
+}
+
+async fn spawn_server_with_bus(
+    allow_insecure: bool,
+    store: Arc<UnifiedSqlStore>,
+    event_bus: Arc<dyn cobordum_ports::event_bus::EventBusPort>,
+) -> (SocketAddr, Application) {
     let ssrf = SsrfPolicy {
         allowlist: Vec::new(),
         allow_loopback: true,
@@ -75,7 +90,7 @@ async fn spawn_server(allow_insecure: bool) -> (SocketAddr, Application) {
         memory_files: Arc::clone(&store) as _,
         audit_log: Arc::clone(&store) as _,
         health: store as _,
-        event_bus: Arc::new(InMemoryEventBus::new()),
+        event_bus,
         rate_limiter: Arc::new(InMemoryGcraRateLimiter::new()),
         pqc_signer: Arc::new(HybridPqcSigner::generate("http-test-pqc").unwrap()),
         pqc_kem: Arc::new(HybridPqcKem::generate().unwrap()),
@@ -291,16 +306,15 @@ async fn c4_daemon_ws_hub_heartbeat_process_accept_report_outbound_and_disconnec
     assert_eq!(stored_proc.state.as_deref(), Some("running"));
 
     // Sleep rejected while process is running!
-    let sleep_busy: serde_json::Value = client
+    let sleep_busy = client
         .post(format!("{base}/api/v1/daemon/runtimes/{rt_id_s}/sleep"))
         .bearer_auth(&daemon_tok)
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
-    assert_eq!(sleep_busy["sleep_approved"], false);
+    assert_eq!(sleep_busy.status(), 409);
+    let conflict: serde_json::Value = sleep_busy.json().await.unwrap();
+    assert_eq!(conflict["code"], "pending_work");
 
     // 4. Report -> ReportAck { ack_status: "committed" } + stdout & exit_code stored
     let rep_id = Uuid::now_v7();
@@ -342,18 +356,17 @@ async fn c4_daemon_ws_hub_heartbeat_process_accept_report_outbound_and_disconnec
             .contains("hello from sandbox")
     );
 
-    // Now sleep succeeds because no active processes remain!
-    let sleep_ok: serde_json::Value = client
+    // The BYO machine remains online because it has no wake-capable pool.
+    let sleep_byo = client
         .post(format!("{base}/api/v1/daemon/runtimes/{rt_id_s}/sleep"))
         .bearer_auth(&daemon_tok)
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
-    assert_eq!(sleep_ok["sleep_approved"], true);
-    assert_eq!(sleep_ok["state"], "sleeping");
+    assert_eq!(sleep_byo.status(), 409);
+    let conflict: serde_json::Value = sleep_byo.json().await.unwrap();
+    assert_eq!(conflict["code"], "not_wake_capable");
+    assert!(global_daemon_ws_hub().is_runtime_connected(rt_id));
 
     // 5. Close socket -> unregistered from hub + machine offline
     ws.close(None).await.unwrap();
@@ -862,13 +875,17 @@ async fn c6_h1_h2_h7_m1_l2_l3_handlers_webhooks_grants_typed_patches_and_otlp() 
         .unwrap();
     let arch_resp = client
         .get(format!(
-            "{base}/api/v1/daemon/skills/{skill_id_s}/archive?token={dl_tok}&expires_at={dl_exp}"
+            "{base}/api/v1/daemon/skills/{skill_id_s}/archive?download_token={dl_tok}&expires_at={dl_exp}&revision_id={rev_id}"
         ))
         .bearer_auth(dtok)
         .send()
         .await
         .unwrap();
     assert_eq!(arch_resp.status(), 200);
+    assert_eq!(
+        arch_resp.headers()["content-type"],
+        "application/octet-stream"
+    );
     assert_eq!(arch_resp.text().await.unwrap(), skill_md_v2);
 
     // 6. H1 + C6: Integration setup, disconnect, GitHub repos 409 when disconnected, Slack webhook HMAC + idempotency + interaction resolve
@@ -1218,6 +1235,16 @@ async fn c6_h1_h2_h7_m1_l2_l3_handlers_webhooks_grants_typed_patches_and_otlp() 
     assert!(script.contains("sha256sum"));
     assert!(script.contains("shasum -a 256"));
     assert!(script.contains("COBORDUM_RELEASE_BASE_URL"));
+    // The daemon accepts parent options only before the install subcommand.
+    assert!(script.contains(r#""$TARGET_PATH" --api-url "$COBORDUM_API_URL" install "$@""#));
+    assert!(script.contains(&format!(
+        "DEFAULT_API_URL='{}'",
+        app.deps.config.public_api_url
+    )));
+    assert!(script.contains(&format!(
+        "DEFAULT_RELEASE_BASE_URL='{}'",
+        app.deps.config.daemon_release_url
+    )));
 
     // 9. L2: Enriched OTLP trace spans with parentSpanId, endTimeUnixNano, GenAI & tool.name attrs
     let turn_id = PublicId::new(IdKind::AgentTurn);
@@ -1916,22 +1943,26 @@ async fn round1_security_regressions_c2_c4_h1_h4_h5_m1_m4_m5_l2() {
     assert_eq!(git_cred_resp.status(), 403);
 
     // M5: daemon_upload_file stores a real artifact under /artifacts/{art_id} and daemon_download_file streams it
-    let up: serde_json::Value = client
+    let payload = b"artifact-payload-bytes\x00\xff";
+    let digest = format!("sha256:{}", hex::encode(Sha256::digest(payload)));
+    let up = client
         .post(format!(
             "{base}/api/v1/daemon/processes/{}/file?filename=out.txt",
             proc_id.encode()
         ))
         .bearer_auth(&dtok)
-        .body("artifact-payload-bytes")
+        .header("Content-Type", "application/octet-stream")
+        .body(payload.as_slice())
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    assert_eq!(up.status(), 201);
+    let up: serde_json::Value = up.json().await.unwrap();
     let art_id = up["artifact_id"].as_str().unwrap();
     assert!(art_id.starts_with("art_"));
     assert_eq!(up["path"], format!("/artifacts/{art_id}"));
+    assert_eq!(up["size_bytes"], payload.len());
+    assert_eq!(up["digest"], digest);
     let dl = client
         .get(format!(
             "{base}/api/v1/daemon/processes/{}/file",
@@ -1942,7 +1973,9 @@ async fn round1_security_regressions_c2_c4_h1_h4_h5_m1_m4_m5_l2() {
         .await
         .unwrap();
     assert_eq!(dl.status(), 200);
-    assert_eq!(dl.text().await.unwrap(), "artifact-payload-bytes");
+    assert_eq!(dl.headers()["etag"], format!("\"{digest}\""));
+    assert_eq!(dl.headers()["x-cobordum-file-digest"], digest);
+    assert_eq!(dl.bytes().await.unwrap().as_ref(), payload);
 
     // L2: daemon_skill_archive with ?token=... and missing expires_at MUST return 401 immediately
     let sk: serde_json::Value = client
@@ -2045,7 +2078,10 @@ async fn round1_security_regressions_c2_c4_h1_h4_h5_m1_m4_m5_l2() {
         .send()
         .await
         .unwrap();
-    assert_eq!(end_stale.status(), 204);
+    assert_eq!(end_stale.status(), 200);
+    let stale: serde_json::Value = end_stale.json().await.unwrap();
+    assert_eq!(stale["id"], rt_old);
+    assert_eq!(stale["state_reason_code"], "superseded");
     let mach_after_stale_end = app
         .deps
         .resources
@@ -2065,7 +2101,11 @@ async fn round1_security_regressions_c2_c4_h1_h4_h5_m1_m4_m5_l2() {
         .send()
         .await
         .unwrap();
-    assert_eq!(end_active.status(), 204);
+    assert_eq!(end_active.status(), 200);
+    let ended: serde_json::Value = end_active.json().await.unwrap();
+    assert_eq!(ended["id"], rt_new);
+    assert_eq!(ended["state"], "ended");
+    assert_eq!(ended["state_reason_code"], "graceful_end");
     let mach_after_active_end = app
         .deps
         .resources
@@ -2127,3 +2167,30 @@ async fn round1_security_regressions_c2_c4_h1_h4_h5_m1_m4_m5_l2() {
         .unwrap();
     assert_eq!(alice_get_priv_skill.status(), 200);
 }
+
+#[path = "http_full_implementation/storage_consistency.rs"]
+mod storage_consistency;
+
+#[path = "http_full_implementation/access.rs"]
+mod access;
+
+#[path = "http_full_implementation/rejections.rs"]
+mod rejections;
+
+#[path = "http_full_implementation/memory.rs"]
+mod memory;
+
+#[path = "http_full_implementation/integrations.rs"]
+mod integrations;
+
+#[path = "http_full_implementation/external_tools.rs"]
+mod external_tools;
+
+#[path = "http_full_implementation/agent_api.rs"]
+mod agent_api;
+
+#[path = "http_full_implementation/skills.rs"]
+mod skills;
+
+#[path = "http_full_implementation/daemon.rs"]
+mod daemon;

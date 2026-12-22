@@ -25,16 +25,16 @@ The container exposes port `8000` (API, SSE, Daemon WebSocket, `/mcp`) and port 
 
 ### Option C: Build from Source
 
-Requires Rust 1.88+ (see `rust-toolchain.toml`):
+Cargo declares Rust 1.94 as the minimum. With rustup, the repository selects the version in [rust-toolchain.toml](../rust-toolchain.toml). From a POSIX shell, build both binaries and put them on this shell's path.
 
 ```sh
 git clone https://github.com/cobordum/cobordum.git
 cd cobordum
-cargo build --release --bin cobordum --bin cobordum-daemon
-# Binaries: ./target/release/cobordum and ./target/release/cobordum-daemon
+cargo build --locked --release --bin cobordum --bin cobordum-daemon
+export PATH="$PWD/target/release:$PATH"
 ```
 
-Verify the installation:
+Run the following command to verify the CLI. The examples below use files from the repository root.
 
 ```sh
 cobordum --help
@@ -66,7 +66,7 @@ Before calling any model provider, validate and compile an Agent YAML manifest o
 cobordum validate examples/agent-assistant.yaml
 ```
 
-You can inspect the compiled JSON output (useful in CI) or force the manifest type with `--kind` (`auto`, `agent`, or `swarm`):
+You can inspect the compiled JSON output (useful in CI) or force the manifest type with `--kind` (`auto`, `agent`, `swarm`, `eval`, or `factory`):
 
 ```sh
 cobordum validate examples/agent-assistant.yaml --kind agent --json
@@ -80,11 +80,19 @@ See [`examples/agent-assistant.yaml`](../examples/agent-assistant.yaml) for the 
 
 `cobordum run` boots an embedded Cobordum runtime, provisions the referenced model provider and memory stores automatically, runs the agent turn, waits for any spawned subagents to settle, and prints the response.
 
-Use `--ephemeral` for an in-memory SQLite database (`sqlite::memory:`) that leaves no files behind, or omit `--ephemeral` to persist state in `--database-url` (default `cobordum.db`).
+Use `--ephemeral` for an in-memory SQLite database (`sqlite::memory:`) or omit it to persist state in `--database-url` (default `cobordum.db`). To try a [factory that pauses for review](./open-factory-spec.md#quickstart), use a persistent database and start at `--stage spec`.
+
+For all local examples, use a shell with `COBORDUM_URL` unset. An exported server URL selects remote execution even when `COBORDUM_DATABASE_URL` points to a local file.
+
+```sh
+unset COBORDUM_URL
+```
 
 ### Local Ollama (Default)
 
-By default, `cobordum run` connects to `OLLAMA_BASE_URL` (or `http://127.0.0.1:11434`) using the `ollama-native` protocol. Make sure the model specified in `model.name` in your YAML is pulled in Ollama first:
+On first use, `cobordum run` takes the provider URL from `--provider-url`, then `OLLAMA_BASE_URL`, then `http://127.0.0.1:11434`. The default protocol is `ollama-native`. A saved provider keeps its registered URL when the environment changes. Passing `--provider-url` updates that provider for other runs in the same database and can [block a pending factory resume](./open-factory-spec.md#keeping-the-provider-destination-stable). Use separate provider names or databases for different endpoints.
+
+Pull the model specified in `model.name` in your YAML first.
 
 ```sh
 # Pull the model referenced in examples/agent-assistant.yaml (or swap model.name to one you already have)
@@ -97,13 +105,13 @@ cobordum run examples/agent-assistant.yaml \
 
 ### OpenAI (Chat Completions or Responses API)
 
-Because `examples/agent-assistant.yaml` targets `inkling-2-mini:latest`, swap `model.name` to an OpenAI model (such as `gpt-4o-mini`) before running:
+Export `OPENAI_API_KEY` and select an OpenAI model (such as `gpt-4o-mini`) in a temporary copy.
 
 ```sh
-export OPENAI_API_KEY="sk-..."
-sed 's/inkling-2-mini:latest/gpt-4o-mini/' examples/agent-assistant.yaml > /tmp/agent-openai.yaml
+agent_file="$(mktemp -d)/agent-openai.yaml"
+sed 's/inkling-2-mini:latest/gpt-4o-mini/' examples/agent-assistant.yaml > "$agent_file"
 
-cobordum run /tmp/agent-openai.yaml \
+cobordum run "$agent_file" \
   -m "What is the current UTC date and weekday?" \
   --provider-url https://api.openai.com/v1 \
   --api-format openai-chat-completions \
@@ -115,13 +123,13 @@ For the OpenAI Responses API, pass `--api-format openai-responses`.
 
 ### Anthropic Messages API
 
-Swap `model.name` to a Claude model (such as `claude-sonnet-4-20250514`):
+Export `ANTHROPIC_API_KEY` and select a Claude model in a temporary copy.
 
 ```sh
-export ANTHROPIC_API_KEY="sk-ant-..."
-sed 's/inkling-2-mini:latest/claude-sonnet-4-20250514/' examples/agent-assistant.yaml > /tmp/agent-anthropic.yaml
+agent_file="$(mktemp -d)/agent-anthropic.yaml"
+sed 's/inkling-2-mini:latest/claude-sonnet-4-20250514/' examples/agent-assistant.yaml > "$agent_file"
 
-cobordum run /tmp/agent-anthropic.yaml \
+cobordum run "$agent_file" \
   -m "What is the current UTC date and weekday?" \
   --provider-url https://api.anthropic.com/v1 \
   --api-format anthropic-messages \
@@ -179,14 +187,21 @@ PostgreSQL is published on `127.0.0.1:55432` and Cobordum listens on `127.0.0.1:
 
 ## 6. Bootstrap a Server via HTTP API
 
-The walkthrough below creates a user account, mints a Personal Access Token (`cobordum_pat_v1_...`), creates an organization with its default project, registers a model provider, and runs an agent.
+The walkthrough uses `curl` and `jq` to create a user account, mint a Personal Access Token (`cobordum_pat_v1_...`), create an organization with its default project, register a model provider, and run an agent.
 
 ### Step 1: Sign Up and Verify Email
 
-In local dev mode (`cobordum serve` without `COBORDUM_EMAIL_WEBHOOK_URL`), Cobordum logs the signup verification link and token directly to server stdout/logs by default:
+With an email webhook, use the verification link delivered to the signup address. The default console email adapter redacts verification tokens. For a disposable local installation without an email webhook, stop any previous server on these ports and start the following process in a private terminal.
 
 ```sh
-# 1. Request signup (check server stdout for the verification token)
+COBORDUM_LOG_EMAIL_BODIES=1 cobordum serve \
+  --listen-addr 127.0.0.1:8000 --metrics-addr 127.0.0.1:9090
+```
+
+This opt-in logs full verification and reset links. Keep it off in shared environments. Run the following requests in a second terminal and use the token after `verify-email#token=` in the link.
+
+```sh
+# Request signup, then read the verification link
 curl -sS -X POST http://localhost:8000/api/auth/signup \
   -H "Content-Type: application/json" \
   -d '{"email":"admin@example.com"}'
@@ -233,10 +248,13 @@ export COBORDUM_URL="http://localhost:8000"
 
 ### Step 4: Register a Model Provider Config
 
-For local Ollama (no API key needed):
+Choose one provider and keep the same shell for Step 5. The provider URL must be reachable from the server.
+
+**Ollama on the server host.** Use this example when Cobordum and Ollama run directly on the same host. For a container, set `base_url` to the Ollama address reachable from the container.
 
 ```sh
-curl -sS -X POST "$COBORDUM_URL/api/v1/orgs/$COBORDUM_ORG/model-provider-configs" \
+agent_file=examples/agent-assistant.yaml
+curl -fsS -X POST "$COBORDUM_URL/api/v1/orgs/$COBORDUM_ORG/model-provider-configs" \
   -H "Authorization: Bearer $COBORDUM_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
@@ -248,23 +266,22 @@ curl -sS -X POST "$COBORDUM_URL/api/v1/orgs/$COBORDUM_ORG/model-provider-configs
   }' | jq .
 ```
 
-For an authenticated cloud provider (OpenAI / Anthropic / OpenRouter), first store the API key as an org-owned encrypted secret, then reference its `id` in `credential_secret_id`:
+**OpenAI.** Export `OPENAI_API_KEY` in this shell. Store the key as an organization-owned secret and register the provider with its ID. The example creates a temporary manifest with both `model.provider_config` and `model.name` set for OpenAI. Choose a model available to your account.
 
 ```sh
-# 1. Store encrypted secret (AES-256-GCM envelope encryption)
-SEC_ID=$(curl -sS -X POST "$COBORDUM_URL/api/v1/orgs/$COBORDUM_ORG/secrets" \
-  -H "Authorization: Bearer $COBORDUM_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "openai-prod-key",
-    "kind": "generic",
-    "owner_kind": "org",
-    "payload": {"value": "'"$OPENAI_API_KEY"'"}
-  }' | jq -r '.secret.id')
+SEC_ID=$(
+  jq -nc '{
+    name: "openai-prod-key",
+    owner: {kind: "org"},
+    material: {kind: "generic", value: env.OPENAI_API_KEY}
+  }' |
+  curl -fsS "$COBORDUM_URL/api/v1/orgs/$COBORDUM_ORG/secrets" \
+    -H "Authorization: Bearer $COBORDUM_TOKEN" \
+    -H "Content-Type: application/json" --data-binary @- |
+  jq -er '.id'
+)
 
-# 2. Register model provider config
-# HTTP API auth_kind values: "none" | "bearer_token" | "api_key_header"
-curl -sS -X POST "$COBORDUM_URL/api/v1/orgs/$COBORDUM_ORG/model-provider-configs" \
+curl -fsS -X POST "$COBORDUM_URL/api/v1/orgs/$COBORDUM_ORG/model-provider-configs" \
   -H "Authorization: Bearer $COBORDUM_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
@@ -273,34 +290,42 @@ curl -sS -X POST "$COBORDUM_URL/api/v1/orgs/$COBORDUM_ORG/model-provider-configs
     "api_variant": "default",
     "base_url": "https://api.openai.com/v1",
     "auth_kind": "bearer_token",
-    "credential_secret_id": "'"$SEC_ID"'"
+    "credential_secret_id": "'"${SEC_ID:?Secret creation failed}"'"
   }' | jq .
+
+agent_file="$(mktemp -d)/agent-openai.yaml"
+sed -e 's/provider_config: local-ollama/provider_config: openai/' \
+    -e 's/inkling-2-mini:latest/gpt-4o-mini/' \
+    examples/agent-assistant.yaml > "$agent_file"
 ```
 
 ### Step 5: Run the CLI Against Your Server (Remote Mode)
 
-With `COBORDUM_URL`, `COBORDUM_TOKEN`, `COBORDUM_ORG`, and `COBORDUM_PROJECT` exported (or passed via `--url`, `--token`, `--org`, `--project`), `cobordum run`, `cobordum swarm run`, and `cobordum eval run` execute remotely against the server:
+With `COBORDUM_URL`, `COBORDUM_TOKEN`, `COBORDUM_ORG`, and `COBORDUM_PROJECT` exported (or passed via `--url`, `--token`, `--org`, `--project`), run the manifest selected in Step 4 against the server.
 
 ```sh
-cobordum run examples/agent-assistant.yaml \
+cobordum run "$agent_file" \
   -m "What is the current UTC date and weekday?"
 ```
 
-> **Important:** When `--url` (or `COBORDUM_URL`) is set, local-only flags (`--ephemeral`, `--allow-local-exec`, `--provider-url`, `--api-format`, `--api-key-env`, `--memory-store`) are strictly rejected. Providers, memory stores, and execution sandboxes are managed by the remote server.
+Remote mode also applies to `swarm run`, `eval run` and `factory run|list|status|resume|benchmark|trigger`. The server manages providers, memory stores and execution sandboxes. Omit local-only flags (`--ephemeral`, `--allow-local-exec`, `--provider-url`, `--api-format`, `--api-key-env`, `--memory-store`). Keep this shell's server URL for the public key download below. Run `unset COBORDUM_URL` when returning to embedded execution.
 
 ---
 
 ## 7. Verify the Tamper-Evident Audit Ledger
 
-Every security-relevant action (auth, RBAC, secrets, tool approvals, swarm runs, evals, learning generations) is chained with SHA3-256 and signed with hybrid post-quantum signatures (`Ed25519+ML-DSA-65`). Verify the ledger at any time:
+The ledger uses a SHA3-256 chain and signed checkpoints. `audit-verify` reads an existing database directly and never runs migrations. Set `COBORDUM_DATABASE_URL` or `--database-url` to select it. `COBORDUM_URL` only selects the HTTP server for the public key download.
+
+For a signed checkpoint, provide the matching public key file or signing seed. Development servers without a configured seed generate a new signer on startup. Save the public key bundle before stopping such a server.
 
 ```sh
-# Local SQLite database
+# Existing local SQLite database without a signed checkpoint
 cobordum audit-verify
 
 # Offline read-only verification against a production database using exported public keys
-curl -sS "$COBORDUM_URL/api/v1/pqc/public-keys" > /tmp/pqc-public-keys.json
-cobordum audit-verify --pqc-public-key-file /tmp/pqc-public-keys.json
+curl -fsS "$COBORDUM_URL/api/v1/pqc/public-keys" > pqc-public-keys.json
+cobordum audit-verify --database-url "${COBORDUM_DATABASE_URL:?Set the database URL of the installation being checked}" \
+  --pqc-public-key-file pqc-public-keys.json
 ```
 
 ---

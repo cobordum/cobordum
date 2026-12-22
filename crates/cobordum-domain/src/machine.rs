@@ -1,3 +1,6 @@
+mod policy;
+pub use policy::*;
+
 use crate::public_id::PublicId;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -6,6 +9,8 @@ use uuid::Uuid;
 pub const DAEMON_MAX_MESSAGE_BYTES: usize = 1_048_576;
 pub const DAEMON_MAX_FILE_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 pub const DAEMON_MAX_FILE_DOWNLOAD_BYTES: usize = 48 * 1024 * 1024;
+pub const DAEMON_LEASE_SECONDS: i64 = 120;
+pub const DAEMON_HEARTBEAT_MS: u64 = 10_000;
 
 /// Exact 14 Cobordum machine pool sandbox providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -67,10 +72,8 @@ pub struct MachinePool {
     pub provider_config: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_auth_secret_id: Option<PublicId>,
-    pub default_cpu: Option<u32>,
-    pub default_memory_mb: Option<u32>,
-    pub max_cpu: Option<u32>,
-    pub max_memory_mb: Option<u32>,
+    #[serde(flatten)]
+    pub settings: PoolSettings,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -93,12 +96,36 @@ pub enum MachineStatus {
     Deleted,
 }
 
+/// Durable observations of the lifecycle, independent of daemon heartbeats.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MachineLifecycle {
+    pub ready_at: Option<DateTime<Utc>>,
+    pub reason: String,
+    pub provision_attempts: u32,
+    pub delete_attempts: u32,
+    pub delete_failed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Machine {
     pub id: PublicId,
     pub org_id: PublicId,
     pub name: String,
     pub kind: MachineKind,
+    #[serde(flatten)]
+    pub defaults: MachineDefaults,
+    #[serde(default)]
+    pub lifecycle: MachineLifecycle,
+    /// The exact quota reservation, retained until provider-confirmed removal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocation: Option<Allocation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_observed_at: Option<DateTime<Utc>>,
+    /// Pool allocations are private to the agent that requested them.
+    /// BYO and legacy records do not carry an owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_agent_id: Option<PublicId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub machine_pool_id: Option<PublicId>,
     pub status: MachineStatus,
@@ -122,6 +149,70 @@ pub enum ProcessState {
     Failed,
     Killed,
     Unknown,
+}
+
+impl ProcessState {
+    pub const fn is_live(self) -> bool {
+        matches!(self, Self::Queued | Self::Starting | Self::Running)
+    }
+
+    /// A disconnected session leaves an unknown outcome. Neither a late
+    /// acceptance nor an output frame may reopen a finished/lost process.
+    pub const fn admits(self, next: Self) -> bool {
+        match self {
+            Self::Queued => true,
+            Self::Starting => !matches!(next, Self::Queued),
+            Self::Running => !matches!(next, Self::Queued | Self::Starting),
+            Self::Exited | Self::Failed | Self::Killed | Self::Unknown => false,
+        }
+    }
+}
+
+/// Typed process controls. The canonical spelling is also understood by
+/// older daemons. Accept previous controller and daemon aliases on input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessAction {
+    WriteStdin(String),
+    Terminate,
+    Interrupt,
+}
+
+impl ProcessAction {
+    pub fn from_wire(kind: &str, payload: &serde_json::Value) -> Result<Self, String> {
+        match kind {
+            "write_stdin" | "stdin" | "write" => {
+                let data = payload
+                    .get("data")
+                    .or_else(|| payload.get("input"))
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| "stdin action requires string data".to_owned())?;
+                Ok(Self::WriteStdin(data.to_owned()))
+            }
+            "stop" | "kill" | "terminate" | "signal" => Ok(Self::Terminate),
+            "interrupt" => Ok(Self::Interrupt),
+            other => Err(format!("unsupported action_kind '{other}'")),
+        }
+    }
+
+    pub fn offer(
+        self,
+        process_id: PublicId,
+        process_action_id: PublicId,
+        seq: i64,
+    ) -> DaemonWsMessage {
+        let (kind, payload) = match self {
+            Self::WriteStdin(data) => ("write_stdin", serde_json::json!({"data": data})),
+            Self::Terminate => ("terminate", serde_json::json!({})),
+            Self::Interrupt => ("interrupt", serde_json::json!({})),
+        };
+        DaemonWsMessage::ActionOffer {
+            process_id,
+            process_action_id,
+            action_kind: kind.to_owned(),
+            seq,
+            payload,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,4 +362,57 @@ pub enum DaemonWsMessage {
 pub fn machine_allocation_name(installation_id: Uuid, machine_id: Uuid) -> String {
     let v5 = Uuid::new_v5(&installation_id, machine_id.as_bytes());
     format!("cobordum-mch-{}", crate::public_id::encode_base32_uuid(v5))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::public_id::IdKind;
+    use serde_json::json;
+
+    #[test]
+    fn process_actions_roundtrip_wire_aliases_and_reject_bad_payloads() {
+        let pid = PublicId::new(IdKind::Process);
+        let aid = PublicId::new(IdKind::ProcessAction);
+        for action in [
+            ProcessAction::WriteStdin("é\n".into()),
+            ProcessAction::Terminate,
+            ProcessAction::Interrupt,
+        ] {
+            let DaemonWsMessage::ActionOffer {
+                process_id,
+                process_action_id,
+                seq,
+                action_kind,
+                payload,
+            } = action.clone().offer(pid, aid, 7)
+            else {
+                panic!("missing action offer")
+            };
+            assert_eq!((process_id, process_action_id, seq), (pid, aid, 7));
+            assert_eq!(ProcessAction::from_wire(&action_kind, &payload), Ok(action));
+        }
+        for kind in ["stdin", "write_stdin", "write"] {
+            assert_eq!(
+                ProcessAction::from_wire(kind, &json!({"input":"é"})),
+                Ok(ProcessAction::WriteStdin("é".into()))
+            );
+            for invalid in [json!(null), json!({}), json!({"data":37})] {
+                assert!(ProcessAction::from_wire(kind, &invalid).is_err());
+            }
+        }
+        assert!(ProcessAction::from_wire("unknown", &json!({})).is_err());
+    }
+
+    #[test]
+    fn process_state_graph_cannot_reopen_or_regress() {
+        use ProcessState::*;
+        let stages = [Queued, Starting, Running, Exited, Failed, Killed, Unknown];
+        for (i, current) in stages.iter().enumerate() {
+            assert_eq!(current.is_live(), i < 3);
+            for (j, &next) in stages.iter().enumerate() {
+                assert_eq!(current.admits(next), i < 3 && j >= i);
+            }
+        }
+    }
 }

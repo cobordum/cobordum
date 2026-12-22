@@ -1,10 +1,9 @@
 use crate::error::{DomainError, DomainResult, ErrorCode};
 use crate::events::ModelUsage;
-use crate::public_id::PublicId;
+use crate::public_id::{IdKind, PublicId};
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use std::str::FromStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,6 +61,81 @@ pub struct Budget {
     pub updated_at: DateTime<Utc>,
 }
 
+/// The same scope predicate is used for admission, historical consumption
+/// and displayed spend. A child belongs to its top-level agent's budget.
+impl Budget {
+    pub fn validate_scope(&self) -> DomainResult<()> {
+        let project = self.project_id.is_some_and(|p| p.kind() == IdKind::Project);
+        let valid = match self.scope {
+            BudgetScope::Org => {
+                self.project_id.is_none()
+                    && self.agent_profile_id.is_none()
+                    && self.agent_id.is_none()
+            }
+            BudgetScope::Project => {
+                project && self.agent_profile_id.is_none() && self.agent_id.is_none()
+            }
+            BudgetScope::Profile => {
+                project
+                    && self
+                        .agent_profile_id
+                        .is_some_and(|p| p.kind() == IdKind::AgentProfile)
+                    && self.agent_id.is_none()
+            }
+            BudgetScope::Agent => {
+                project
+                    && self.agent_id.is_some_and(|p| p.kind() == IdKind::Agent)
+                    && self.agent_profile_id.is_none()
+            }
+        };
+        if !valid {
+            return Err(DomainError::validation(
+                "budget scope requires its exact project and target IDs",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn covers(&self, project: PublicId, root: PublicId, profile: Option<PublicId>) -> bool {
+        if self.project_id.is_some_and(|pid| pid != project) {
+            return false;
+        }
+        match self.scope {
+            BudgetScope::Org => true,
+            BudgetScope::Project => self.project_id == Some(project),
+            BudgetScope::Profile => {
+                self.agent_profile_id.is_some() && self.agent_profile_id == profile
+            }
+            BudgetScope::Agent => self.agent_id == Some(root),
+        }
+    }
+
+    /// Old releases also admitted a budget directly on a child. Keep it
+    /// effective for that child, without charging siblings or ancestors.
+    /// Budgets on roots always include all their descendants.
+    pub fn covers_turn(
+        &self,
+        project: PublicId,
+        root: PublicId,
+        profile: Option<PublicId>,
+        agent: PublicId,
+    ) -> bool {
+        self.covers(project, root, profile)
+            || (self.scope == BudgetScope::Agent
+                && self.project_id == Some(project)
+                && self.agent_id == Some(agent))
+    }
+
+    pub fn same_window(&self, other: &Self) -> bool {
+        self.org_id == other.org_id
+            && self.scope == other.scope
+            && self.project_id == other.project_id
+            && self.agent_profile_id == other.agent_profile_id
+            && self.agent_id == other.agent_id
+            && self.interval == other.interval
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelPricing {
     pub input_mtok: Decimal,
@@ -80,27 +154,65 @@ impl ModelPricing {
             && self.cache_write_mtok.is_none_or(|d| d.is_zero())
     }
 
+    pub fn validate(&self) -> DomainResult<()> {
+        for price in [
+            Some(self.input_mtok),
+            Some(self.output_mtok),
+            self.cache_read_mtok,
+            self.cache_write_mtok,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if price < Decimal::ZERO || price.scale() > 15 {
+                return Err(DomainError::validation(
+                    "model prices must be nonnegative with at most 15 decimal places",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn calculate_usd(&self, usage: &ModelUsage) -> Decimal {
-        let million = Decimal::from(1_000_000u64);
-        let uncached = usage
-            .uncached_input_tokens
-            .unwrap_or(usage.input_tokens_total);
-        let input_cost = Decimal::from(uncached) * self.input_mtok / million;
-        let output_cost = Decimal::from(usage.output_tokens_total) * self.output_mtok / million;
-        let cr_cost = match (usage.cache_read_input_tokens, self.cache_read_mtok) {
-            (Some(t), Some(p)) => Decimal::from(t) * p / million,
-            _ => Decimal::ZERO,
-        };
-        let cw_cost = match (usage.cache_write_input_tokens, self.cache_write_mtok) {
-            (Some(t), Some(p)) => Decimal::from(t) * p / million,
-            _ => Decimal::ZERO,
-        };
-        input_cost + output_cost + cr_cost + cw_cost
+        let read = usage.cache_read_input_tokens.unwrap_or(0);
+        let write = usage.cache_write_input_tokens.unwrap_or(0);
+        let uncached = usage.uncached_input_tokens.unwrap_or_else(|| {
+            usage
+                .input_tokens_total
+                .saturating_sub(read)
+                .saturating_sub(write)
+        });
+        // Convert token counts to millions before multiplying so intermediate
+        // products do not overflow at otherwise representable prices.
+        [
+            (uncached, self.input_mtok),
+            (usage.output_tokens_total, self.output_mtok),
+            (read, self.cache_read_mtok.unwrap_or(self.input_mtok)),
+            (write, self.cache_write_mtok.unwrap_or(self.input_mtok)),
+        ]
+        .into_iter()
+        .fold(Decimal::ZERO, |sum, (tokens, rate)| {
+            let millions = Decimal::from_i128_with_scale(i128::from(tokens), 6);
+            sum.saturating_add(millions.saturating_mul(rate))
+        })
     }
 }
 
 pub fn parse_positive_usd(raw: &str) -> DomainResult<Decimal> {
-    let val = Decimal::from_str(raw.trim())
+    let (integral, fraction) = raw
+        .split_once('.')
+        .map_or((raw, None), |(a, b)| (a, Some(b)));
+    if !(1..=15).contains(&integral.len())
+        || (integral.len() > 1 && integral.starts_with('0'))
+        || !integral.bytes().all(|c| c.is_ascii_digit())
+        || fraction
+            .is_some_and(|s| !(1..=15).contains(&s.len()) || !s.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return Err(DomainError::validation(
+            "amount_usd must have at most 15 digits before and after the decimal point",
+        ));
+    }
+    let val = Decimal::from_str_exact(raw)
         .map_err(|_| DomainError::validation("amount_usd must be a valid decimal string"))?;
     if val <= Decimal::ZERO {
         return Err(DomainError::validation("amount_usd must be greater than 0"));
@@ -137,4 +249,56 @@ pub fn check_budget_enforcement(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn amounts_are_positive_exact_decimals_without_rounding_or_exponents() {
+        for value in ["1", "0.01", "0.000000000000001", "999999999999999"] {
+            assert!(parse_positive_usd(value).is_ok(), "{value}");
+        }
+        for value in [
+            "-1",
+            "1e3",
+            "1.",
+            ".1",
+            "01.0",
+            "1_000",
+            "0.00",
+            "0.0000000000000001",
+            " 1",
+            "+1",
+            "999999999999999.999999999999999",
+        ] {
+            assert!(parse_positive_usd(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn omitted_cache_rates_inherit_input_and_zero_is_explicit() {
+        let mut rates = ModelPricing {
+            input_mtok: Decimal::ONE,
+            output_mtok: Decimal::from(2),
+            cache_read_mtok: None,
+            cache_write_mtok: None,
+        };
+        let usage = ModelUsage {
+            input_tokens_total: 1_000_000,
+            cache_read_input_tokens: Some(600_000),
+            cache_write_input_tokens: Some(400_000),
+            ..Default::default()
+        };
+        assert_eq!(rates.calculate_usd(&usage), Decimal::ONE);
+        assert_eq!(
+            rates.calculate_usd(&usage.clone().normalize()),
+            Decimal::ONE
+        );
+        rates.cache_read_mtok = Some(Decimal::ZERO);
+        assert_eq!(rates.calculate_usd(&usage), Decimal::new(4, 1));
+        rates.cache_write_mtok = Some(Decimal::new(-1, 0));
+        assert!(rates.validate().is_err());
+    }
 }

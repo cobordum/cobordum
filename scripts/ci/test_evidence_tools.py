@@ -3,34 +3,76 @@
 
 from __future__ import annotations
 
-import io
 import json
+import os
 import struct
 import sys
 import tarfile
 import tempfile
 import unittest
 import zipfile
+from argparse import Namespace
 from pathlib import Path
 from typing import Any, Dict, List
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_workflows  # noqa: E402
 import collect_binary_smoke  # noqa: E402
 import collect_container_evidence  # noqa: E402
 import collect_evidence  # noqa: E402
+import collect_infra_contracts  # noqa: E402
+import container_runtime  # noqa: E402
 import evidence_lib  # noqa: E402
 import package_release  # noqa: E402
+import postgres_pools  # noqa: E402
 import render_evidence_summary  # noqa: E402
+import review_evidence  # noqa: E402
 import verify_evidence  # noqa: E402
 
 SAMPLE_SHA = "a" * 40
 SAMPLE_DIGEST = "b" * 64
+IMAGE = "ghcr.io/cobordum/cobordum"
+PLATFORM_DIGESTS = {"linux/amd64": "sha256:" + "1" * 64, "linux/arm64": "sha256:" + "2" * 64}
 
 
-def sample_checks_for(suite: str, status: str = "PASS") -> List[Dict[str, Any]]:
-    req_ids = verify_evidence.REQUIRED_CHECK_IDS.get(suite, [f"{suite}_ok"])
-    return [{"id": cid, "status": status, "duration_ms": 10.0, "details": {}} for cid in req_ids]
+def spdx_fixture(checksum: str = "1" * 64) -> Dict[str, Any]:
+    return {
+        "spdxVersion": "SPDX-2.3", "SPDXID": "SPDXRef-DOCUMENT", "name": IMAGE,
+        "documentNamespace": "https://example.invalid/sbom",
+        "packages": [{
+            "SPDXID": "SPDXRef-DocumentRoot-Image-test", "name": IMAGE, "primaryPackagePurpose": "CONTAINER",
+            "checksums": [{"algorithm": "SHA256", "checksumValue": checksum}],
+        }],
+    }
+
+
+def sample_checks_for(suite: str, metrics: Dict[str, Any], status: str = "PASS") -> List[Dict[str, Any]]:
+    if suite.startswith("binary-"):
+        req_ids = [
+            "binary_digests", "cli_version_help", "validate_examples", "sqlite_migrate",
+            "ephemeral_serve_smoke", "audit_verify_sqlite", "daemon_install_status_uninstall",
+        ]
+        if suite.endswith("-musl"):
+            req_ids.append("static_musl_linkage")
+        if metrics.get("archive_sha256"):
+            req_ids.append("archive_extract")
+    elif suite == "container":
+        req_ids = []
+        if metrics.get("non_root_uid") != -1:
+            req_ids.extend(["image_metadata_and_oci_labels", "distroless_no_shell", "container_binaries_version",
+                            "container_validate_manifest_ro", "container_postgres_e2e_and_nonroot"])
+        if metrics.get("trivy"):
+            req_ids.append("trivy_scan")
+        if metrics.get("ghcr", {}).get("pushed"):
+            req_ids.extend(["ghcr_multiarch_publish", "container_spdx"])
+    elif suite == "postgres-integration" and "pool_tests" in metrics:
+        req_ids = [*verify_evidence.REQUIRED_CHECK_IDS[suite], "postgres_pool_tests"]
+    else:
+        req_ids = verify_evidence.REQUIRED_CHECK_IDS[suite]
+    return [{"id": cid, "status": status, "duration_ms": 10.0,
+             "details": {"exit_code": 0} if cid in ("review_models_and_compiled_rust", "z3_run_proofs") else {}}
+            for cid in req_ids]
 
 
 def make_suite(suite: str, metrics: Dict[str, Any], *, status: str = "PASS", git_sha: str = SAMPLE_SHA) -> Dict[str, Any]:
@@ -44,7 +86,7 @@ def make_suite(suite: str, metrics: Dict[str, Any], *, status: str = "PASS", git
         "generated_at_utc": "2026-12-21T10:30:00Z",
         "duration_ms": 123.4,
         "runner": {"os": "linux", "arch": "x86_64", "hostname": "ci", "python_version": "3.12.0"},
-        "checks": sample_checks_for(suite, status=status),
+        "checks": sample_checks_for(suite, metrics, status=status),
         "metrics": metrics,
         "artifacts": [],
         "errors": [] if status == "PASS" else ["forced failure"],
@@ -57,9 +99,15 @@ def sample_metrics(suite: str, *, pushed: bool = False, mode: str = "pr") -> Dic
             "unsafe_code_forbid_crates": len(evidence_lib.EXPECTED_WORKSPACE_CRATES),
             "unsafe_occurrences_found": 0,
             "tests": {
-                "total_passed": 250,
-                "total_failed": 0,
-                "by_crate": {c: {"exit_code": 0, "passed": 10, "failed": 0} for c in evidence_lib.EXPECTED_WORKSPACE_CRATES},
+                "total_passed": 10 * len(evidence_lib.EXPECTED_WORKSPACE_CRATES),
+                "total_targets": len(evidence_lib.EXPECTED_WORKSPACE_CRATES),
+                "total_failed": 0, "total_ignored": 0, "total_filtered_out": 0,
+                "by_crate": {
+                    c: {"exit_code": 0, "passed": 10, "failed": 0, "ignored": 0, "filtered_out": 0,
+                        "targets": [{"name": "src/lib.rs", "outcome": "ok", "passed": 10, "failed": 0,
+                                     "ignored": 0, "filtered_out": 0}]}
+                    for c in evidence_lib.EXPECTED_WORKSPACE_CRATES
+                },
             },
         }
     if suite == "formal-proofs":
@@ -75,6 +123,7 @@ def sample_metrics(suite: str, *, pushed: bool = False, mode: str = "pr") -> Dic
             "proof_09_open_factory.smt2": 12,
         }
         return {
+            "review": review_evidence.expected(),
             "proof_files": len(proof_counts),
             "total_theorems": sum(proof_counts.values()),
             "unsat_count": sum(proof_counts.values()),
@@ -115,11 +164,14 @@ def sample_metrics(suite: str, *, pushed: bool = False, mode: str = "pr") -> Dic
                 {"file": "examples/swarm-research-review.yaml", "kind": "swarm", "valid": True, "hash": SAMPLE_DIGEST},
                 {"file": "examples/swarm-software-factory.yaml", "kind": "swarm", "valid": True, "hash": SAMPLE_DIGEST},
                 {"file": "examples/swarm-modular-factory.yaml", "kind": "swarm", "valid": True, "hash": SAMPLE_DIGEST},
+                {"file": "examples/eval-compliance.yaml", "kind": "eval", "valid": True, "hash": SAMPLE_DIGEST},
+                {"file": "examples/eval-software-factory.yaml", "kind": "eval", "valid": True, "hash": SAMPLE_DIGEST},
                 {"file": "examples/open-factory", "kind": "factory", "valid": True, "hash": SAMPLE_DIGEST},
             ],
         }
     if suite == "postgres-integration":
         return {
+            "pool_tests": {"exit_code": 0, "passed": sorted(postgres_pools.REQUIRED)},
             "healthz_status": 200,
             "readyz_pqc_signer": "Ed25519+ML-DSA-65",
             "openapi_bytes": 42000,
@@ -147,9 +199,16 @@ def sample_metrics(suite: str, *, pushed: bool = False, mode: str = "pr") -> Dic
             "daemon_lifecycle_verified": True,
         }
     if suite == "container" or suite.startswith("container-"):
+        platform = "linux/arm64" if suite == "container-arm64" else "linux/amd64"
         return {
+            "image": f"{IMAGE}@sha256:{SAMPLE_DIGEST}",
             "config_user": "65532:65532",
-            "non_root_uid": 65532,
+            "runtime_platform": platform,
+            "runtime_sha256": SAMPLE_DIGEST,
+            "published_runtime_sha256": SAMPLE_DIGEST,
+            "runtime_manifest": f"{IMAGE}@{PLATFORM_DIGESTS[platform]}",
+            "spdx_subject_digest": PLATFORM_DIGESTS["linux/amd64"],
+            "non_root_uid": -1 if suite == "container" and pushed else 65532,
             "distroless_no_shell": True,
             "public_metrics_isolated_404": True,
             "audit_verify_fail_closed_rejected": True,
@@ -158,7 +217,8 @@ def sample_metrics(suite: str, *, pushed: bool = False, mode: str = "pr") -> Dic
             "trivy": {"critical": 0, "high": 0, "medium": 0, "low": 0, "secrets": 0, "report_sha256": SAMPLE_DIGEST},
             "ghcr": {
                 "pushed": pushed if suite == "container" else False,
-                "image": "ghcr.io/cobordum/cobordum",
+                "image": IMAGE,
+                "platform_digests": PLATFORM_DIGESTS,
                 "digest": f"sha256:{SAMPLE_DIGEST}" if (pushed and suite == "container") else "",
                 "tags": ["main", "edge"] if (pushed and suite == "container") else [],
                 "verified_platforms": ["linux/amd64", "linux/arm64"] if (pushed and suite == "container") else [],
@@ -197,12 +257,28 @@ def write_full_bundle(
     ]
     if mode == "local":
         suite_names = ["rust-quality", "formal-proofs", "infra-contracts", "binary-x86_64-unknown-linux-gnu"]
+    elif mode in ("main", "release"):
+        suite_names.extend(["container-amd64", "container-arm64"])
+
+    def extra(filename: str, document: Dict[str, Any]) -> str:
+        path = tmp / "extras" / filename
+        evidence_lib.write_json(path, document)
+        return evidence_lib.sha256_file(path)
 
     overrides = overrides or {}
     for name in suite_names:
         if name in overrides and overrides[name] is None:
             continue
         payload = overrides.get(name) or make_suite(name, sample_metrics(name, pushed=pushed, mode=mode), git_sha=git_sha)
+        if mode in ("main", "release"):
+            metrics = payload["metrics"]
+            if name == "formal-proofs":
+                metrics["formal_evidence_sha256"] = extra("evidence.json", {"formal": True})
+            if name == "security":
+                metrics["sbom_sha256"] = extra("cobordum-cyclonedx.json", {"bomFormat": "CycloneDX"})
+            if name == "container":
+                metrics["trivy"]["report_sha256"] = extra("trivy-container.json", {"Results": [{"Target": IMAGE}]})
+                metrics["spdx_sha256"] = extra("container-spdx.json", spdx_fixture())
         evidence_lib.write_json(suites_dir / f"{name}.json", payload)
 
     for name, payload in (extra_suites or {}).items():
@@ -229,6 +305,137 @@ def write_full_bundle(
 
 
 class TestEvidenceTools(unittest.TestCase):
+    def test_summary_rejects_missing_or_mixed_run_suites(self) -> None:
+        for field in ("git_ref", "workflow_run_id", "missing"):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as td:
+                suite = make_suite("security", sample_metrics("security"))
+                suite[field] = "different"
+                mp = write_full_bundle(
+                    Path(td), mode="pr", overrides={"security": None if field == "missing" else suite}
+                )
+                self.assertEqual(json.loads(mp.read_text())["verdict"], "FAIL")
+                errors = verify_evidence.verify_bundle(mp, mode="pr")
+                reason = "Missing required suite" if field == "missing" else field
+                self.assertTrue(any(reason in e for e in errors), errors)
+                self.assertIn(reason, render_evidence_summary.render_markdown(mp))
+
+    def test_trivy_requires_results_and_missing_shell_requires_specific_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "trivy.json"
+            for bad in ({}, {"Results": []}, {"Results": [{}]}, {"Results": [{"Target": "image", "Secrets": 0}]}):
+                evidence_lib.write_json(path, bad)
+                with self.assertRaises(ValueError):
+                    collect_container_evidence.parse_trivy_json(path)
+            evidence_lib.write_json(path, {"Results": [{"Target": "image"}]})
+            self.assertEqual(collect_container_evidence.parse_trivy_json(path)["high"], 0)
+            result = {"Target": "image", "Vulnerabilities": [{"Severity": "HIGH"}], "Secrets": [{}]}
+            evidence_lib.write_json(path, {"Results": [result]})
+            counts = collect_container_evidence.parse_trivy_json(path)
+            self.assertEqual((counts["high"], counts["secrets"]), (1, 1))
+        self.assertFalse(collect_container_evidence.missing_shell(125, "Cannot connect to Docker"))
+        self.assertFalse(collect_container_evidence.missing_shell(126, "exec /bin/sh: permission denied"))
+        self.assertTrue(collect_container_evidence.missing_shell(127, "stat /bin/sh: no such file or directory"))
+
+    def test_overlay_roles_reject_missing_or_swapped_sandbox_workers(self) -> None:
+        check = collect_infra_contracts.check_overlay_roles
+        workers = [
+            f"kind: Deployment\nmetadata:\n  name: cobordum-{role}-worker\n"
+            f"        cobordum.io/zone: {role}-sandbox\n        - {role}-worker\n"
+            f"        - secretRef:\n            name: cobordum-{role}-secrets\n"
+            for role in ("llm", "exec")
+        ]
+        self.assertEqual(check("production", workers), [])
+        self.assertTrue(check("production", workers[:1]))
+        self.assertTrue(check("production", [workers[0].replace("llm-secrets", "exec-secrets"), workers[1]]))
+        self.assertTrue(check("local-kind", []))
+        seed = "  COBORDUM_PQC_SIGNING_SEED_B64: " + ("A" * 43) + "=\n"
+        self.assertEqual(check("local-kind", [seed]), [])
+        self.assertTrue(check("local-kind", [seed, "apiVersion: monitoring.coreos.com/v1"]))
+
+    def test_pool_runner_requires_explicit_database_and_all_named_successes(self) -> None:
+        deployment = "postgres://example.invalid/deployment"
+        isolated = "postgresql://example.invalid/tests"
+        ambient = {"COBORDUM_DATABASE_URL": deployment, "COBORDUM_TEST_ACCESS_DATABASE_URL": deployment}
+        names = sorted(postgres_pools.REQUIRED)
+        lines = [f"test {name} ... ok\n" for name in names]
+        with patch.dict(os.environ, ambient, clear=True), patch.object(postgres_pools, "run_cmd") as cargo, \
+                patch("builtins.print"):
+            self.assertTrue(postgres_pools.run()[2])
+            cargo.assert_not_called()
+            os.environ["COBORDUM_TEST_POSTGRES_URL"] = isolated
+            cargo.return_value = (0, "".join(lines) + "test another_case ... ok\n", "", 4.5)
+            result, elapsed, errors = postgres_pools.run()
+            self.assertEqual((result, elapsed, errors), ({"exit_code": 0, "passed": names}, 4.5, []))
+            argv = cargo.call_args.args[0]
+            self.assertTrue({"--locked", "--workspace", "--ignored", "_pools", "--test-threads=1"} <= set(argv))
+            self.assertNotIn(isolated, " ".join(argv))
+            env = cargo.call_args.kwargs["env"]
+            self.assertNotIn("COBORDUM_DATABASE_URL", env)
+            for service in ("ACCESS", "MEMORY", "MACHINE"):
+                self.assertEqual(env[f"COBORDUM_TEST_{service}_DATABASE_URL"], isolated)
+            self.assertEqual(os.environ["COBORDUM_DATABASE_URL"], deployment)
+            for status, output in (
+                (0, []), (0, lines[1:]), (0, lines + lines[:1]), (0, lines[:1] * len(lines)),
+                (0, lines[1:] + [lines[0].replace("... ok", "... ignored")]), (101, lines),
+            ):
+                cargo.return_value = (status, "".join(output), "", 1.0)
+                self.assertTrue(postgres_pools.run()[2])
+            cargo.side_effect = FileNotFoundError()
+            self.assertTrue(postgres_pools.run()[2])
+
+    def test_pool_evidence_rejects_missing_names_and_inconsistent_exits(self) -> None:
+        suite = "postgres-integration"
+        names = sorted(postgres_pools.REQUIRED)
+
+        def verify(data, mode):
+            errors = []
+            verify_evidence.verify_suite_domain_invariants(suite, data, mode, errors)
+            return errors
+
+        for mode in ("local", "pr", "main", "release"):
+            metrics = sample_metrics(suite, mode=mode)
+            data = make_suite(suite, metrics)
+            self.assertEqual(verify(data, mode), [])
+            summary = render_evidence_summary.key_metrics_summary(suite, metrics)
+            self.assertIn(f"pool tests passed={len(names)}", summary)
+            smoke = {k: v for k, v in metrics.items() if k != "pool_tests"}
+            self.assertEqual(bool(verify(make_suite(suite, smoke), mode)), mode != "local")
+            self.assertTrue(verify({**data, "metrics": smoke}, mode))
+            self.assertTrue(verify({**make_suite(suite, smoke), "metrics": metrics}, mode))
+            for missing in names:
+                metrics["pool_tests"] = {"exit_code": 0, "passed": [n for n in names if n != missing]}
+                self.assertTrue(any(missing in err for err in verify(data, mode)))
+            for malformed in (None, {}, {"passed": names}, {"exit_code": False, "passed": names},
+                              {"exit_code": 1, "passed": names}, {"exit_code": 0, "passed": names + [None]},
+                              {"exit_code": 0, "passed": names + names[:1]}):
+                metrics["pool_tests"] = malformed
+                self.assertTrue(verify(data, mode), (mode, malformed))
+
+    def test_duplicate_check_ids_and_json_fields_fail_collection_and_replay(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            formal = make_suite("formal-proofs", sample_metrics("formal-proofs"))
+            formal["checks"].append(formal["checks"][-1])
+            manifest = write_full_bundle(root, mode="local", overrides={"formal-proofs": formal})
+            self.assertEqual(evidence_lib.read_json(manifest)["verdict"], "FAIL")
+            errors = verify_evidence.verify_bundle(manifest, mode="local")
+            self.assertTrue(any("check IDs" in msg for msg in errors), errors)
+            manifest = write_full_bundle(root, mode="local")
+            original = manifest.read_text()
+            manifest.write_text(original.replace("{", '{"verdict":"FAIL",', 1))
+            errors = verify_evidence.verify_bundle(manifest, mode="local")
+            self.assertTrue(any("duplicate JSON key" in msg for msg in errors), errors)
+            manifest.write_text(original)
+            suite = root / "suites" / "formal-proofs.json"
+            suite.write_text(suite.read_text().replace('"core_controls":', '"core_controls": 0, "core_controls":', 1))
+            with patch.object(sys, "argv", ["collect", "--mode", "local", "--input-dir", str(root / "suites"),
+                                           "--output-manifest", str(manifest), "--git-sha", SAMPLE_SHA,
+                                           "--git-ref", "refs/heads/main", "--workflow-run-id", "999"]):
+                collect_evidence.main()
+            self.assertEqual(evidence_lib.read_json(manifest)["verdict"], "FAIL")
+            errors = verify_evidence.verify_bundle(manifest, mode="local")
+            self.assertTrue(any("duplicate JSON key" in msg for msg in errors), errors)
+
     def test_valid_bundle_passes_all_modes(self) -> None:
         for mode, pushed in (("local", False), ("pr", False), ("main", True), ("release", True)):
             with tempfile.TemporaryDirectory() as td:
@@ -241,6 +448,143 @@ class TestEvidenceTools(unittest.TestCase):
                 )
                 self.assertEqual(errs, [], f"mode={mode} unexpected errors: {errs}")
 
+    def test_smoke_checks_are_required_for_the_exercised_mode_and_target(self) -> None:
+        for mode in ("local", "pr", "main", "release"):
+            pushed = mode in ("main", "release")
+            names = ["binary-" + t for t in package_release.TARGET_META] + ["container", "postgres-integration"]
+            if pushed:
+                names.extend(["container-amd64", "container-arm64"])
+            for name in names:
+                metrics = sample_metrics(name, mode=mode, pushed=pushed)
+                if mode == "local" and name == "container":
+                    metrics["trivy"] = None  # optional for a local smoke
+                data = make_suite(name, metrics)
+                with self.subTest(mode=mode, suite=name):
+                    errors = []
+                    verify_evidence.verify_suite_domain_invariants(name, data, mode, errors)
+                    self.assertEqual(errors, [])
+                for check in data["checks"]:
+                    with self.subTest(mode=mode, suite=name, missing=check["id"]):
+                        errors = []
+                        partial = {**data, "checks": [c for c in data["checks"] if c != check]}
+                        verify_evidence.verify_suite_domain_invariants(name, partial, mode, errors)
+                        self.assertTrue(any(f"missing required check id: {check['id']}" in e for e in errors), errors)
+
+    def test_incomplete_or_inconsistent_crate_evidence_fails_collection_and_replay(self) -> None:
+        for case in ("missing_fields", "target_missing", "target_count", "crate_count", "aggregate", "boolean"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                m = sample_metrics("rust-quality")
+                tests = m["tests"]
+                crate = tests["by_crate"]["cobordum-cli"]
+                if case == "missing_fields":
+                    crate.clear()
+                elif case == "target_missing":
+                    crate["targets"].clear()
+                elif case == "target_count":
+                    crate["targets"][0]["passed"] -= 1
+                elif case == "crate_count":
+                    crate["filtered_out"] += 1
+                elif case == "aggregate":
+                    tests["total_targets"] += 1
+                else:
+                    crate["exit_code"] = False
+                mp = write_full_bundle(Path(td), mode="local", overrides={"rust-quality": make_suite("rust-quality", m)})
+                self.assertEqual(json.loads(mp.read_bytes())["verdict"], "FAIL")
+                errors = verify_evidence.verify_bundle(mp, mode="local")
+                self.assertTrue(any("[rust-quality]" in e for e in errors), errors)
+
+    def test_verifier_rejects_lossy_conversion_of_evidence_counters(self) -> None:
+        for suite, field, value in [
+            ("formal-proofs", "sat_count", 0.9),
+            ("formal-proofs", "error_count", False),
+            ("formal-proofs", "total_theorems", "67"),
+            ("postgres-integration", "healthz_status", 200.1),
+            ("binary-aarch64-apple-darwin", "daemon_size_bytes", True),
+        ]:
+            with self.subTest(suite=suite, field=field):
+                metrics = {**sample_metrics(suite), field: value}
+                errors = []
+                verify_evidence.verify_suite_domain_invariants(suite, make_suite(suite, metrics), "pr", errors)
+                self.assertTrue(errors)
+
+    def test_cd_requires_all_companions_even_without_an_extras_directory(self) -> None:
+        for mode in ("main", "release"):
+            with tempfile.TemporaryDirectory() as td:
+                mp = write_full_bundle(Path(td), mode=mode, pushed=True)
+                extras = mp.parent / "extras"
+                for path in extras.glob("*.json"):
+                    raw = path.read_bytes()
+                    path.unlink()
+                    errors = verify_evidence.verify_bundle(mp, mode=mode, expected_git_sha=SAMPLE_SHA)
+                    self.assertTrue(any(f"Missing required companion extras/{path.name}" in e for e in errors), errors)
+                    path.write_bytes(raw + b" ")
+                    errors = verify_evidence.verify_bundle(mp, mode=mode, expected_git_sha=SAMPLE_SHA)
+                    self.assertTrue(any(f"extras/{path.name} digest mismatch" in e for e in errors), errors)
+                    path.write_bytes(raw)
+                extras.rename(mp.parent / "hidden")
+                errors = verify_evidence.verify_bundle(mp, mode=mode, expected_git_sha=SAMPLE_SHA)
+                self.assertEqual(sum("Missing required companion" in e for e in errors), 4, errors)
+
+    def test_collector_records_only_matching_container_spdx(self) -> None:
+        index = {"manifests": [
+            {"platform": {"os": "linux", "architecture": name.split("/")[1]}, "digest": digest}
+            for name, digest in PLATFORM_DIGESTS.items()
+        ]}
+        with tempfile.TemporaryDirectory() as td:
+            out, spdx = Path(td) / "container.json", Path(td) / "container-spdx.json"
+            args = [
+                "collect_container_evidence.py", "--pushed", "--skip-runtime", "--ghcr-image", IMAGE,
+                "--ghcr-digest", f"sha256:{SAMPLE_DIGEST}", "--ghcr-tags", "edge",
+                "--image", f"{IMAGE}@sha256:{SAMPLE_DIGEST}", "--platforms", ",".join(PLATFORM_DIGESTS),
+                "--output", str(out), "--spdx-json", str(spdx), "--git-sha", SAMPLE_SHA,
+            ]
+            result = (0, json.dumps(index), "", 1)
+            with patch.object(sys, "argv", args), patch.object(collect_container_evidence, "run_cmd", return_value=result):
+                self.assertEqual(collect_container_evidence.main(), 1)
+                evidence_lib.write_json(spdx, spdx_fixture("3" * 64))
+                self.assertEqual(collect_container_evidence.main(), 1)
+                for checksum in (SAMPLE_DIGEST, "1" * 64, "2" * 64):
+                    evidence_lib.write_json(spdx, spdx_fixture(checksum))
+                    self.assertEqual(collect_container_evidence.main(), 0)
+                    metrics = json.loads(out.read_bytes())["metrics"]
+                    self.assertEqual(metrics["spdx_sha256"], evidence_lib.sha256_file(spdx))
+                    self.assertEqual(metrics["spdx_subject_digest"], f"sha256:{checksum}")
+                    self.assertEqual(metrics["ghcr"]["platform_digests"], PLATFORM_DIGESTS)
+
+    def test_spdx_requires_a_matching_published_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mp = write_full_bundle(Path(td), mode="release", pushed=True)
+            path = mp.parent / "extras" / "container-spdx.json"
+            metrics = sample_metrics("container", pushed=True, mode="release")
+            for checksum in (SAMPLE_DIGEST, "1" * 64, "2" * 64):
+                evidence_lib.write_json(path, spdx_fixture(checksum))
+                metrics["spdx_subject_digest"] = f"sha256:{checksum}"
+                self.assertEqual(evidence_lib.container_spdx_sha256(path, metrics), evidence_lib.sha256_file(path))
+            numeric = spdx_fixture()
+            numeric["packages"][0]["checksums"][0]["checksumValue"] = int("1" * 64)
+            for bad in [
+                b"invalid", b"{}", b"[]", json.dumps({**spdx_fixture(), "name": 1}).encode(),
+                json.dumps(numeric).encode(), json.dumps(spdx_fixture("3" * 64)).encode(),
+            ]:
+                path.write_bytes(bad)
+                errors = verify_evidence.verify_bundle(mp, mode="release", expected_git_sha=SAMPLE_SHA)
+                self.assertTrue(any("Invalid companion extras/container-spdx.json" in e for e in errors), errors)
+            evidence_lib.write_json(path, spdx_fixture())
+            with self.assertRaises(ValueError):
+                evidence_lib.container_spdx_sha256(path, {**metrics, "image": "different"})
+
+    def test_cd_rejects_attesting_a_child_sbom_to_a_different_manifest(self) -> None:
+        for subject in (None, f"sha256:{SAMPLE_DIGEST}", PLATFORM_DIGESTS["linux/arm64"]):
+            with self.subTest(subject=subject), tempfile.TemporaryDirectory() as td:
+                metrics = sample_metrics("container", pushed=True)
+                metrics["spdx_subject_digest"] = subject
+                mp = write_full_bundle(
+                    Path(td), mode="main", pushed=True,
+                    overrides={"container": make_suite("container", metrics)},
+                )
+                errors = verify_evidence.verify_bundle(mp, mode="main")
+                self.assertTrue(any("SPDX subject" in e for e in errors), errors)
+
     def test_rejects_tampered_suite_file_digest(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
@@ -249,6 +593,23 @@ class TestEvidenceTools(unittest.TestCase):
             fp.write_text(fp.read_text(encoding="utf-8") + " ", encoding="utf-8")
             errs = verify_evidence.verify_bundle(mp, mode="pr", expected_git_sha=SAMPLE_SHA)
             self.assertTrue(any("Tampered suite file digest" in e for e in errs), errs)
+
+    def test_local_checkout_state_is_reported_and_bound_to_the_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = write_full_bundle(Path(td), mode="local")
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["local_checkout"], "unknown")
+            manifest["local_checkout"] = "modified"
+            manifest["manifest_fingerprint_sha256"] = evidence_lib.compute_manifest_fingerprint(manifest)
+            evidence_lib.write_json(path, manifest)
+            self.assertEqual(verify_evidence.verify_bundle(path, mode="local"), [])
+            summary = render_evidence_summary.render_markdown(path)
+            self.assertIn("**Base commit**", summary)
+            self.assertIn("**Local checkout**: `modified`", summary)
+            manifest["local_checkout"] = "clean"
+            evidence_lib.write_json(path, manifest)
+            errors = verify_evidence.verify_bundle(path, mode="local")
+            self.assertTrue(any("Manifest fingerprint mismatch" in e for e in errors), errors)
 
     def test_rejects_tampered_manifest_fingerprint(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -301,6 +662,53 @@ class TestEvidenceTools(unittest.TestCase):
             self.assertTrue(any("total_passed must be > 0" in e for e in errs), errs)
             self.assertTrue(any("missing required check id: rustfmt" in e for e in errs), errs)
 
+    def test_review_evidence_requires_the_inputs_controls_and_compiled_comparisons(self) -> None:
+        suite = "formal-proofs"
+
+        def verify(data):
+            errors = []
+            verify_evidence.verify_suite_domain_invariants(suite, data, "pr", errors)
+            return errors
+
+        template = make_suite(suite, sample_metrics(suite))
+        self.assertEqual(verify(template), [])
+        summary = render_evidence_summary.key_metrics_summary(suite, template["metrics"])
+        self.assertIn("348 unsat in 45 files", summary)
+        self.assertIn("47,756 Rust comparisons", summary)
+        for check in template["checks"]:
+            if "exit_code" not in check["details"]:
+                continue
+            for value in (1, False, None, 0.0):
+                with self.subTest(check=check["id"], exit=value):
+                    check["details"]["exit_code"] = value
+                    self.assertTrue(any(check["id"] in e for e in verify(template)))
+            check["details"]["exit_code"] = 0
+
+        for path, replacement in [
+            ((), None),
+            (("expected_sha256",), SAMPLE_DIGEST),
+            (("core_controls",), 61),
+            (("models", "checkpoint.smt2"), None),
+            (("models", "resume_stack.smt2", "sha256"), SAMPLE_DIGEST),
+            (("models", "stage_context.smt2", "sat_prefixes"), 0),
+            (("models", "benchmark.smt2", "sat"), 0),
+            (("models", "queue.smt2", "unsat"), False),
+            (("rust_comparisons", "17.resume_entry"), None),
+            (("rust_comparisons", "17.resume_entry"), 700.0),
+            (("rust_comparisons", "18.transition_outcome"), 1187),
+        ]:
+            data = json.loads(json.dumps(template))
+            record = data["metrics"]
+            keys = ("review", *path)
+            for key in keys[:-1]:
+                record = record[key]
+            if replacement is None:
+                del record[keys[-1]]
+            else:
+                record[keys[-1]] = replacement
+            with self.subTest(path=path, replacement=replacement):
+                self.assertTrue(any("review" in e for e in verify(data)))
+
     def test_rejects_formal_theorem_regression_and_missing_z3_run_check(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             m = sample_metrics("formal-proofs")
@@ -334,14 +742,16 @@ class TestEvidenceTools(unittest.TestCase):
             errs = verify_evidence.verify_bundle(mp, mode="local", expected_git_sha=SAMPLE_SHA)
             self.assertTrue(any("proof_digests unsat sum=63 != total_theorems=67" in e for e in errs), errs)
 
-        # Reject infra-contracts missing examples/open-factory or < 7 examples
+        # Reject a missing example, even when the count is intact.
         with tempfile.TemporaryDirectory() as td:
             ic = sample_metrics("infra-contracts")
-            ic["examples_validated"] = [e for e in ic["examples_validated"] if e["file"] != "examples/open-factory"]
+            ic["examples_validated"][-1] = dict(ic["examples_validated"][0])
+            ic["examples_validated"][-2]["kind"] = "agent"
             mp = write_full_bundle(Path(td), mode="local", overrides={"infra-contracts": make_suite("infra-contracts", ic)})
             errs = verify_evidence.verify_bundle(mp, mode="local", expected_git_sha=SAMPLE_SHA)
             self.assertTrue(any("examples/open-factory" in e for e in errs), errs)
-            self.assertTrue(any(">= 7 valid manifests" in e for e in errs), errs)
+            self.assertTrue(any("duplicate example" in e for e in errs), errs)
+            self.assertTrue(any("eval-software-factory.yaml" in e for e in errs), errs)
 
     def test_rejects_pr_container_bypass_high_cve_missing_trivy_and_pr_push(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -361,19 +771,152 @@ class TestEvidenceTools(unittest.TestCase):
             errs = verify_evidence.verify_bundle(mp, mode="pr", expected_git_sha=SAMPLE_SHA)
             self.assertTrue(any("Trivy high vulnerabilities" in e for e in errs), errs)
 
-    def test_rejects_main_container_skip_runtime_without_both_arch_suites(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            m = sample_metrics("container", pushed=True, mode="main")
-            m["non_root_uid"] = -1
-            mp = write_full_bundle(
-                Path(td),
-                mode="main",
-                pushed=True,
-                overrides={"container": make_suite("container", m)},
-                extra_suites={"container-amd64": make_suite("container-amd64", sample_metrics("container-amd64"))},
-            )
-            errs = verify_evidence.verify_bundle(mp, mode="main", expected_git_sha=SAMPLE_SHA)
-            self.assertTrue(any("container-arm64" in e for e in errs), errs)
+    def test_cd_requires_both_native_suites_even_if_the_summary_ran_locally(self) -> None:
+        for mode in ("main", "release"):
+            for uid in (-1, 65532):
+                for arch in ("container-amd64", "container-arm64"):
+                    with self.subTest(mode=mode, uid=uid, arch=arch), tempfile.TemporaryDirectory() as td:
+                        metrics = sample_metrics("container", pushed=True, mode=mode)
+                        metrics["non_root_uid"] = uid
+                        mp = write_full_bundle(
+                            Path(td), mode=mode, pushed=True,
+                            overrides={"container": make_suite("container", metrics), arch: None},
+                        )
+                        errors = verify_evidence.verify_bundle(mp, mode=mode, expected_git_sha=SAMPLE_SHA)
+                        self.assertTrue(any(arch in e for e in errors), errors)
+
+    def test_native_runtime_comparison_checks_ordered_layers_config_and_platform(self) -> None:
+        layers = ["sha256:" + digit * 64 for digit in "12"]
+        image = {
+            "Os": "linux", "Architecture": "amd64",
+            "Config": {"Entrypoint": ["/app"], "Env": ["A=B"]},
+            "RootFS": {"Type": "layers", "Layers": layers},
+        }
+        local = container_runtime.runtime_sha256(image)
+        # Registry and Docker metadata can differ without affecting the runtime.
+        self.assertEqual(local, container_runtime.runtime_sha256({
+            **image, "Id": "different", "RepoTags": [], "Config": {"Env": ["A=B"], "Entrypoint": ["/app"]},
+        }))
+        for change in [
+            {"RootFS": {"Type": "layers", "Layers": layers[::-1]}},
+            {"Config": {**image["Config"], "Entrypoint": ["/other"]}},
+            {"Config": {**image["Config"], "Env": ["A=C"]}},
+            {"Architecture": "arm64"},
+        ]:
+            with self.subTest(change=change):
+                self.assertNotEqual(local, container_runtime.runtime_sha256({**image, **change}))
+        for invalid in [[], ["bad"], None]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                container_runtime.runtime_sha256({**image, "RootFS": {"Type": "layers", "Layers": invalid}})
+
+    def test_native_binding_reads_only_the_pushed_runtime_by_digest(self) -> None:
+        pushed = "sha256:" + "8" * 64
+        digest = PLATFORM_DIGESTS["linux/arm64"]
+        child = {"platform": {"os": "linux", "architecture": "arm64"}, "digest": digest}
+        attestation = {"platform": {"os": "unknown", "architecture": "unknown"}, "digest": "sha256:" + "0" * 64}
+        image = {
+            "Os": "linux", "Architecture": "arm64", "Config": {"User": "65532:65532"},
+            "RootFS": {"Type": "layers", "Layers": ["sha256:" + "4" * 64]},
+        }
+        for children, pull_rc, remote, valid in [
+            ([attestation, child], 0, image, True),
+            ([attestation], 0, image, False),
+            ([child, child], 0, image, False),
+            ([{**child, "digest": "bad"}], 0, image, False),
+            ([{**child, "platform": {"os": "linux", "architecture": "amd64"}}], 0, image, False),
+            ([child], 1, image, False),
+            ([child], 0, {**image, "Config": {"User": "0"}}, False),
+        ]:
+            with self.subTest(children=children, pull=pull_rc, valid=valid), tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "native.json"
+                metrics = {"runtime_platform": "linux/arm64", "runtime_sha256": container_runtime.runtime_sha256(image)}
+                suite = make_suite("container-arm64", metrics)
+                check = "published_runtime_matches_local"
+                suite["checks"] = [c for c in suite["checks"] if c["id"] != check]
+                evidence_lib.write_json(path, suite)
+                args = ["container_runtime.py", "--suite", str(path), "--image", IMAGE,
+                        "--digest", pushed, "--platform", "linux/arm64"]
+                commands = [
+                    (0, json.dumps({"manifests": children}), "", 1),
+                    (pull_rc, "", "pull failed", 1),
+                    (0, json.dumps([remote]), "", 1),
+                ]
+                with patch.object(sys, "argv", args), patch.object(container_runtime, "run_cmd", side_effect=commands) as run:
+                    self.assertEqual(container_runtime.main(), 0 if valid else 1)
+                result = json.loads(path.read_bytes())
+                self.assertEqual(result["status"], "PASS" if valid else "FAIL")
+                self.assertEqual(result["checks"][-1]["id"], check)
+                self.assertEqual(result["checks"][-1]["status"], result["status"])
+                if valid:
+                    ref = f"{IMAGE}@{digest}"
+                    self.assertEqual(result["metrics"]["runtime_manifest"], ref)
+                    self.assertEqual(result["metrics"]["published_runtime_sha256"], metrics["runtime_sha256"])
+                    self.assertEqual([call.args[0] for call in run.call_args_list], [
+                        ["docker", "buildx", "imagetools", "inspect", "--raw", f"{IMAGE}@{pushed}"],
+                        ["docker", "pull", "--platform", "linux/arm64", ref],
+                        ["docker", "image", "inspect", ref],
+                    ])
+                elif pull_rc:
+                    self.assertEqual(run.call_count, 2)
+                elif children != [child]:
+                    self.assertEqual(run.call_count, 1)
+
+    def test_cd_binds_tested_runtimes_to_the_merged_index(self) -> None:
+        for field, altered in [
+            ("runtime_manifest", f"{IMAGE}@{PLATFORM_DIGESTS['linux/amd64']}"),
+            ("runtime_manifest", f"{IMAGE}-stale@{PLATFORM_DIGESTS['linux/arm64']}"),
+            ("runtime_sha256", "9" * 64),
+            ("published_runtime_sha256", "9" * 64),
+            ("published_runtime_sha256", None),
+        ]:
+            with self.subTest(field=field, altered=altered), tempfile.TemporaryDirectory() as td:
+                arm = sample_metrics("container-arm64")
+                arm[field] = altered
+                mp = write_full_bundle(
+                    Path(td), mode="release", pushed=True,
+                    overrides={"container-arm64": make_suite("container-arm64", arm)},
+                )
+                errors = verify_evidence.verify_bundle(mp, mode="release")
+                self.assertTrue(any("container-arm64" in e and "runtime" in e for e in errors), errors)
+
+    def test_cd_rejects_non_distinct_or_unexpected_runtime_manifests(self) -> None:
+        for replacement in [
+            {"linux/arm64": PLATFORM_DIGESTS["linux/amd64"]},
+            {"linux/arm64": f"sha256:{SAMPLE_DIGEST}"},
+            {"linux/extra": "sha256:" + "3" * 64},
+        ]:
+            with self.subTest(replacement=replacement), tempfile.TemporaryDirectory() as td:
+                metrics = sample_metrics("container", pushed=True, mode="main")
+                manifests = {**PLATFORM_DIGESTS, **replacement}
+                metrics["ghcr"].update(platform_digests=manifests, verified_platforms=sorted(manifests))
+                mp = write_full_bundle(
+                    Path(td), mode="main", pushed=True,
+                    overrides={"container": make_suite("container", metrics)},
+                )
+                errors = verify_evidence.verify_bundle(mp, mode="main")
+                self.assertTrue(any("invalid published image or platform digests" in e for e in errors), errors)
+
+    def test_clean_container_shutdown_requires_successful_stop_and_confirmed_exit(self) -> None:
+        stopped = {"Status": "exited", "Running": False, "ExitCode": 0, "OOMKilled": False}
+        for stop_rc, inspect_rc, state, expected in [
+            (0, 0, stopped, True),
+            (1, 0, stopped, False),
+            (0, 1, stopped, False),
+            (0, 0, {**stopped, "Running": True}, False),
+            (0, 0, {**stopped, "Status": "running"}, False),
+            (0, 0, {**stopped, "ExitCode": 137}, False),
+            (0, 0, {**stopped, "OOMKilled": True}, False),
+            (0, 0, {**stopped, "ExitCode": False}, False),
+            (0, 0, None, False),
+            (0, 0, "", False),
+        ]:
+            payload = state if isinstance(state, str) else json.dumps(state)
+            commands = [(stop_rc, "", "", 1), (inspect_rc, payload, "", 1)]
+            with self.subTest(commands=commands), patch.object(
+                collect_container_evidence, "run_cmd", side_effect=commands
+            ) as run:
+                self.assertIs(collect_container_evidence.stop_cleanly("test-app"), expected)
+                self.assertEqual(run.call_args_list[0].args[0], ["docker", "stop", "-t", "35", "test-app"])
 
     def test_rejects_musl_without_static_verification_and_untracked_suite_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -411,7 +954,6 @@ class TestEvidenceTools(unittest.TestCase):
             p = Path(td)
             mp = write_full_bundle(p, mode="main", pushed=True)
             extras = p / "extras"
-            extras.mkdir()
             (extras / "cobordum-cyclonedx.json").write_text('{"tampered": true}', encoding="utf-8")
             errs = verify_evidence.verify_bundle(mp, mode="main", expected_git_sha=SAMPLE_SHA)
             self.assertTrue(any("extras/cobordum-cyclonedx.json" in e for e in errs), errs)
@@ -510,6 +1052,11 @@ class TestEvidenceTools(unittest.TestCase):
         self.assertNotIn("supersecret", red)
         self.assertNotIn("tok_1234567890", red)
         self.assertNotIn("cbdm_abcdef123456", red)
+        for kind in ("pat", "org", "daemon", "oauth"):
+            token = f"cobordum_{kind}_v1_{'A' * 43}_123456"
+            self.assertNotIn(token, evidence_lib.redact_secrets(f'{{"token": "{token}"}}'))
+        keys = 'COBORDUM_SECRET_ENCRYPTION_KEYS={"key": "fixture"}'
+        self.assertNotIn("fixture", evidence_lib.redact_secrets(keys))
 
     def test_package_release_manifest_enforces_expected_targets_and_no_stray_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -570,6 +1117,78 @@ class TestEvidenceTools(unittest.TestCase):
                 "x86_64-unknown-linux-musl",
             ]
             self.assertNotEqual(package_release.main(), 0)
+            self.assertTrue((out_dir / "target-meta-x86_64-unknown-linux-musl.json").exists())
+            self.assertFalse((out_dir / "release-manifest.json").exists())
+
+    def test_release_checks_installer_sidecars_and_both_smoked_binaries_before_publishing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            assets = root / "dist"
+            cli, daemon = root / "cli", root / "daemon"
+            cli.write_bytes(b"cli fixture")
+            daemon.write_bytes(b"daemon fixture")
+            target = "aarch64-apple-darwin"
+            args = Namespace(
+                target=target, version="0.1.0", cobordum_bin=cli, daemon_bin=daemon, out_dir=assets,
+                git_sha=SAMPLE_SHA, tag="v0.1.0", expected_targets=target, assets_dir=assets, evidence_dir=root,
+                download_base_url="https://example.invalid", container_image="", container_digest="",
+            )
+            self.assertEqual(package_release.cmd_package(args), 0)
+            meta_path = assets / f"target-meta-{target}.json"
+            meta = json.loads(meta_path.read_text())
+            name = f"binary-{target}"
+            metrics = sample_metrics(name, mode="release")
+            for binary, record in (
+                ("archive", meta["archive"]), ("cobordum", meta["binaries"]["cobordum"]),
+                ("daemon", meta["binaries"]["cobordum-daemon"]),
+            ):
+                for field in ("sha256", "size_bytes"):
+                    metrics[f"{binary}_{field}"] = record[field]
+            suite_path = root / f"{name}.json"
+            evidence_lib.write_json(suite_path, make_suite(name, metrics))
+            for sidecar in assets.glob("*.sha256"):
+                valid = sidecar.read_bytes()
+                sidecar.unlink()
+                self.assertNotEqual(package_release.cmd_manifest(args), 0)
+                sidecar.write_bytes(b"0" * 64 + b"  wrong\n")
+                self.assertNotEqual(package_release.cmd_manifest(args), 0)
+                sidecar.write_bytes(valid)
+            extra = assets / "extra.sha256"
+            extra.write_text("extra")
+            self.assertNotEqual(package_release.cmd_manifest(args), 0)
+            extra.unlink()
+            for field in ("daemon_sha256", "cobordum_sha256", "archive_size_bytes"):
+                evidence_lib.write_json(suite_path, make_suite(name, {**metrics, field: "invalid"}))
+                self.assertNotEqual(package_release.cmd_manifest(args), 0)
+                self.assertTrue(meta_path.exists())
+                self.assertFalse((assets / "release-manifest.json").exists())
+            evidence_lib.write_json(suite_path, make_suite(name, metrics))
+            args.container_image = IMAGE
+            args.container_digest = f"sha256:{SAMPLE_DIGEST}"
+            spdx = assets / "cobordum-container-spdx.sbom.json"
+            evidence_lib.write_json(spdx, spdx_fixture())
+            container = sample_metrics("container", pushed=True, mode="release")
+            container["spdx_sha256"] = evidence_lib.sha256_file(spdx)
+            evidence_lib.write_json(root / "container.json", make_suite("container", container))
+            spdx.write_bytes(spdx.read_bytes() + b" ")
+            self.assertNotEqual(package_release.cmd_manifest(args), 0)
+            evidence_lib.write_json(spdx, spdx_fixture())
+            args.container_image = IMAGE + "-stale"
+            self.assertNotEqual(package_release.cmd_manifest(args), 0)
+            self.assertFalse((assets / "release-manifest.json").exists())
+            args.container_image = IMAGE
+            stale = {**container, "spdx_subject_digest": args.container_digest}
+            evidence_lib.write_json(root / "container.json", make_suite("container", stale))
+            self.assertNotEqual(package_release.cmd_manifest(args), 0)
+            evidence_lib.write_json(root / "container.json", make_suite("container", container))
+            self.assertEqual(package_release.cmd_manifest(args), 0)
+            released = json.loads((assets / "release-manifest.json").read_bytes())["container"]
+            self.assertEqual(released["digest"], args.container_digest)
+            self.assertEqual(released["spdx_subject_digest"], PLATFORM_DIGESTS["linux/amd64"])
+            self.assertFalse(meta_path.exists())
+            checksums = (assets / "SHA256SUMS.txt").read_text()
+            for sidecar in assets.glob("*.sha256"):
+                self.assertIn(f"{evidence_lib.sha256_file(sidecar)}  {sidecar.name}\n", checksums)
 
     def test_cargo_test_output_parser_and_openapi_and_markdown_cap(self) -> None:
         sample = (
@@ -580,6 +1199,7 @@ class TestEvidenceTools(unittest.TestCase):
         )
         parsed = evidence_lib.parse_cargo_test_output(sample)
         self.assertEqual(parsed["passed"], 45)
+        self.assertEqual([t["name"] for t in parsed["targets"]], ["src/lib.rs", "doc-tests cobordum_domain"])
 
         with tempfile.TemporaryDirectory() as td:
             mp = write_full_bundle(Path(td), mode="main", pushed=True)

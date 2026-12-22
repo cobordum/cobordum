@@ -63,7 +63,7 @@ jobs:
           retention-days: 30
 
   formal-proofs:
-    name: "Z3 Formal Proofs (9 files, 67/67 unsat)"
+    name: "Z3 proofs, counterexamples and compiled Rust comparisons"
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -73,10 +73,17 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: "formal-proofs"
+
       - name: Install Z3 SMT solver
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends z3
+
+      - name: Exercise solver and evidence failure cases
+        run: python3 -m unittest discover -s scripts/ci -p 'test_review_models.py' -v
 
       - name: Run Z3 proofs and collect formal-proofs evidence
         run: |
@@ -186,11 +193,26 @@ jobs:
       - name: Build cobordum binary
         run: cargo build --locked --bin cobordum
 
+      - name: Exercise documented HTTP operations on SQLite and PostgreSQL
+        env:
+          PGPASSWORD: cobordum
+          COBORDUM_TEST_POSTGRES_URL: postgres://cobordum:cobordum@127.0.0.1:5432/http_contracts?sslmode=disable
+        run: |
+          set -euo pipefail
+          createdb -h 127.0.0.1 -U cobordum http_contracts
+          unset PGPASSWORD
+          python3 -m venv "$RUNNER_TEMP/http-checks"
+          python="$RUNNER_TEMP/http-checks/bin/python"
+          "$python" -m pip install -r review/requirements.txt
+          "$python" review/http_contracts.py
+          "$python" review/http_contracts.py --postgres
+
       - name: Run PostgreSQL 17 integration evidence suite
         env:
           COBORDUM_DATABASE_URL: postgres://cobordum:cobordum@127.0.0.1:5432/cobordum?sslmode=disable
+          COBORDUM_TEST_POSTGRES_URL: postgres://cobordum:cobordum@127.0.0.1:5432/cobordum?sslmode=disable
         run: |
-          python3 scripts/ci/collect_postgres_integration.py \
+          python3 scripts/ci/collect_postgres_integration.py --with-pool-tests \
             --output target/evidence/suites/postgres-integration.json \
             --cobordum-bin target/debug/cobordum \
             --git-sha "${GITHUB_SHA}" \

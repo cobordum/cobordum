@@ -5,6 +5,7 @@
 //! - `AnthropicMessages` (`/messages` with `Anthropic-Version: 2023-06-01` + SSE streaming + `/models`)
 
 use async_trait::async_trait;
+use cobordum_domain::agent_config::CacheRetention;
 use cobordum_domain::error::{DomainError, DomainResult, ErrorCode};
 use cobordum_domain::events::{
     ModelDeltaKind, ModelOutputStopReason, ModelStreamStopReason, ModelUsage, StreamBlockStart,
@@ -12,15 +13,26 @@ use cobordum_domain::events::{
 };
 use cobordum_domain::ssrf::SsrfPolicy;
 use cobordum_ports::model_provider::{
-    DiscoveredModel, ModelApiFormat, ModelApiVariant, ModelChatMessage, ModelInvokeRequest,
-    ModelInvokeResponse, ModelProviderPort, ModelToolCallRequest,
+    DiscoveredModel, ModelApiFormat, ModelApiVariant, ModelChatMessage, ModelConnection,
+    ModelInvokeRequest, ModelInvokeResponse, ModelProviderPort, ModelToolCallRequest,
+    ModelTransport,
 };
-use std::collections::BTreeMap;
 use std::time::Duration;
-use uuid::Uuid;
+
+mod protocol;
+const MAX_ERROR_BODY_BYTES: usize = 4096;
+mod stream;
+
+use protocol::{
+    parse_anthropic_json, parse_ollama_json, parse_openai_chat_json, parse_openai_responses_json,
+    reject_provider_error,
+};
+use stream::{
+    parse_anthropic_sse_stream, parse_ollama_ndjson_stream, parse_openai_chat_sse_stream,
+    parse_openai_responses_sse_stream,
+};
 
 const MAX_MODEL_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ReqwestModelProvider {
@@ -30,9 +42,10 @@ pub struct ReqwestModelProvider {
 
 impl ReqwestModelProvider {
     pub fn new(ssrf: SsrfPolicy) -> DomainResult<Self> {
-        let client = crate::ssrf_http::build_ssrf_safe_client(
+        let client = crate::ssrf_http::build_client_with_read_timeout(
             ssrf.clone(),
-            Duration::from_secs(300),
+            Duration::from_secs(3600),
+            Some(Duration::from_secs(300)),
             "cobordum-model-client/1.0",
         )?;
         Ok(Self { client, ssrf })
@@ -54,12 +67,18 @@ impl ReqwestModelProvider {
         self.ssrf.validate_endpoint_url(&full, "model_provider")
     }
 
-    fn client_for_url(&self, url: &url::Url) -> DomainResult<reqwest::Client> {
-        if self.ssrf.has_port_scoped_allowlist_entries() {
-            crate::ssrf_http::build_ssrf_safe_client_for_url_with_ua(
+    fn client_for_url(
+        &self,
+        url: &url::Url,
+        settings: &ModelTransport,
+    ) -> DomainResult<reqwest::Client> {
+        let idle = settings.idle_timeout_ms.unwrap_or(300_000);
+        if idle != 300_000 || self.ssrf.has_port_scoped_allowlist_entries() {
+            crate::ssrf_http::build_scoped_client(
                 &self.ssrf,
                 url,
-                Duration::from_secs(300),
+                Duration::from_secs(3600),
+                Some(Duration::from_millis(u64::from(idle))),
                 "cobordum-model-client/1.0",
             )
         } else {
@@ -67,731 +86,446 @@ impl ReqwestModelProvider {
         }
     }
 
+    /// Keep a single credential on each wire request. Only an explicit
+    /// rejection may select the next configured key for the same endpoint.
+    async fn send(
+        mut request: reqwest::RequestBuilder,
+        auth: Option<(&str, &str)>,
+        extra: &[(String, String)],
+        settings: &ModelTransport,
+        label: &str,
+    ) -> DomainResult<reqwest::Response> {
+        request = request.timeout(Duration::from_millis(u64::from(
+            settings.request_timeout_ms.unwrap_or(3_600_000),
+        )));
+        for (name, value) in extra {
+            request = request.header(name, value);
+        }
+        let Some((name, mut value)) = auth else {
+            return Self::send_once(request, None, label).await;
+        };
+        for fallback in &settings.fallback_auth_header_values {
+            let http = request
+                .try_clone()
+                .ok_or_else(|| DomainError::internal("model payload is not replayable"))?;
+            let response = Self::send_once(http, Some((name, value)), label).await?;
+            if !matches!(response.status().as_u16(), 401..=403) {
+                return Ok(response);
+            }
+            value = fallback;
+        }
+        Self::send_once(request, Some((name, value)), label).await
+    }
+
+    async fn send_once(
+        mut request: reqwest::RequestBuilder,
+        auth: Option<(&str, &str)>,
+        label: &str,
+    ) -> DomainResult<reqwest::Response> {
+        if let Some((name, value)) = auth {
+            request = request.header(name, value);
+        }
+        request.send().await.map_err(|e| {
+            let transient = e.is_connect();
+            let mut err =
+                protocol::upstream(format!("{label} request failed: {}", e.without_url()));
+            err.transient = transient;
+            err
+        })
+    }
+
     async fn check_status_and_read_json(
         resp: reqwest::Response,
         provider_label: &str,
     ) -> DomainResult<serde_json::Value> {
-        let status = resp.status();
-        if !status.is_success() {
-            let err_bytes = crate::ssrf_http::read_bounded_response(resp, MAX_ERROR_BODY_BYTES)
-                .await
-                .unwrap_or_default();
-            let err_text = String::from_utf8_lossy(&err_bytes);
-            return Err(DomainError::new(
-                ErrorCode::UpstreamUnavailable,
-                format!("{provider_label} HTTP {status}: {err_text}"),
-            ));
-        }
+        let resp = Self::ensure_success(resp, provider_label)?;
         let bytes = crate::ssrf_http::read_bounded_response(resp, MAX_MODEL_RESPONSE_BYTES).await?;
-        serde_json::from_slice(&bytes).map_err(|e| {
+        let value = serde_json::from_slice(&bytes).map_err(|e| {
             DomainError::new(
                 ErrorCode::UpstreamUnavailable,
                 format!("{provider_label} JSON parse error: {e}"),
             )
-        })
+        })?;
+        reject_provider_error(&value, provider_label)?;
+        Ok(value)
     }
 
-    async fn ensure_stream_success(
+    fn ensure_success(
         resp: reqwest::Response,
         provider_label: &str,
     ) -> DomainResult<reqwest::Response> {
         let status = resp.status();
         if !status.is_success() {
-            let err_bytes = crate::ssrf_http::read_bounded_response(resp, MAX_ERROR_BODY_BYTES)
-                .await
-                .unwrap_or_default();
-            let err_text = String::from_utf8_lossy(&err_bytes);
-            return Err(DomainError::new(
-                ErrorCode::UpstreamUnavailable,
-                format!("{provider_label} HTTP {status}: {err_text}"),
-            ));
+            let retry_after_seconds = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse().ok());
+            // Error pages can echo request headers and user or model text.
+            let message = format!("{provider_label} HTTP {status}");
+            let mut error = DomainError::new(ErrorCode::UpstreamUnavailable, message);
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                error.code = ErrorCode::RateLimited;
+            }
+            // Never replay a malformed success, ordinary 4xx or partial stream.
+            error.transient = matches!(status.as_u16(), 408 | 429 | 500 | 502..=504);
+            if error.transient {
+                error.retry_after_seconds = retry_after_seconds;
+            }
+            return Err(error);
         }
         Ok(resp)
     }
+}
 
-    async fn invoke_ollama_native(
-        &self,
-        req: &ModelInvokeRequest,
-    ) -> DomainResult<ModelInvokeResponse> {
-        let url = self.build_url(&req.base_url, "/api/chat", req.endpoint_path.as_deref())?;
-        let mut msgs = Vec::new();
-        if !req.system_instruction.trim().is_empty() {
-            msgs.push(serde_json::json!({
-                "role": "system",
-                "content": req.system_instruction,
-            }));
-        }
-        for m in &req.messages {
-            match m {
-                ModelChatMessage::System { content } => {
-                    msgs.push(serde_json::json!({"role": "system", "content": content}));
-                }
-                ModelChatMessage::User { content } => {
-                    msgs.push(serde_json::json!({"role": "user", "content": content}));
-                }
-                ModelChatMessage::Assistant {
-                    content,
-                    tool_calls,
-                } => {
-                    let mut obj = serde_json::json!({"role": "assistant", "content": content});
-                    if !tool_calls.is_empty() {
-                        let tcs: Vec<serde_json::Value> = tool_calls
-                            .iter()
-                            .map(|tc| {
+// Native Ollama and Chat Completions share the message envelope and tool
+// declarations, but use different tool argument and result representations.
+fn chat_body(req: &ModelInvokeRequest) -> serde_json::Value {
+    let native = req.api_format == ModelApiFormat::OllamaNative;
+    let mut messages = Vec::new();
+    if !req.system_instruction.trim().is_empty() {
+        messages.push(serde_json::json!({"role":"system","content":req.system_instruction}));
+    }
+    for message in &req.messages {
+        let wire = match message {
+            ModelChatMessage::System { content } => {
+                serde_json::json!({"role":"system","content":content})
+            }
+            ModelChatMessage::User { content } => {
+                serde_json::json!({"role":"user","content":content})
+            }
+            ModelChatMessage::Assistant {
+                content,
+                tool_calls,
+            } => {
+                let mut wire = serde_json::json!({"role":"assistant","content":content});
+                if !tool_calls.is_empty() {
+                    let calls = tool_calls
+                        .iter()
+                        .map(|call| {
+                            if native {
                                 serde_json::json!({
                                     "function": {
-                                        "name": tc.name,
-                                        "arguments": tc.arguments,
+                                        "name": call.name,
+                                        "arguments": call.arguments,
                                     }
                                 })
-                            })
-                            .collect();
-                        obj["tool_calls"] = serde_json::Value::Array(tcs);
-                    }
-                    msgs.push(obj);
+                            } else {
+                                serde_json::json!({
+                                    "id": call.provider_call_id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": call.name,
+                                        "arguments": call.arguments.to_string(),
+                                    }
+                                })
+                            }
+                        })
+                        .collect();
+                    wire["tool_calls"] = serde_json::Value::Array(calls);
                 }
-                ModelChatMessage::Tool {
-                    tool_name, content, ..
-                } => {
+                wire
+            }
+            ModelChatMessage::Tool {
+                tool_call_id,
+                tool_name,
+                content,
+            } => {
+                if native {
+                    serde_json::json!({"role":"tool","tool_name":tool_name,"content":content})
+                } else {
+                    serde_json::json!({"role":"tool","tool_call_id":tool_call_id,"content":content})
+                }
+            }
+        };
+        messages.push(wire);
+    }
+    let mut body = serde_json::json!({
+        "model":req.model_name,
+        "messages":messages,
+        "stream":req.stream_deltas,
+    });
+    if !req.tools.is_empty() {
+        let tools = req
+            .tools
+            .iter()
+            .map(|tool| {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.input_schema,
+                    }
+                })
+            })
+            .collect();
+        body["tools"] = serde_json::Value::Array(tools);
+    }
+    if native {
+        body["think"] = serde_json::json!(req.reasoning_effort.is_some());
+        if let Some(max) = req.max_output_tokens {
+            body["options"] = serde_json::json!({"num_predict":max});
+        }
+    } else {
+        if req.stream_deltas {
+            body["stream_options"] = serde_json::json!({"include_usage": true});
+        }
+        if let Some(max) = req.max_output_tokens {
+            body["max_tokens"] = serde_json::json!(max);
+        }
+        if let Some(effort) = &req.reasoning_effort {
+            body["reasoning_effort"] = serde_json::json!(effort);
+        }
+    }
+    body
+}
+
+fn messages_body(req: &ModelInvokeRequest) -> serde_json::Value {
+    let mut msgs: Vec<serde_json::Value> = Vec::new();
+    let mut system = req.system_instruction.clone();
+    for m in &req.messages {
+        match m {
+            ModelChatMessage::User { content } => {
+                msgs.push(serde_json::json!({"role": "user", "content": content}));
+            }
+            ModelChatMessage::Assistant {
+                content,
+                tool_calls,
+            } => {
+                let mut blocks = Vec::new();
+                if !content.is_empty() {
+                    blocks.push(serde_json::json!({"type": "text", "text": content}));
+                }
+                for tc in tool_calls {
+                    blocks.push(serde_json::json!({
+                        "type": "tool_use",
+                        "id": tc.provider_call_id,
+                        "name": tc.name,
+                        "input": tc.arguments,
+                    }));
+                }
+                msgs.push(serde_json::json!({"role": "assistant", "content": blocks}));
+            }
+            ModelChatMessage::Tool {
+                tool_call_id,
+                content,
+                ..
+            } => {
+                let block = serde_json::json!({
+                    "type": "tool_result",
+                    "tool_use_id": tool_call_id,
+                    "content": content,
+                });
+                // Coalesce consecutive tool_result messages into a SINGLE user message array.
+                let can_append = msgs.last().is_some_and(|prev| {
+                    prev.get("role").and_then(serde_json::Value::as_str) == Some("user")
+                        && prev
+                            .get("content")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|arr| {
+                                arr.first()
+                                    .and_then(|b| b.get("type"))
+                                    .and_then(serde_json::Value::as_str)
+                                    == Some("tool_result")
+                            })
+                });
+                if can_append
+                    && let Some(arr) = msgs
+                        .last_mut()
+                        .and_then(|prev| prev.get_mut("content"))
+                        .and_then(serde_json::Value::as_array_mut)
+                {
+                    arr.push(block);
+                } else {
                     msgs.push(serde_json::json!({
-                        "role": "tool",
-                        "tool_name": tool_name,
-                        "content": content,
+                        "role": "user",
+                        "content": [block],
                     }));
                 }
             }
+            ModelChatMessage::System { content } => {
+                if !system.is_empty() && !content.is_empty() {
+                    system.push_str("\n\n");
+                }
+                system.push_str(content);
+            }
         }
+    }
+    let mut body = serde_json::json!({
+        "model": req.model_name,
+        "max_tokens": req.max_output_tokens.unwrap_or(64_000),
+        "system": system,
+        "messages": msgs,
+        "stream": req.stream_deltas,
+    });
+    if !req.tools.is_empty() {
+        let tools: Vec<serde_json::Value> = req
+            .tools
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "input_schema": t.input_schema,
+                })
+            })
+            .collect();
+        body["tools"] = serde_json::Value::Array(tools);
+    }
 
+    body
+}
+
+fn responses_body(req: &ModelInvokeRequest) -> serde_json::Value {
+    let mut input: Vec<serde_json::Value> = Vec::new();
+    for m in &req.messages {
+        match m {
+            ModelChatMessage::User { content } => {
+                input.push(serde_json::json!({"role": "user", "content": content}));
+            }
+            ModelChatMessage::Assistant {
+                content,
+                tool_calls,
+            } => {
+                if !content.is_empty() {
+                    input.push(serde_json::json!({"role": "assistant", "content": content}));
+                }
+                for tc in tool_calls {
+                    input.push(serde_json::json!({
+                        "type": "function_call",
+                        "call_id": tc.provider_call_id,
+                        "name": tc.name,
+                        "arguments": tc.arguments.to_string(),
+                    }));
+                }
+            }
+            ModelChatMessage::Tool {
+                tool_call_id,
+                content,
+                ..
+            } => {
+                input.push(serde_json::json!({
+                    "type": "function_call_output",
+                    "call_id": tool_call_id,
+                    "output": content,
+                }));
+            }
+            ModelChatMessage::System { content } => {
+                input.push(serde_json::json!({"role":"system","content":content}));
+            }
+        }
+    }
+
+    let mut body = serde_json::json!({
+        "model": req.model_name,
+        "instructions": req.system_instruction,
+        "input": input,
+        "store": false,
+        "stream": req.stream_deltas,
+    });
+    if let Some(max_tok) = req.max_output_tokens {
+        body["max_output_tokens"] = serde_json::json!(max_tok);
+    }
+    if let Some(effort) = &req.reasoning_effort {
+        body["reasoning"] = serde_json::json!({"effort": effort});
+    }
+    if !req.tools.is_empty() {
         let tools: Vec<serde_json::Value> = req
             .tools
             .iter()
             .map(|t| {
                 serde_json::json!({
                     "type": "function",
-                    "function": {
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": t.input_schema,
-                    }
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.input_schema,
+                    "strict": false,
                 })
             })
             .collect();
-
-        let mut body = serde_json::json!({
-            "model": req.model_name,
-            "messages": msgs,
-            "stream": req.stream_deltas,
-            "think": req.reasoning_effort.is_some(),
-        });
-        if !tools.is_empty() {
-            body["tools"] = serde_json::Value::Array(tools);
-        }
-        if let Some(max_tok) = req.max_output_tokens {
-            body["options"] = serde_json::json!({"num_predict": max_tok});
-        }
-
-        let client = self.client_for_url(&url)?;
-        let mut http_req = client.post(url.as_str()).json(&body);
-        if let (Some(k), Some(v)) = (&req.auth_header_name, &req.auth_header_value) {
-            http_req = http_req.header(k, v);
-        }
-        for (k, v) in &req.extra_headers {
-            http_req = http_req.header(k, v);
-        }
-
-        let resp = http_req.send().await.map_err(|e| {
-            DomainError::new(
-                ErrorCode::UpstreamUnavailable,
-                format!("ollama request failed: {e}"),
-            )
-        })?;
-
-        if req.stream_deltas {
-            let resp = Self::ensure_stream_success(resp, "ollama").await?;
-            return parse_ollama_ndjson_stream(resp, &req.model_name).await;
-        }
-
-        let raw = Self::check_status_and_read_json(resp, "ollama").await?;
-        let msg = raw
-            .get("message")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
-        let text = msg
-            .get("content")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let reasoning = msg
-            .get("thinking")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-
-        let tool_calls = parse_ollama_tool_calls(&msg);
-        let input_tokens = raw
-            .get("prompt_eval_count")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        let output_tokens = raw
-            .get("eval_count")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        let usage = ModelUsage {
-            input_tokens_total: input_tokens,
-            uncached_input_tokens: Some(input_tokens),
-            output_tokens_total: output_tokens,
-            reasoning_output_tokens: None,
-            cache_read_input_tokens: None,
-            cache_write_input_tokens: None,
-        };
-        let done_reason = raw
-            .get("done_reason")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        let stop_reason = if !tool_calls.is_empty() {
-            ModelOutputStopReason::ToolUse
-        } else if done_reason == "length" {
-            ModelOutputStopReason::MaxTokens
-        } else {
-            ModelOutputStopReason::EndTurn
-        };
-        let served_model = raw
-            .get("model")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(&req.model_name)
-            .to_owned();
-
-        let deltas = build_synthetic_deltas(&text, &reasoning, &tool_calls, stop_reason, &usage);
-        Ok(ModelInvokeResponse {
-            text,
-            reasoning,
-            tool_calls,
-            stop_reason,
-            usage,
-            served_model,
-            provider_metadata: Some(serde_json::json!({"provider": "ollama"})),
-            deltas,
-        })
+        body["tools"] = serde_json::Value::Array(tools);
     }
 
-    async fn invoke_openai_chat(
-        &self,
-        req: &ModelInvokeRequest,
-    ) -> DomainResult<ModelInvokeResponse> {
-        let url = self.build_url(
-            &req.base_url,
-            "/chat/completions",
-            req.endpoint_path.as_deref(),
-        )?;
-        let mut msgs = Vec::new();
-        if !req.system_instruction.trim().is_empty() {
-            msgs.push(serde_json::json!({"role": "system", "content": req.system_instruction}));
-        }
-        for m in &req.messages {
-            match m {
-                ModelChatMessage::System { content } => {
-                    msgs.push(serde_json::json!({"role": "system", "content": content}));
-                }
-                ModelChatMessage::User { content } => {
-                    msgs.push(serde_json::json!({"role": "user", "content": content}));
-                }
-                ModelChatMessage::Assistant {
-                    content,
-                    tool_calls,
-                } => {
-                    let mut obj = serde_json::json!({"role": "assistant", "content": content});
-                    if !tool_calls.is_empty() {
-                        let tcs: Vec<serde_json::Value> = tool_calls
-                            .iter()
-                            .map(|tc| {
-                                serde_json::json!({
-                                    "id": tc.provider_call_id,
-                                    "type": "function",
-                                    "function": {
-                                        "name": tc.name,
-                                        "arguments": serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_owned()),
-                                    }
-                                })
-                            })
-                            .collect();
-                        obj["tool_calls"] = serde_json::Value::Array(tcs);
-                    }
-                    msgs.push(obj);
-                }
-                ModelChatMessage::Tool {
-                    tool_call_id,
-                    content,
-                    ..
-                } => {
-                    msgs.push(serde_json::json!({
-                        "role": "tool",
-                        "tool_call_id": tool_call_id,
-                        "content": content,
-                    }));
-                }
+    body
+}
+
+/// Keep the request shape, tools, routing identity, generation limit and
+/// reasoning policy under application control. Only forward sampling knobs
+/// and the OpenRouter provider preferences appropriate to the wire format.
+fn apply_request_options(req: &ModelInvokeRequest, body: &mut serde_json::Value) {
+    for (field, value) in &req.options.variant {
+        match (req.api_format, field.as_str()) {
+            (
+                ModelApiFormat::OllamaNative,
+                "temperature" | "top_k" | "top_p" | "seed" | "min_p",
+            ) => body["options"][field] = value.clone(),
+            (ModelApiFormat::OllamaNative, _) => {}
+            (_, "temperature" | "top_p") | (ModelApiFormat::AnthropicMessages, "top_k") => {
+                body[field] = value.clone()
             }
-        }
-
-        let mut body = serde_json::json!({
-            "model": req.model_name,
-            "messages": msgs,
-            "stream": req.stream_deltas,
-        });
-        if req.stream_deltas {
-            body["stream_options"] = serde_json::json!({"include_usage": true});
-        }
-        if !req.tools.is_empty() {
-            let tools: Vec<serde_json::Value> = req
-                .tools
-                .iter()
-                .map(|t| {
-                    serde_json::json!({
-                        "type": "function",
-                        "function": {
-                            "name": t.name,
-                            "description": t.description,
-                            "parameters": t.input_schema,
-                        }
-                    })
-                })
-                .collect();
-            body["tools"] = serde_json::Value::Array(tools);
-        }
-        if let Some(max_tok) = req.max_output_tokens {
-            body["max_tokens"] = serde_json::json!(max_tok);
-        }
-        if let Some(effort) = &req.reasoning_effort {
-            body["reasoning_effort"] = serde_json::json!(effort);
-        }
-
-        let client = self.client_for_url(&url)?;
-        let mut http_req = client.post(url.as_str()).json(&body);
-        if req.api_variant == ModelApiVariant::Openrouter {
-            http_req = http_req
-                .header("HTTP-Referer", "https://cobordum.dev")
-                .header("X-OpenRouter-Title", "Cobordum")
-                .header("X-OpenRouter-Categories", "cloud-agent");
-        }
-        if let (Some(k), Some(v)) = (&req.auth_header_name, &req.auth_header_value) {
-            http_req = http_req.header(k, v);
-        }
-        for (k, v) in &req.extra_headers {
-            http_req = http_req.header(k, v);
-        }
-
-        let resp = http_req
-            .send()
-            .await
-            .map_err(|e| DomainError::new(ErrorCode::UpstreamUnavailable, e.to_string()))?;
-
-        if req.stream_deltas {
-            let resp = Self::ensure_stream_success(resp, "openai-chat").await?;
-            return parse_openai_chat_sse_stream(resp, &req.model_name).await;
-        }
-
-        let raw = Self::check_status_and_read_json(resp, "openai-chat").await?;
-        let choice = raw
-            .get("choices")
-            .and_then(|c| c.get(0))
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
-        let msg = choice
-            .get("message")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
-        let text = msg
-            .get("content")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let reasoning = msg
-            .get("reasoning")
-            .or_else(|| msg.get("reasoning_content"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-
-        let mut tool_calls = Vec::new();
-        if let Some(arr) = msg.get("tool_calls").and_then(serde_json::Value::as_array) {
-            for tc in arr {
-                let id = tc
-                    .get("id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("call_{}", Uuid::now_v7().simple()));
-                let func = tc
-                    .get("function")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
-                let name = func
-                    .get("name")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("unparseable_tool_call")
-                    .to_owned();
-                let args_val = match func.get("arguments") {
-                    Some(serde_json::Value::String(s)) => {
-                        serde_json::from_str(s).unwrap_or_else(|_| serde_json::json!({}))
-                    }
-                    Some(v) if v.is_object() => v.clone(),
-                    _ => serde_json::json!({}),
-                };
-                tool_calls.push(ModelToolCallRequest {
-                    provider_call_id: id,
-                    name,
-                    arguments: args_val,
-                });
+            (
+                ModelApiFormat::OpenaiChatCompletions,
+                "seed" | "frequency_penalty" | "presence_penalty",
+            ) => body[field] = value.clone(),
+            (ModelApiFormat::OpenaiChatCompletions, "top_k" | "min_p" | "repetition_penalty")
+                if req.api_variant == ModelApiVariant::Openrouter =>
+            {
+                body[field] = value.clone()
             }
+            (
+                ModelApiFormat::OpenaiChatCompletions | ModelApiFormat::OpenaiResponses,
+                "provider",
+            ) if req.api_variant == ModelApiVariant::Openrouter && value.is_object() => {
+                body[field] = value.clone()
+            }
+            _ => {}
         }
-
-        let usage = parse_openai_chat_usage(raw.get("usage"));
-        let finish = choice
-            .get("finish_reason")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("stop");
-        let stop_reason = map_openai_finish_reason(finish, !tool_calls.is_empty());
-        let served_model = raw
-            .get("model")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(&req.model_name)
-            .to_owned();
-
-        let deltas = build_synthetic_deltas(&text, &reasoning, &tool_calls, stop_reason, &usage);
-        Ok(ModelInvokeResponse {
-            text,
-            reasoning,
-            tool_calls,
-            stop_reason,
-            usage,
-            served_model,
-            provider_metadata: Some(serde_json::json!({"format": "openai-chat-completions"})),
-            deltas,
-        })
     }
-
-    async fn invoke_anthropic(
-        &self,
-        req: &ModelInvokeRequest,
-    ) -> DomainResult<ModelInvokeResponse> {
-        let url = self.build_url(&req.base_url, "/messages", req.endpoint_path.as_deref())?;
-        let mut msgs: Vec<serde_json::Value> = Vec::new();
-        for m in &req.messages {
-            match m {
-                ModelChatMessage::User { content } => {
-                    msgs.push(serde_json::json!({"role": "user", "content": content}));
-                }
-                ModelChatMessage::Assistant {
-                    content,
-                    tool_calls,
-                } => {
-                    let mut blocks = Vec::new();
-                    if !content.is_empty() {
-                        blocks.push(serde_json::json!({"type": "text", "text": content}));
-                    }
-                    for tc in tool_calls {
-                        blocks.push(serde_json::json!({
-                            "type": "tool_use",
-                            "id": tc.provider_call_id,
-                            "name": tc.name,
-                            "input": tc.arguments,
-                        }));
-                    }
-                    msgs.push(serde_json::json!({"role": "assistant", "content": blocks}));
-                }
-                ModelChatMessage::Tool {
-                    tool_call_id,
-                    content,
-                    ..
-                } => {
-                    let block = serde_json::json!({
-                        "type": "tool_result",
-                        "tool_use_id": tool_call_id,
-                        "content": content,
-                    });
-                    // Coalesce consecutive tool_result messages into a SINGLE user message array.
-                    let can_append = msgs.last().is_some_and(|prev| {
-                        prev.get("role").and_then(serde_json::Value::as_str) == Some("user")
-                            && prev
-                                .get("content")
-                                .and_then(serde_json::Value::as_array)
-                                .is_some_and(|arr| {
-                                    arr.first()
-                                        .and_then(|b| b.get("type"))
-                                        .and_then(serde_json::Value::as_str)
-                                        == Some("tool_result")
-                                })
-                    });
-                    if can_append
-                        && let Some(arr) = msgs
-                            .last_mut()
-                            .and_then(|prev| prev.get_mut("content"))
-                            .and_then(serde_json::Value::as_array_mut)
-                    {
-                        arr.push(block);
-                    } else {
-                        msgs.push(serde_json::json!({
-                            "role": "user",
-                            "content": [block],
-                        }));
-                    }
-                }
-                ModelChatMessage::System { .. } => {}
-            }
-        }
-        let mut body = serde_json::json!({
-            "model": req.model_name,
-            "max_tokens": req.max_output_tokens.unwrap_or(4096),
-            "system": req.system_instruction,
-            "messages": msgs,
-            "stream": req.stream_deltas,
-        });
-        if !req.tools.is_empty() {
-            let tools: Vec<serde_json::Value> = req
-                .tools
-                .iter()
-                .map(|t| {
-                    serde_json::json!({
-                        "name": t.name,
-                        "description": t.description,
-                        "input_schema": t.input_schema,
-                    })
-                })
-                .collect();
-            body["tools"] = serde_json::Value::Array(tools);
-        }
-
-        let client = self.client_for_url(&url)?;
-        let mut http_req = client
-            .post(url.as_str())
-            .header("Anthropic-Version", "2023-06-01")
-            .json(&body);
-        if let (Some(k), Some(v)) = (&req.auth_header_name, &req.auth_header_value) {
-            http_req = http_req.header(k, v);
-        }
-        for (k, v) in &req.extra_headers {
-            http_req = http_req.header(k, v);
-        }
-
-        let resp = http_req
-            .send()
-            .await
-            .map_err(|e| DomainError::new(ErrorCode::UpstreamUnavailable, e.to_string()))?;
-
-        if req.stream_deltas {
-            let resp = Self::ensure_stream_success(resp, "anthropic").await?;
-            return parse_anthropic_sse_stream(resp, &req.model_name).await;
-        }
-
-        let raw = Self::check_status_and_read_json(resp, "anthropic").await?;
-        let mut text = String::new();
-        let mut thinking_buf = String::new();
-        let mut tool_calls = Vec::new();
-        if let Some(blocks) = raw.get("content").and_then(serde_json::Value::as_array) {
-            for b in blocks {
-                match b.get("type").and_then(serde_json::Value::as_str) {
-                    Some("text") => {
-                        if let Some(t) = b.get("text").and_then(serde_json::Value::as_str) {
-                            text.push_str(t);
-                        }
-                    }
-                    Some("thinking") => {
-                        if let Some(t) = b.get("thinking").and_then(serde_json::Value::as_str)
-                            && !t.is_empty()
-                        {
-                            if !thinking_buf.is_empty() {
-                                thinking_buf.push('\n');
-                            }
-                            thinking_buf.push_str(t);
-                        }
-                    }
-                    Some("tool_use") => {
-                        tool_calls.push(ModelToolCallRequest {
-                            provider_call_id: b
-                                .get("id")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("call_1")
-                                .to_owned(),
-                            name: b
-                                .get("name")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("unknown")
-                                .to_owned(),
-                            arguments: b
-                                .get("input")
-                                .cloned()
-                                .unwrap_or_else(|| serde_json::json!({})),
-                        });
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let reasoning = (!thinking_buf.is_empty()).then_some(thinking_buf);
-        let u = raw.get("usage");
-        let usage = ModelUsage {
-            input_tokens_total: u
-                .and_then(|x| x.get("input_tokens"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
-            uncached_input_tokens: None,
-            output_tokens_total: u
-                .and_then(|x| x.get("output_tokens"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
-            reasoning_output_tokens: None,
-            cache_read_input_tokens: u
-                .and_then(|x| x.get("cache_read_input_tokens"))
-                .and_then(serde_json::Value::as_u64),
-            cache_write_input_tokens: u
-                .and_then(|x| x.get("cache_creation_input_tokens"))
-                .and_then(serde_json::Value::as_u64),
-        }
-        .normalize();
-
-        let stop_reason = map_anthropic_stop_reason(
-            raw.get("stop_reason").and_then(serde_json::Value::as_str),
-            !tool_calls.is_empty(),
-        );
-        let deltas = build_synthetic_deltas(&text, &reasoning, &tool_calls, stop_reason, &usage);
-        Ok(ModelInvokeResponse {
-            text,
-            reasoning,
-            tool_calls,
-            stop_reason,
-            usage,
-            served_model: raw
-                .get("model")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or(&req.model_name)
-                .to_owned(),
-            provider_metadata: Some(serde_json::json!({"format": "anthropic-messages"})),
-            deltas,
-        })
+    if req.api_format == ModelApiFormat::AnthropicMessages
+        && let Some(effort) = &req.reasoning_effort
+    {
+        body["output_config"] = serde_json::json!({"effort": effort});
     }
-
-    async fn invoke_openai_responses(
-        &self,
-        req: &ModelInvokeRequest,
-    ) -> DomainResult<ModelInvokeResponse> {
-        let url = self.build_url(&req.base_url, "/responses", req.endpoint_path.as_deref())?;
-        let mut input: Vec<serde_json::Value> = Vec::new();
-        for m in &req.messages {
-            match m {
-                ModelChatMessage::User { content } => {
-                    input.push(serde_json::json!({"role": "user", "content": content}));
-                }
-                ModelChatMessage::Assistant {
-                    content,
-                    tool_calls,
-                } => {
-                    if !content.is_empty() {
-                        input.push(serde_json::json!({"role": "assistant", "content": content}));
-                    }
-                    for tc in tool_calls {
-                        input.push(serde_json::json!({
-                            "type": "function_call",
-                            "call_id": tc.provider_call_id,
-                            "name": tc.name,
-                            "arguments": serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_owned()),
-                        }));
-                    }
-                }
-                ModelChatMessage::Tool {
-                    tool_call_id,
-                    content,
-                    ..
-                } => {
-                    input.push(serde_json::json!({
-                        "type": "function_call_output",
-                        "call_id": tool_call_id,
-                        "output": content,
-                    }));
-                }
-                ModelChatMessage::System { .. } => {}
+    if req.options.cache_retention == CacheRetention::None {
+        return;
+    }
+    match req.api_format {
+        ModelApiFormat::AnthropicMessages if req.api_variant == ModelApiVariant::Default => {
+            body["cache_control"] = if req.options.cache_retention == CacheRetention::Long {
+                serde_json::json!({"type": "ephemeral", "ttl": "1h"})
+            } else {
+                serde_json::json!({"type": "ephemeral"})
+            };
+        }
+        ModelApiFormat::OpenaiChatCompletions | ModelApiFormat::OpenaiResponses
+            if req.api_variant == ModelApiVariant::Default =>
+        {
+            if let Some(key) = &req.options.conversation_key {
+                body["prompt_cache_key"] = serde_json::json!(key);
             }
         }
-
-        let mut body = serde_json::json!({
-            "model": req.model_name,
-            "instructions": req.system_instruction,
-            "input": input,
-            "store": false,
-            "stream": req.stream_deltas,
-        });
-        if let Some(max_tok) = req.max_output_tokens {
-            body["max_output_tokens"] = serde_json::json!(max_tok);
-        }
-        if let Some(effort) = &req.reasoning_effort {
-            body["reasoning"] = serde_json::json!({"effort": effort});
-        }
-        if !req.tools.is_empty() {
-            let tools: Vec<serde_json::Value> = req
-                .tools
-                .iter()
-                .map(|t| {
-                    serde_json::json!({
-                        "type": "function",
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": t.input_schema,
-                        "strict": false,
-                    })
-                })
-                .collect();
-            body["tools"] = serde_json::Value::Array(tools);
-        }
-
-        let client = self.client_for_url(&url)?;
-        let mut http_req = client.post(url.as_str()).json(&body);
-        if let (Some(k), Some(v)) = (&req.auth_header_name, &req.auth_header_value) {
-            http_req = http_req.header(k, v);
-        }
-        for (k, v) in &req.extra_headers {
-            http_req = http_req.header(k, v);
-        }
-
-        let resp = http_req
-            .send()
-            .await
-            .map_err(|e| DomainError::new(ErrorCode::UpstreamUnavailable, e.to_string()))?;
-
-        if req.stream_deltas {
-            let resp = Self::ensure_stream_success(resp, "openai-responses").await?;
-            return parse_openai_responses_sse_stream(resp, &req.model_name).await;
-        }
-
-        let raw = Self::check_status_and_read_json(resp, "openai-responses").await?;
-        Ok(parse_openai_responses_json(&raw, &req.model_name))
+        _ => {}
     }
 }
 
-fn parse_ollama_tool_calls(msg: &serde_json::Value) -> Vec<ModelToolCallRequest> {
-    let mut tool_calls = Vec::new();
-    if let Some(arr) = msg.get("tool_calls").and_then(serde_json::Value::as_array) {
-        for tc in arr {
-            if let Some(func) = tc.get("function") {
-                let name = func
-                    .get("name")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_owned();
-                let arguments = func
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::json!({}));
-                let call_id = tc
-                    .get("id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("call_{}", Uuid::now_v7().simple()));
-                tool_calls.push(ModelToolCallRequest {
-                    provider_call_id: call_id,
-                    name,
-                    arguments,
-                });
-            }
-        }
-    }
-    tool_calls
+/// Anthropic reports disjoint uncached, cache-read and cache-write counts.
+/// SSE deltas are cumulative and may omit fields supplied at message start.
+/// See https://platform.claude.com/docs/en/build-with-claude/prompt-caching
+fn apply_messages_usage(usage: &mut ModelUsage, wire: &serde_json::Value) {
+    let count = |key: &str| wire.get(key).and_then(serde_json::Value::as_u64);
+    let uncached = count("input_tokens")
+        .or(usage.uncached_input_tokens)
+        .unwrap_or_default();
+    usage.uncached_input_tokens = Some(uncached);
+    usage.cache_read_input_tokens =
+        count("cache_read_input_tokens").or(usage.cache_read_input_tokens);
+    usage.cache_write_input_tokens =
+        count("cache_creation_input_tokens").or(usage.cache_write_input_tokens);
+    usage.input_tokens_total = uncached
+        .saturating_add(usage.cache_read_input_tokens.unwrap_or_default())
+        .saturating_add(usage.cache_write_input_tokens.unwrap_or_default());
+    usage.output_tokens_total = count("output_tokens").unwrap_or(usage.output_tokens_total);
 }
 
 fn parse_openai_chat_usage(usage_obj: Option<&serde_json::Value>) -> ModelUsage {
@@ -818,29 +552,6 @@ fn parse_openai_chat_usage(usage_obj: Option<&serde_json::Value>) -> ModelUsage 
     .normalize()
 }
 
-fn map_openai_finish_reason(finish: &str, has_tool_calls: bool) -> ModelOutputStopReason {
-    if has_tool_calls || finish == "tool_calls" {
-        ModelOutputStopReason::ToolUse
-    } else if finish == "length" {
-        ModelOutputStopReason::MaxTokens
-    } else if finish == "content_filter" {
-        ModelOutputStopReason::ContentFilter
-    } else {
-        ModelOutputStopReason::EndTurn
-    }
-}
-
-fn map_anthropic_stop_reason(stop: Option<&str>, has_tool_calls: bool) -> ModelOutputStopReason {
-    match stop {
-        Some("max_tokens") => ModelOutputStopReason::MaxTokens,
-        Some("tool_use") => ModelOutputStopReason::ToolUse,
-        Some("refusal") => ModelOutputStopReason::Refusal,
-        Some("end_turn") | Some("stop_sequence") => ModelOutputStopReason::EndTurn,
-        _ if has_tool_calls => ModelOutputStopReason::ToolUse,
-        _ => ModelOutputStopReason::EndTurn,
-    }
-}
-
 fn map_stream_stop_reason(stop_reason: ModelOutputStopReason) -> ModelStreamStopReason {
     match stop_reason {
         ModelOutputStopReason::EndTurn => ModelStreamStopReason::EndTurn,
@@ -852,1142 +563,61 @@ fn map_stream_stop_reason(stop_reason: ModelOutputStopReason) -> ModelStreamStop
     }
 }
 
-fn parse_openai_responses_json(
-    raw: &serde_json::Value,
-    requested_model: &str,
-) -> ModelInvokeResponse {
-    let mut text = raw
-        .get("output_text")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let mut reasoning_buf = String::new();
-    let mut tool_calls = Vec::new();
-    if let Some(arr) = raw.get("output").and_then(serde_json::Value::as_array) {
-        for item in arr {
-            match item.get("type").and_then(serde_json::Value::as_str) {
-                Some("message") if text.is_empty() => {
-                    if let Some(parts) = item.get("content").and_then(serde_json::Value::as_array) {
-                        for p in parts {
-                            if let Some(t) = p.get("text").and_then(serde_json::Value::as_str) {
-                                text.push_str(t);
-                            }
-                        }
-                    }
-                }
-                Some("reasoning") => {
-                    if let Some(summary) = item.get("summary").and_then(serde_json::Value::as_array)
-                    {
-                        for s in summary {
-                            if let Some(t) = s.get("text").and_then(serde_json::Value::as_str)
-                                && !t.is_empty()
-                            {
-                                if !reasoning_buf.is_empty() {
-                                    reasoning_buf.push('\n');
-                                }
-                                reasoning_buf.push_str(t);
-                            }
-                        }
-                    }
-                }
-                Some("function_call") => {
-                    let args_str = item
-                        .get("arguments")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("{}");
-                    tool_calls.push(ModelToolCallRequest {
-                        provider_call_id: item
-                            .get("call_id")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("call_1")
-                            .to_owned(),
-                        name: item
-                            .get("name")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("unknown")
-                            .to_owned(),
-                        arguments: serde_json::from_str(args_str)
-                            .unwrap_or_else(|_| serde_json::json!({})),
-                    });
-                }
-                _ => {}
-            }
-        }
-    }
-    let reasoning = (!reasoning_buf.is_empty()).then_some(reasoning_buf);
-    let u = raw.get("usage");
-    let usage = ModelUsage {
-        input_tokens_total: u
-            .and_then(|x| x.get("input_tokens"))
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
-        uncached_input_tokens: None,
-        output_tokens_total: u
-            .and_then(|x| x.get("output_tokens"))
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
-        reasoning_output_tokens: u
-            .and_then(|x| x.get("output_tokens_details"))
-            .and_then(|d| d.get("reasoning_tokens"))
-            .and_then(serde_json::Value::as_u64),
-        cache_read_input_tokens: u
-            .and_then(|x| x.get("input_tokens_details"))
-            .and_then(|d| d.get("cached_tokens"))
-            .and_then(serde_json::Value::as_u64),
-        cache_write_input_tokens: None,
-    }
-    .normalize();
-
-    let status_str = raw.get("status").and_then(serde_json::Value::as_str);
-    let incomplete_reason = raw
-        .pointer("/incomplete_details/reason")
-        .and_then(serde_json::Value::as_str);
-    let stop_reason = if !tool_calls.is_empty() {
-        ModelOutputStopReason::ToolUse
-    } else if status_str == Some("incomplete") {
-        if incomplete_reason == Some("content_filter") {
-            ModelOutputStopReason::ContentFilter
-        } else {
-            ModelOutputStopReason::MaxTokens
-        }
-    } else {
-        ModelOutputStopReason::EndTurn
-    };
-    let served_model = raw
-        .get("model")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or(requested_model)
-        .to_owned();
-    let deltas = build_synthetic_deltas(&text, &reasoning, &tool_calls, stop_reason, &usage);
-    ModelInvokeResponse {
-        text,
-        reasoning,
-        tool_calls,
-        stop_reason,
-        usage,
-        served_model,
-        provider_metadata: Some(serde_json::json!({"format": "openai-responses"})),
-        deltas,
-    }
-}
-
-/// Streams a `reqwest::Response` incrementally line-by-line up to `MAX_MODEL_RESPONSE_BYTES`.
-async fn for_each_bounded_line<F>(mut resp: reqwest::Response, mut on_line: F) -> DomainResult<()>
-where
-    F: FnMut(&str) -> DomainResult<bool>,
-{
-    let mut total_bytes: usize = 0;
-    let mut pending = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| DomainError::new(ErrorCode::UpstreamUnavailable, e.to_string()))?
-    {
-        total_bytes = total_bytes.saturating_add(chunk.len());
-        if total_bytes > MAX_MODEL_RESPONSE_BYTES {
-            return Err(DomainError::new(
-                ErrorCode::UpstreamUnavailable,
-                format!("model stream exceeded {MAX_MODEL_RESPONSE_BYTES} byte cap"),
-            ));
-        }
-        pending.extend_from_slice(&chunk);
-        let mut start = 0usize;
-        while let Some(rel_nl) = pending[start..].iter().position(|&b| b == b'\n') {
-            let nl = start + rel_nl;
-            let mut line_bytes = &pending[start..nl];
-            if line_bytes.ends_with(b"\r") {
-                line_bytes = &line_bytes[..line_bytes.len() - 1];
-            }
-            let line = String::from_utf8_lossy(line_bytes);
-            let keep_going = on_line(&line)?;
-            start = nl + 1;
-            if !keep_going {
-                return Ok(());
-            }
-        }
-        if start > 0 {
-            pending.drain(..start);
-        }
-    }
-    if !pending.is_empty() {
-        let mut line_bytes = pending.as_slice();
-        if line_bytes.ends_with(b"\r") {
-            line_bytes = &line_bytes[..line_bytes.len() - 1];
-        }
-        let line = String::from_utf8_lossy(line_bytes);
-        let _ = on_line(&line)?;
-    }
-    Ok(())
-}
-
-/// Real line-by-line NDJSON streaming parser for Ollama `/api/chat` (`stream: true`).
-async fn parse_ollama_ndjson_stream(
-    resp: reqwest::Response,
-    requested_model: &str,
-) -> DomainResult<ModelInvokeResponse> {
-    let mut text = String::new();
-    let mut thinking_buf = String::new();
-    let mut tool_calls: Vec<ModelToolCallRequest> = Vec::new();
-    let mut deltas: Vec<ModelDeltaKind> = Vec::new();
-    let mut next_block_idx = 0usize;
-    let mut thinking_block_idx: Option<usize> = None;
-    let mut text_block_idx: Option<usize> = None;
-    let mut usage = ModelUsage::default();
-    let mut done_reason = String::new();
-    let mut served_model = requested_model.to_owned();
-
-    for_each_bounded_line(resp, |line| {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            return Ok(true);
-        }
-        let chunk: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
-            DomainError::new(
-                ErrorCode::UpstreamUnavailable,
-                format!("ollama NDJSON stream parse error: {e}"),
-            )
-        })?;
-        if let Some(m) = chunk.get("model").and_then(serde_json::Value::as_str)
-            && !m.is_empty()
-        {
-            served_model = m.to_owned();
-        }
-        if let Some(msg) = chunk.get("message") {
-            if let Some(th) = msg.get("thinking").and_then(serde_json::Value::as_str)
-                && !th.is_empty()
-            {
-                let idx = *thinking_block_idx.get_or_insert_with(|| {
-                    let i = next_block_idx;
-                    next_block_idx += 1;
-                    deltas.push(ModelDeltaKind::BlockStart {
-                        block_index: i,
-                        block: StreamBlockStart::Thinking,
-                    });
-                    i
-                });
-                thinking_buf.push_str(th);
-                deltas.push(ModelDeltaKind::ThinkingDelta {
-                    block_index: idx,
-                    delta: th.to_owned(),
-                });
-            }
-            if let Some(ct) = msg.get("content").and_then(serde_json::Value::as_str)
-                && !ct.is_empty()
-            {
-                if let Some(t_idx) = thinking_block_idx.take() {
-                    deltas.push(ModelDeltaKind::BlockStop { block_index: t_idx });
-                }
-                let idx = *text_block_idx.get_or_insert_with(|| {
-                    let i = next_block_idx;
-                    next_block_idx += 1;
-                    deltas.push(ModelDeltaKind::BlockStart {
-                        block_index: i,
-                        block: StreamBlockStart::Text,
-                    });
-                    i
-                });
-                text.push_str(ct);
-                deltas.push(ModelDeltaKind::TextDelta {
-                    block_index: idx,
-                    delta: ct.to_owned(),
-                });
-            }
-            let chunk_tcs = parse_ollama_tool_calls(msg);
-            for tc in chunk_tcs {
-                if let Some(t_idx) = thinking_block_idx.take() {
-                    deltas.push(ModelDeltaKind::BlockStop { block_index: t_idx });
-                }
-                if let Some(txt_idx) = text_block_idx.take() {
-                    deltas.push(ModelDeltaKind::BlockStop {
-                        block_index: txt_idx,
-                    });
-                }
-                let idx = next_block_idx;
-                next_block_idx += 1;
-                deltas.push(ModelDeltaKind::BlockStart {
-                    block_index: idx,
-                    block: StreamBlockStart::ToolUse {
-                        tool_call_id: tc.provider_call_id.clone(),
-                        tool_name: tc.name.clone(),
-                    },
-                });
-                deltas.push(ModelDeltaKind::ToolArgumentsDelta {
-                    block_index: idx,
-                    delta: serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_owned()),
-                });
-                deltas.push(ModelDeltaKind::BlockStop { block_index: idx });
-                tool_calls.push(tc);
-            }
-        }
-        if chunk.get("done").and_then(serde_json::Value::as_bool) == Some(true) {
-            let input_tokens = chunk
-                .get("prompt_eval_count")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            let output_tokens = chunk
-                .get("eval_count")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            usage = ModelUsage {
-                input_tokens_total: input_tokens,
-                uncached_input_tokens: Some(input_tokens),
-                output_tokens_total: output_tokens,
-                reasoning_output_tokens: None,
-                cache_read_input_tokens: None,
-                cache_write_input_tokens: None,
-            };
-            if let Some(dr) = chunk.get("done_reason").and_then(serde_json::Value::as_str) {
-                done_reason = dr.to_owned();
-            }
-            return Ok(false);
-        }
-        Ok(true)
-    })
-    .await?;
-
-    if let Some(t_idx) = thinking_block_idx.take() {
-        deltas.push(ModelDeltaKind::BlockStop { block_index: t_idx });
-    }
-    if let Some(txt_idx) = text_block_idx.take() {
-        deltas.push(ModelDeltaKind::BlockStop {
-            block_index: txt_idx,
-        });
-    }
-    let stop_reason = if !tool_calls.is_empty() {
-        ModelOutputStopReason::ToolUse
-    } else if done_reason == "length" {
-        ModelOutputStopReason::MaxTokens
-    } else {
-        ModelOutputStopReason::EndTurn
-    };
-    deltas.push(ModelDeltaKind::MessageStop {
-        stop: StreamMessageStop {
-            reason: map_stream_stop_reason(stop_reason),
-            usage: usage.clone(),
-        },
-    });
-    let reasoning = (!thinking_buf.is_empty()).then_some(thinking_buf);
-    Ok(ModelInvokeResponse {
-        text,
-        reasoning,
-        tool_calls,
-        stop_reason,
-        usage,
-        served_model,
-        provider_metadata: Some(serde_json::json!({"provider": "ollama", "streamed": true})),
-        deltas,
-    })
-}
-
-/// Real SSE line-by-line streaming parser for OpenAI Chat Completions (`stream: true`).
-async fn parse_openai_chat_sse_stream(
-    resp: reqwest::Response,
-    requested_model: &str,
-) -> DomainResult<ModelInvokeResponse> {
-    struct PartialToolCall {
-        block_index: usize,
-        id: String,
-        name: String,
-        arguments: String,
-    }
-
-    let mut text = String::new();
-    let mut reasoning_buf = String::new();
-    let mut deltas: Vec<ModelDeltaKind> = Vec::new();
-    let mut next_block_idx = 0usize;
-    let mut thinking_block_idx: Option<usize> = None;
-    let mut text_block_idx: Option<usize> = None;
-    let mut partial_tools: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
-    let mut usage = ModelUsage::default();
-    let mut finish_reason = String::new();
-    let mut served_model = requested_model.to_owned();
-
-    for_each_bounded_line(resp, |line| {
-        let trimmed = line.trim();
-        let Some(data) = trimmed.strip_prefix("data:") else {
-            return Ok(true);
-        };
-        let payload = data.trim();
-        if payload.is_empty() {
-            return Ok(true);
-        }
-        if payload == "[DONE]" {
-            return Ok(false);
-        }
-        let chunk: serde_json::Value = serde_json::from_str(payload).map_err(|e| {
-            DomainError::new(
-                ErrorCode::UpstreamUnavailable,
-                format!("openai-chat SSE parse error: {e}"),
-            )
-        })?;
-        if let Some(m) = chunk.get("model").and_then(serde_json::Value::as_str)
-            && !m.is_empty()
-        {
-            served_model = m.to_owned();
-        }
-        if chunk.get("usage").is_some_and(|u| !u.is_null()) {
-            usage = parse_openai_chat_usage(chunk.get("usage"));
-        }
-        if let Some(choice) = chunk.get("choices").and_then(|c| c.get(0)) {
-            if let Some(fr) = choice
-                .get("finish_reason")
-                .and_then(serde_json::Value::as_str)
-                && !fr.is_empty()
-            {
-                finish_reason = fr.to_owned();
-            }
-            if let Some(delta) = choice.get("delta") {
-                if let Some(r) = delta
-                    .get("reasoning")
-                    .or_else(|| delta.get("reasoning_content"))
-                    .and_then(serde_json::Value::as_str)
-                    && !r.is_empty()
-                {
-                    let idx = *thinking_block_idx.get_or_insert_with(|| {
-                        let i = next_block_idx;
-                        next_block_idx += 1;
-                        deltas.push(ModelDeltaKind::BlockStart {
-                            block_index: i,
-                            block: StreamBlockStart::Thinking,
-                        });
-                        i
-                    });
-                    reasoning_buf.push_str(r);
-                    deltas.push(ModelDeltaKind::ThinkingDelta {
-                        block_index: idx,
-                        delta: r.to_owned(),
-                    });
-                }
-                if let Some(c) = delta.get("content").and_then(serde_json::Value::as_str)
-                    && !c.is_empty()
-                {
-                    if let Some(t_idx) = thinking_block_idx.take() {
-                        deltas.push(ModelDeltaKind::BlockStop { block_index: t_idx });
-                    }
-                    let idx = *text_block_idx.get_or_insert_with(|| {
-                        let i = next_block_idx;
-                        next_block_idx += 1;
-                        deltas.push(ModelDeltaKind::BlockStart {
-                            block_index: i,
-                            block: StreamBlockStart::Text,
-                        });
-                        i
-                    });
-                    text.push_str(c);
-                    deltas.push(ModelDeltaKind::TextDelta {
-                        block_index: idx,
-                        delta: c.to_owned(),
-                    });
-                }
-                if let Some(arr) = delta
-                    .get("tool_calls")
-                    .and_then(serde_json::Value::as_array)
-                {
-                    for tc in arr {
-                        let tc_idx = tc
-                            .get("index")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(0) as usize;
-                        let mut is_new = false;
-                        let entry = partial_tools.entry(tc_idx).or_insert_with(|| {
-                            is_new = true;
-                            if let Some(t_idx) = thinking_block_idx.take() {
-                                deltas.push(ModelDeltaKind::BlockStop { block_index: t_idx });
-                            }
-                            if let Some(txt_idx) = text_block_idx.take() {
-                                deltas.push(ModelDeltaKind::BlockStop {
-                                    block_index: txt_idx,
-                                });
-                            }
-                            let blk = next_block_idx;
-                            next_block_idx += 1;
-                            let id = tc
-                                .get("id")
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| format!("call_{}", Uuid::now_v7().simple()));
-                            let name = tc
-                                .pointer("/function/name")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("")
-                                .to_owned();
-                            deltas.push(ModelDeltaKind::BlockStart {
-                                block_index: blk,
-                                block: StreamBlockStart::ToolUse {
-                                    tool_call_id: id.clone(),
-                                    tool_name: name.clone(),
-                                },
-                            });
-                            PartialToolCall {
-                                block_index: blk,
-                                id,
-                                name,
-                                arguments: String::new(),
-                            }
-                        });
-                        if !is_new {
-                            if let Some(id) = tc.get("id").and_then(serde_json::Value::as_str)
-                                && !id.is_empty()
-                            {
-                                entry.id = id.to_owned();
-                            }
-                            if let Some(name) = tc
-                                .pointer("/function/name")
-                                .and_then(serde_json::Value::as_str)
-                                && !name.is_empty()
-                            {
-                                entry.name.push_str(name);
-                            }
-                        }
-                        if let Some(args_delta) = tc
-                            .pointer("/function/arguments")
-                            .and_then(serde_json::Value::as_str)
-                            && !args_delta.is_empty()
-                        {
-                            entry.arguments.push_str(args_delta);
-                            deltas.push(ModelDeltaKind::ToolArgumentsDelta {
-                                block_index: entry.block_index,
-                                delta: args_delta.to_owned(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        Ok(true)
-    })
-    .await?;
-
-    if let Some(t_idx) = thinking_block_idx.take() {
-        deltas.push(ModelDeltaKind::BlockStop { block_index: t_idx });
-    }
-    if let Some(txt_idx) = text_block_idx.take() {
-        deltas.push(ModelDeltaKind::BlockStop {
-            block_index: txt_idx,
-        });
-    }
-    let mut tool_calls = Vec::new();
-    for (_, ptc) in partial_tools {
-        deltas.push(ModelDeltaKind::BlockStop {
-            block_index: ptc.block_index,
-        });
-        let args = serde_json::from_str(&ptc.arguments).unwrap_or_else(|_| serde_json::json!({}));
-        tool_calls.push(ModelToolCallRequest {
-            provider_call_id: ptc.id,
-            name: if ptc.name.is_empty() {
-                "unparseable_tool_call".to_owned()
-            } else {
-                ptc.name
-            },
-            arguments: args,
-        });
-    }
-
-    let stop_reason = map_openai_finish_reason(&finish_reason, !tool_calls.is_empty());
-    deltas.push(ModelDeltaKind::MessageStop {
-        stop: StreamMessageStop {
-            reason: map_stream_stop_reason(stop_reason),
-            usage: usage.clone(),
-        },
-    });
-    let reasoning = (!reasoning_buf.is_empty()).then_some(reasoning_buf);
-    Ok(ModelInvokeResponse {
-        text,
-        reasoning,
-        tool_calls,
-        stop_reason,
-        usage,
-        served_model,
-        provider_metadata: Some(
-            serde_json::json!({"format": "openai-chat-completions", "streamed": true}),
-        ),
-        deltas,
-    })
-}
-
-/// Real SSE line-by-line streaming parser for Anthropic Messages (`stream: true`).
-async fn parse_anthropic_sse_stream(
-    resp: reqwest::Response,
-    requested_model: &str,
-) -> DomainResult<ModelInvokeResponse> {
-    struct ActiveTool {
-        id: String,
-        name: String,
-        input_json: String,
-    }
-
-    let mut text = String::new();
-    let mut thinking_buf = String::new();
-    let mut active_tools: BTreeMap<usize, ActiveTool> = BTreeMap::new();
-    let mut tool_calls: Vec<ModelToolCallRequest> = Vec::new();
-    let mut deltas: Vec<ModelDeltaKind> = Vec::new();
-    let mut usage = ModelUsage::default();
-    let mut stop_reason_raw: Option<String> = None;
-    let mut served_model = requested_model.to_owned();
-
-    for_each_bounded_line(resp, |line| {
-        let trimmed = line.trim();
-        let Some(data) = trimmed.strip_prefix("data:") else {
-            return Ok(true);
-        };
-        let payload = data.trim();
-        if payload.is_empty() {
-            return Ok(true);
-        }
-        let ev: serde_json::Value = serde_json::from_str(payload).map_err(|e| {
-            DomainError::new(
-                ErrorCode::UpstreamUnavailable,
-                format!("anthropic SSE parse error: {e}"),
-            )
-        })?;
-        match ev.get("type").and_then(serde_json::Value::as_str) {
-            Some("message_start") => {
-                if let Some(msg) = ev.get("message") {
-                    if let Some(m) = msg.get("model").and_then(serde_json::Value::as_str) {
-                        served_model = m.to_owned();
-                    }
-                    if let Some(u) = msg.get("usage") {
-                        usage.input_tokens_total = u
-                            .get("input_tokens")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(usage.input_tokens_total);
-                        usage.cache_read_input_tokens = u
-                            .get("cache_read_input_tokens")
-                            .and_then(serde_json::Value::as_u64)
-                            .or(usage.cache_read_input_tokens);
-                        usage.cache_write_input_tokens = u
-                            .get("cache_creation_input_tokens")
-                            .and_then(serde_json::Value::as_u64)
-                            .or(usage.cache_write_input_tokens);
-                    }
-                }
-            }
-            Some("content_block_start") => {
-                let idx = ev
-                    .get("index")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0) as usize;
-                if let Some(cb) = ev.get("content_block") {
-                    match cb.get("type").and_then(serde_json::Value::as_str) {
-                        Some("text") => {
-                            deltas.push(ModelDeltaKind::BlockStart {
-                                block_index: idx,
-                                block: StreamBlockStart::Text,
-                            });
-                            if let Some(t) = cb.get("text").and_then(serde_json::Value::as_str)
-                                && !t.is_empty()
-                            {
-                                text.push_str(t);
-                                deltas.push(ModelDeltaKind::TextDelta {
-                                    block_index: idx,
-                                    delta: t.to_owned(),
-                                });
-                            }
-                        }
-                        Some("thinking") => {
-                            deltas.push(ModelDeltaKind::BlockStart {
-                                block_index: idx,
-                                block: StreamBlockStart::Thinking,
-                            });
-                            if let Some(t) = cb.get("thinking").and_then(serde_json::Value::as_str)
-                                && !t.is_empty()
-                            {
-                                if !thinking_buf.is_empty() {
-                                    thinking_buf.push('\n');
-                                }
-                                thinking_buf.push_str(t);
-                                deltas.push(ModelDeltaKind::ThinkingDelta {
-                                    block_index: idx,
-                                    delta: t.to_owned(),
-                                });
-                            }
-                        }
-                        Some("tool_use") => {
-                            let id = cb
-                                .get("id")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("call_1")
-                                .to_owned();
-                            let name = cb
-                                .get("name")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("unknown")
-                                .to_owned();
-                            deltas.push(ModelDeltaKind::BlockStart {
-                                block_index: idx,
-                                block: StreamBlockStart::ToolUse {
-                                    tool_call_id: id.clone(),
-                                    tool_name: name.clone(),
-                                },
-                            });
-                            active_tools.insert(
-                                idx,
-                                ActiveTool {
-                                    id,
-                                    name,
-                                    input_json: String::new(),
-                                },
-                            );
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Some("content_block_delta") => {
-                let idx = ev
-                    .get("index")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0) as usize;
-                if let Some(delta) = ev.get("delta") {
-                    match delta.get("type").and_then(serde_json::Value::as_str) {
-                        Some("text_delta") => {
-                            if let Some(t) = delta.get("text").and_then(serde_json::Value::as_str)
-                                && !t.is_empty()
-                            {
-                                text.push_str(t);
-                                deltas.push(ModelDeltaKind::TextDelta {
-                                    block_index: idx,
-                                    delta: t.to_owned(),
-                                });
-                            }
-                        }
-                        Some("thinking_delta") => {
-                            if let Some(t) =
-                                delta.get("thinking").and_then(serde_json::Value::as_str)
-                                && !t.is_empty()
-                            {
-                                thinking_buf.push_str(t);
-                                deltas.push(ModelDeltaKind::ThinkingDelta {
-                                    block_index: idx,
-                                    delta: t.to_owned(),
-                                });
-                            }
-                        }
-                        Some("input_json_delta") => {
-                            if let Some(pj) = delta
-                                .get("partial_json")
-                                .and_then(serde_json::Value::as_str)
-                                && !pj.is_empty()
-                            {
-                                if let Some(at) = active_tools.get_mut(&idx) {
-                                    at.input_json.push_str(pj);
-                                }
-                                deltas.push(ModelDeltaKind::ToolArgumentsDelta {
-                                    block_index: idx,
-                                    delta: pj.to_owned(),
-                                });
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Some("content_block_stop") => {
-                let idx = ev
-                    .get("index")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0) as usize;
-                if let Some(at) = active_tools.remove(&idx) {
-                    let args = serde_json::from_str(&at.input_json)
-                        .unwrap_or_else(|_| serde_json::json!({}));
-                    tool_calls.push(ModelToolCallRequest {
-                        provider_call_id: at.id,
-                        name: at.name,
-                        arguments: args,
-                    });
-                }
-                deltas.push(ModelDeltaKind::BlockStop { block_index: idx });
-            }
-            Some("message_delta") => {
-                if let Some(sr) = ev
-                    .pointer("/delta/stop_reason")
-                    .and_then(serde_json::Value::as_str)
-                {
-                    stop_reason_raw = Some(sr.to_owned());
-                }
-                if let Some(out_tok) = ev
-                    .pointer("/usage/output_tokens")
-                    .and_then(serde_json::Value::as_u64)
-                {
-                    usage.output_tokens_total = out_tok;
-                }
-            }
-            Some("message_stop") => {
-                return Ok(false);
-            }
-            Some("error") => {
-                let msg = ev
-                    .pointer("/error/message")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("anthropic stream error");
-                return Err(DomainError::new(
-                    ErrorCode::UpstreamUnavailable,
-                    format!("anthropic SSE error: {msg}"),
-                ));
-            }
-            _ => {}
-        }
-        Ok(true)
-    })
-    .await?;
-
-    for (_, at) in active_tools {
-        let args = serde_json::from_str(&at.input_json).unwrap_or_else(|_| serde_json::json!({}));
-        tool_calls.push(ModelToolCallRequest {
-            provider_call_id: at.id,
-            name: at.name,
-            arguments: args,
-        });
-    }
-    let usage = usage.normalize();
-    let stop_reason = map_anthropic_stop_reason(stop_reason_raw.as_deref(), !tool_calls.is_empty());
-    deltas.push(ModelDeltaKind::MessageStop {
-        stop: StreamMessageStop {
-            reason: map_stream_stop_reason(stop_reason),
-            usage: usage.clone(),
-        },
-    });
-    let reasoning = (!thinking_buf.is_empty()).then_some(thinking_buf);
-    Ok(ModelInvokeResponse {
-        text,
-        reasoning,
-        tool_calls,
-        stop_reason,
-        usage,
-        served_model,
-        provider_metadata: Some(
-            serde_json::json!({"format": "anthropic-messages", "streamed": true}),
-        ),
-        deltas,
-    })
-}
-
-/// Real SSE line-by-line streaming parser for OpenAI Responses API (`stream: true`).
-async fn parse_openai_responses_sse_stream(
-    resp: reqwest::Response,
-    requested_model: &str,
-) -> DomainResult<ModelInvokeResponse> {
-    struct PartialFn {
-        block_index: usize,
-        call_id: String,
-        name: String,
-        arguments: String,
-    }
-
-    let mut text = String::new();
-    let mut reasoning_buf = String::new();
-    let mut partial_fns: BTreeMap<usize, PartialFn> = BTreeMap::new();
-    let mut tool_calls: Vec<ModelToolCallRequest> = Vec::new();
-    let mut deltas: Vec<ModelDeltaKind> = Vec::new();
-    let mut next_block_idx = 0usize;
-    let mut thinking_block_idx: Option<usize> = None;
-    let mut text_block_idx: Option<usize> = None;
-    let mut final_response_obj: Option<serde_json::Value> = None;
-
-    for_each_bounded_line(resp, |line| {
-        let trimmed = line.trim();
-        let Some(data) = trimmed.strip_prefix("data:") else {
-            return Ok(true);
-        };
-        let payload = data.trim();
-        if payload.is_empty() || payload == "[DONE]" {
-            return Ok(payload != "[DONE]");
-        }
-        let ev: serde_json::Value = serde_json::from_str(payload).map_err(|e| {
-            DomainError::new(
-                ErrorCode::UpstreamUnavailable,
-                format!("openai-responses SSE parse error: {e}"),
-            )
-        })?;
-        match ev.get("type").and_then(serde_json::Value::as_str) {
-            Some("response.reasoning_summary_text.delta")
-            | Some("response.reasoning_text.delta") => {
-                if let Some(d) = ev.get("delta").and_then(serde_json::Value::as_str)
-                    && !d.is_empty()
-                {
-                    let idx = *thinking_block_idx.get_or_insert_with(|| {
-                        let i = next_block_idx;
-                        next_block_idx += 1;
-                        deltas.push(ModelDeltaKind::BlockStart {
-                            block_index: i,
-                            block: StreamBlockStart::Thinking,
-                        });
-                        i
-                    });
-                    reasoning_buf.push_str(d);
-                    deltas.push(ModelDeltaKind::ThinkingDelta {
-                        block_index: idx,
-                        delta: d.to_owned(),
-                    });
-                }
-            }
-            Some("response.output_text.delta") => {
-                if let Some(d) = ev.get("delta").and_then(serde_json::Value::as_str)
-                    && !d.is_empty()
-                {
-                    if let Some(t_idx) = thinking_block_idx.take() {
-                        deltas.push(ModelDeltaKind::BlockStop { block_index: t_idx });
-                    }
-                    let idx = *text_block_idx.get_or_insert_with(|| {
-                        let i = next_block_idx;
-                        next_block_idx += 1;
-                        deltas.push(ModelDeltaKind::BlockStart {
-                            block_index: i,
-                            block: StreamBlockStart::Text,
-                        });
-                        i
-                    });
-                    text.push_str(d);
-                    deltas.push(ModelDeltaKind::TextDelta {
-                        block_index: idx,
-                        delta: d.to_owned(),
-                    });
-                }
-            }
-            Some("response.output_item.added") => {
-                let out_idx = ev
-                    .get("output_index")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0) as usize;
-                if let Some(item) = ev.get("item")
-                    && item.get("type").and_then(serde_json::Value::as_str) == Some("function_call")
-                {
-                    if let Some(t_idx) = thinking_block_idx.take() {
-                        deltas.push(ModelDeltaKind::BlockStop { block_index: t_idx });
-                    }
-                    if let Some(txt_idx) = text_block_idx.take() {
-                        deltas.push(ModelDeltaKind::BlockStop {
-                            block_index: txt_idx,
-                        });
-                    }
-                    let blk = next_block_idx;
-                    next_block_idx += 1;
-                    let call_id = item
-                        .get("call_id")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("call_1")
-                        .to_owned();
-                    let name = item
-                        .get("name")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("unknown")
-                        .to_owned();
-                    deltas.push(ModelDeltaKind::BlockStart {
-                        block_index: blk,
-                        block: StreamBlockStart::ToolUse {
-                            tool_call_id: call_id.clone(),
-                            tool_name: name.clone(),
-                        },
-                    });
-                    partial_fns.insert(
-                        out_idx,
-                        PartialFn {
-                            block_index: blk,
-                            call_id,
-                            name,
-                            arguments: String::new(),
-                        },
-                    );
-                }
-            }
-            Some("response.function_call_arguments.delta") => {
-                let out_idx = ev
-                    .get("output_index")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0) as usize;
-                if let Some(d) = ev.get("delta").and_then(serde_json::Value::as_str)
-                    && !d.is_empty()
-                    && let Some(pf) = partial_fns.get_mut(&out_idx)
-                {
-                    pf.arguments.push_str(d);
-                    deltas.push(ModelDeltaKind::ToolArgumentsDelta {
-                        block_index: pf.block_index,
-                        delta: d.to_owned(),
-                    });
-                }
-            }
-            Some("response.output_item.done") => {
-                let out_idx = ev
-                    .get("output_index")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0) as usize;
-                if let Some(pf) = partial_fns.remove(&out_idx) {
-                    deltas.push(ModelDeltaKind::BlockStop {
-                        block_index: pf.block_index,
-                    });
-                    let args_str = if pf.arguments.is_empty() {
-                        ev.pointer("/item/arguments")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("{}")
-                    } else {
-                        pf.arguments.as_str()
-                    };
-                    tool_calls.push(ModelToolCallRequest {
-                        provider_call_id: pf.call_id,
-                        name: pf.name,
-                        arguments: serde_json::from_str(args_str)
-                            .unwrap_or_else(|_| serde_json::json!({})),
-                    });
-                }
-            }
-            Some("response.completed") | Some("response.incomplete") => {
-                if let Some(r) = ev.get("response") {
-                    final_response_obj = Some(r.clone());
-                }
-                return Ok(false);
-            }
-            Some("response.failed") | Some("error") => {
-                let msg = ev
-                    .pointer("/response/error/message")
-                    .or_else(|| ev.pointer("/error/message"))
-                    .or_else(|| ev.get("message"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("openai-responses stream failed");
-                return Err(DomainError::new(
-                    ErrorCode::UpstreamUnavailable,
-                    format!("openai-responses SSE error: {msg}"),
-                ));
-            }
-            _ => {}
-        }
-        Ok(true)
-    })
-    .await?;
-
-    if let Some(t_idx) = thinking_block_idx.take() {
-        deltas.push(ModelDeltaKind::BlockStop { block_index: t_idx });
-    }
-    if let Some(txt_idx) = text_block_idx.take() {
-        deltas.push(ModelDeltaKind::BlockStop {
-            block_index: txt_idx,
-        });
-    }
-    for (_, pf) in partial_fns {
-        deltas.push(ModelDeltaKind::BlockStop {
-            block_index: pf.block_index,
-        });
-        tool_calls.push(ModelToolCallRequest {
-            provider_call_id: pf.call_id,
-            name: pf.name,
-            arguments: serde_json::from_str(&pf.arguments)
-                .unwrap_or_else(|_| serde_json::json!({})),
-        });
-    }
-
-    let (usage, stop_reason, served_model, fallback_reasoning) =
-        if let Some(ref fin) = final_response_obj {
-            let parsed = parse_openai_responses_json(fin, requested_model);
-            let sr = if !tool_calls.is_empty() {
-                ModelOutputStopReason::ToolUse
-            } else {
-                parsed.stop_reason
-            };
-            if text.is_empty() {
-                text = parsed.text;
-            }
-            if tool_calls.is_empty() {
-                tool_calls = parsed.tool_calls;
-            }
-            (parsed.usage, sr, parsed.served_model, parsed.reasoning)
-        } else {
-            let sr = if !tool_calls.is_empty() {
-                ModelOutputStopReason::ToolUse
-            } else {
-                ModelOutputStopReason::EndTurn
-            };
-            (ModelUsage::default(), sr, requested_model.to_owned(), None)
-        };
-
-    deltas.push(ModelDeltaKind::MessageStop {
-        stop: StreamMessageStop {
-            reason: map_stream_stop_reason(stop_reason),
-            usage: usage.clone(),
-        },
-    });
-    let reasoning = if reasoning_buf.is_empty() {
-        fallback_reasoning
-    } else {
-        Some(reasoning_buf)
-    };
-    Ok(ModelInvokeResponse {
-        text,
-        reasoning,
-        tool_calls,
-        stop_reason,
-        usage,
-        served_model,
-        provider_metadata: Some(
-            serde_json::json!({"format": "openai-responses", "streamed": true}),
-        ),
-        deltas,
-    })
-}
-
-fn build_synthetic_deltas(
-    text: &str,
-    reasoning: &Option<String>,
-    tool_calls: &[ModelToolCallRequest],
-    stop_reason: ModelOutputStopReason,
-    usage: &ModelUsage,
-) -> Vec<ModelDeltaKind> {
-    let mut deltas = Vec::new();
-    let mut idx = 0usize;
-    if let Some(r) = reasoning {
-        deltas.push(ModelDeltaKind::BlockStart {
-            block_index: idx,
-            block: StreamBlockStart::Thinking,
-        });
-        deltas.push(ModelDeltaKind::ThinkingDelta {
-            block_index: idx,
-            delta: r.clone(),
-        });
-        deltas.push(ModelDeltaKind::BlockStop { block_index: idx });
-        idx += 1;
-    }
-    if !text.is_empty() {
-        deltas.push(ModelDeltaKind::BlockStart {
-            block_index: idx,
-            block: StreamBlockStart::Text,
-        });
-        deltas.push(ModelDeltaKind::TextDelta {
-            block_index: idx,
-            delta: text.to_owned(),
-        });
-        deltas.push(ModelDeltaKind::BlockStop { block_index: idx });
-        idx += 1;
-    }
-    for tc in tool_calls {
-        deltas.push(ModelDeltaKind::BlockStart {
-            block_index: idx,
-            block: StreamBlockStart::ToolUse {
-                tool_call_id: tc.provider_call_id.clone(),
-                tool_name: tc.name.clone(),
-            },
-        });
-        deltas.push(ModelDeltaKind::ToolArgumentsDelta {
-            block_index: idx,
-            delta: serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_owned()),
-        });
-        deltas.push(ModelDeltaKind::BlockStop { block_index: idx });
-        idx += 1;
-    }
-    deltas.push(ModelDeltaKind::MessageStop {
-        stop: StreamMessageStop {
-            reason: map_stream_stop_reason(stop_reason),
-            usage: usage.clone(),
-        },
-    });
-    deltas
-}
-
 #[async_trait]
 impl ModelProviderPort for ReqwestModelProvider {
     async fn invoke(&self, req: ModelInvokeRequest) -> DomainResult<ModelInvokeResponse> {
-        match req.api_format {
-            ModelApiFormat::OllamaNative => self.invoke_ollama_native(&req).await,
-            ModelApiFormat::OpenaiChatCompletions => self.invoke_openai_chat(&req).await,
-            ModelApiFormat::OpenaiResponses => self.invoke_openai_responses(&req).await,
-            ModelApiFormat::AnthropicMessages => self.invoke_anthropic(&req).await,
+        use ModelApiFormat::{
+            AnthropicMessages, OllamaNative, OpenaiChatCompletions, OpenaiResponses,
+        };
+        let (path, label, mut body) = match req.api_format {
+            OllamaNative => ("/api/chat", "ollama", chat_body(&req)),
+            OpenaiChatCompletions => ("/chat/completions", "openai-chat", chat_body(&req)),
+            OpenaiResponses => ("/responses", "openai-responses", responses_body(&req)),
+            AnthropicMessages => ("/messages", "anthropic", messages_body(&req)),
+        };
+        let url = self.build_url(&req.base_url, path, req.endpoint_path.as_deref())?;
+        apply_request_options(&req, &mut body);
+        let mut http = self
+            .client_for_url(&url, &req.options.transport)?
+            .post(url)
+            .json(&body);
+        if req.api_format == AnthropicMessages {
+            http = http.header("Anthropic-Version", "2023-06-01");
+        }
+        if req.api_variant == ModelApiVariant::Openrouter
+            && matches!(req.api_format, OpenaiChatCompletions | OpenaiResponses)
+        {
+            http = http
+                .header("HTTP-Referer", "https://cobordum.dev")
+                .header("X-OpenRouter-Title", "Cobordum")
+                .header("X-OpenRouter-Categories", "cloud-agent");
+        }
+        let response = Self::send(
+            http,
+            req.auth_header_name
+                .as_deref()
+                .zip(req.auth_header_value.as_deref()),
+            &req.extra_headers,
+            &req.options.transport,
+            label,
+        )
+        .await?;
+        if req.stream_deltas {
+            let response = Self::ensure_success(response, label)?;
+            match req.api_format {
+                OllamaNative => parse_ollama_ndjson_stream(response, &req).await,
+                OpenaiChatCompletions => parse_openai_chat_sse_stream(response, &req).await,
+                AnthropicMessages => parse_anthropic_sse_stream(response, &req).await,
+                OpenaiResponses => parse_openai_responses_sse_stream(response, &req).await,
+            }
+        } else {
+            let raw = Self::check_status_and_read_json(response, label).await?;
+            match req.api_format {
+                OllamaNative => parse_ollama_json(&raw, &req),
+                OpenaiChatCompletions => parse_openai_chat_json(&raw, &req),
+                AnthropicMessages => parse_anthropic_json(&raw, &req),
+                OpenaiResponses => parse_openai_responses_json(&raw, &req),
+            }
         }
     }
 
@@ -1997,48 +627,94 @@ impl ModelProviderPort for ReqwestModelProvider {
         base_url: &str,
         auth_header: Option<(&str, &str)>,
     ) -> DomainResult<Vec<DiscoveredModel>> {
+        self.list_models_for(&ModelConnection {
+            api_format,
+            api_variant: ModelApiVariant::Default,
+            base_url: base_url.to_owned(),
+            endpoint_path: None,
+            auth: auth_header.map(|(k, v)| (k.to_owned(), v.to_owned())),
+            headers: Vec::new(),
+            transport: Default::default(),
+        })
+        .await
+    }
+
+    async fn list_models_for(
+        &self,
+        connection: &ModelConnection,
+    ) -> DomainResult<Vec<DiscoveredModel>> {
+        let api_format = connection.api_format;
         let path = match api_format {
             ModelApiFormat::OllamaNative => "/api/tags",
             _ => "/models",
         };
-        let url = self.build_url(base_url, path, None)?;
-        let client = self.client_for_url(&url)?;
-        let mut req = client.get(url.as_str());
+        let url = self.build_url(&connection.base_url, path, None)?;
+        let client = self.client_for_url(&url, &connection.transport)?;
+        let mut req = client.get(url);
         if api_format == ModelApiFormat::AnthropicMessages {
             req = req.header("Anthropic-Version", "2023-06-01");
         }
-        if let Some((k, v)) = auth_header {
-            req = req.header(k, v);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| DomainError::new(ErrorCode::UpstreamUnavailable, e.to_string()))?;
+        let auth = connection
+            .auth
+            .as_ref()
+            .map(|(k, v)| (k.as_str(), v.as_str()));
+        let resp = Self::send(
+            req,
+            auth,
+            &connection.headers,
+            &connection.transport,
+            "list_models",
+        )
+        .await?;
         let raw = Self::check_status_and_read_json(resp, "list_models").await?;
-        let mut out = Vec::new();
-        if let Some(arr) = raw
+        let entries = raw
             .get("models")
             .or_else(|| raw.get("data"))
             .and_then(serde_json::Value::as_array)
-        {
-            for item in arr {
-                if let Some(id) = item
-                    .get("name")
-                    .or_else(|| item.get("id"))
-                    .and_then(serde_json::Value::as_str)
-                {
-                    out.push(DiscoveredModel {
-                        id: id.to_owned(),
-                        context_window_tokens: item
-                            .get("context_length")
-                            .and_then(serde_json::Value::as_u64)
-                            .map(|v| v as u32),
-                        max_output_tokens: None,
-                        supports_tools: true,
-                        supports_reasoning: true,
-                    });
-                }
-            }
+            .ok_or_else(|| protocol::upstream("list_models response missing model array"))?;
+        let capacity = |value: &serde_json::Value, min| {
+            value
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|n| (min..=i32::MAX as u32).contains(n))
+        };
+        let mut out = Vec::new();
+        for entry in entries {
+            // OpenRouter also publishes a display name. Only its ID is routable.
+            let fields = if api_format == ModelApiFormat::OllamaNative {
+                ["name", "model", "id"]
+            } else {
+                ["id", "name", "model"]
+            };
+            let Some(id) = fields
+                .iter()
+                .find_map(|field| entry[*field].as_str().filter(|s| !s.trim().is_empty()))
+            else {
+                continue;
+            };
+            let supports = |flag: &str, options: &[&str]| {
+                entry[flag].as_bool().unwrap_or_else(|| {
+                    entry["supported_parameters"]
+                        .as_array()
+                        .is_none_or(|params| {
+                            params
+                                .iter()
+                                .any(|value| value.as_str().is_some_and(|s| options.contains(&s)))
+                        })
+                })
+            };
+            out.push(DiscoveredModel {
+                id: id.to_owned(),
+                context_window_tokens: capacity(&entry["context_length"], 2)
+                    .or_else(|| capacity(&entry["context_window_tokens"], 2)),
+                max_output_tokens: capacity(&entry["max_output_tokens"], 1)
+                    .or_else(|| capacity(&entry["top_provider"]["max_completion_tokens"], 1)),
+                supports_tools: supports("supports_tools", &["tools"]),
+                supports_reasoning: supports(
+                    "supports_reasoning",
+                    &["reasoning", "reasoning_effort"],
+                ),
+            });
         }
         Ok(out)
     }
@@ -2077,6 +753,7 @@ mod tests {
         let prov = loopback_provider();
         let resp = prov
             .invoke(ModelInvokeRequest {
+                options: Default::default(),
                 api_format: ModelApiFormat::OllamaNative,
                 api_variant: ModelApiVariant::Default,
                 base_url: server.uri(),
@@ -2138,6 +815,7 @@ mod tests {
         let prov = loopback_provider();
         let resp = prov
             .invoke(ModelInvokeRequest {
+                options: Default::default(),
                 api_format: ModelApiFormat::OpenaiResponses,
                 api_variant: ModelApiVariant::Default,
                 base_url: server.uri(),
@@ -2200,7 +878,8 @@ mod tests {
                     { "type": "thinking", "thinking": "step 2" },
                     { "type": "text", "text": "done" }
                 ],
-                "usage": { "input_tokens": 10, "output_tokens": 20 }
+                "usage": { "input_tokens": 10, "output_tokens": 20,
+                    "cache_read_input_tokens": 80, "cache_creation_input_tokens": 30 }
             })))
             .mount(&server)
             .await;
@@ -2216,6 +895,7 @@ mod tests {
         let prov = loopback_provider();
         let resp = prov
             .invoke(ModelInvokeRequest {
+                options: Default::default(),
                 api_format: ModelApiFormat::AnthropicMessages,
                 api_variant: ModelApiVariant::Default,
                 base_url: server.uri(),
@@ -2245,6 +925,8 @@ mod tests {
             .await
             .unwrap();
 
+        assert_eq!(resp.usage.input_tokens_total, 120);
+        assert_eq!(resp.usage.uncached_input_tokens, Some(10));
         assert_eq!(resp.reasoning.as_deref(), Some("step 1\nstep 2"));
         assert_eq!(resp.stop_reason, ModelOutputStopReason::MaxTokens);
 
@@ -2279,6 +961,7 @@ mod tests {
         let prov = loopback_provider();
         let err = prov
             .invoke(ModelInvokeRequest {
+                options: Default::default(),
                 api_format: ModelApiFormat::OpenaiChatCompletions,
                 api_variant: ModelApiVariant::Default,
                 base_url: server.uri(),
@@ -2318,7 +1001,7 @@ mod tests {
             .await;
 
         let anthropic_sse = concat!(
-            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":9}}}\n\n",
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":80,\"cache_creation_input_tokens\":30}}}\n\n",
             "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
             "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"A\"}}\n\n",
             "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"B\"}}\n\n",
@@ -2337,6 +1020,7 @@ mod tests {
         let prov = loopback_provider();
         let oai = prov
             .invoke(ModelInvokeRequest {
+                options: Default::default(),
                 api_format: ModelApiFormat::OpenaiChatCompletions,
                 api_variant: ModelApiVariant::Default,
                 base_url: server.uri(),
@@ -2362,6 +1046,7 @@ mod tests {
 
         let ant = prov
             .invoke(ModelInvokeRequest {
+                options: Default::default(),
                 api_format: ModelApiFormat::AnthropicMessages,
                 api_variant: ModelApiVariant::Default,
                 base_url: server.uri(),
@@ -2382,7 +1067,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ant.text, "AB");
-        assert_eq!(ant.usage.input_tokens_total, 9);
+        assert_eq!(ant.usage.input_tokens_total, 120);
+        assert_eq!(ant.usage.uncached_input_tokens, Some(10));
         assert_eq!(ant.usage.output_tokens_total, 4);
     }
 
@@ -2412,6 +1098,7 @@ mod tests {
         let prov = loopback_provider();
         let oai = prov
             .invoke(ModelInvokeRequest {
+                options: Default::default(),
                 api_format: ModelApiFormat::OpenaiChatCompletions,
                 api_variant: ModelApiVariant::Default,
                 base_url: server.uri(),
@@ -2441,6 +1128,7 @@ mod tests {
 
         let err = prov
             .invoke(ModelInvokeRequest {
+                options: Default::default(),
                 api_format: ModelApiFormat::OpenaiResponses,
                 api_variant: ModelApiVariant::Default,
                 base_url: server.uri(),
@@ -2463,3 +1151,7 @@ mod tests {
         assert!(err.message.contains("context_length_exceeded"));
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod protocol_tests;

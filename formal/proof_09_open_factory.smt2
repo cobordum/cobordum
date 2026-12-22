@@ -165,7 +165,7 @@
 ; =============================================================================
 ; THEOREM 9c: Blueprint Start Never Targets End & Finite-Hop End Reachability
 ; Uses explicit finite shortest-path distance `dist_to_end: StageId -> Int`:
-;   - dist_to_end(end_node) = 0
+;   - dist_to_end(u) = 0 iff u is end, negative ranks are uncertified
 ;   - every node u with dist_to_end(u) > 0 MUST have an outgoing edge
 ;     stage_edge(u, v) with dist_to_end(v) = dist_to_end(u) - 1
 ;   - start_edge(t) => in_scope(t) /\ t != end_node
@@ -173,7 +173,7 @@
 ;     dist_to_end(entry_witness) >= 1.
 ; This prevents an edgeless graph from trivially satisfying reachability!
 ; =============================================================================
-(echo "THEOREM 9c_blueprint_start_never_end_and_end_reachable: Finite-hop dist_to_end enforces start!=end and forbids edgeless or non-terminating scopes")
+(echo "THEOREM 9c_blueprint_start_never_end_and_end_reachable: A certified nonterminal start has a finite path to end")
 (push)
 (declare-const end_node StageId)
 (declare-fun in_scope (StageId) Bool)
@@ -184,7 +184,7 @@
 
 ; Compiler invariants from validate_blueprint_scope
 (assert (not (in_scope end_node)))
-(assert (= (dist_to_end end_node) 0))
+(assert (forall ((u StageId)) (= (= (dist_to_end u) 0) (= u end_node))))
 ; start.to targets sibling stages in this scope and NEVER end
 (assert (forall ((t StageId))
   (=> (start_edge t) (and (in_scope t) (not (= t end_node))))))
@@ -202,15 +202,20 @@
 (assert (start_edge entry_witness))
 (assert (>= (dist_to_end entry_witness) 1))
 
-; Negated safety:
-;  1. start directly targets end, OR
-;  2. entry_witness has no outgoing edges (edgeless graph!), OR
-;  3. every start target has dist <= 0 (unreachable)
-(assert (or
-  (start_edge end_node)
-  (forall ((v StageId)) (not (stage_edge entry_witness v)))
-  (forall ((t StageId)) (=> (start_edge t) (<= (dist_to_end t) 0)))
-))
+; Reachability means every successor-closed set containing the start
+; contains end. Choose a least nonnegative rank in such a set. It exists
+; by well-ordering since entry_witness belongs to it. A positive minimum
+; contradicts closure, while zero identifies exactly end_node.
+(declare-fun closed (StageId) Bool)
+(declare-const least StageId)
+(assert (closed entry_witness))
+(assert (forall ((u StageId) (v StageId))
+  (=> (and (closed u) (stage_edge u v)) (closed v))))
+(assert (and (closed least) (>= (dist_to_end least) 0)))
+(assert (forall ((u StageId))
+  (=> (and (closed u) (>= (dist_to_end u) 0))
+      (>= (dist_to_end u) (dist_to_end least)))))
+(assert (or (start_edge end_node) (not (closed end_node))))
 (check-sat)
 (pop)
 

@@ -116,7 +116,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push verified per-arch image by digest with OCI provenance & SBOM
+      - name: Push per-arch image by digest with OCI provenance & SBOM
         id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -132,16 +132,17 @@ jobs:
           outputs: type=image,name=${{ steps.repo.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=docker-${{ matrix.slug }}
 
-      - name: Validate and export pushed per-arch digest
+      - name: Check published config and layers before exporting the attested index
         env:
+          IMAGE: ${{ steps.repo.outputs.image }}
           DIGEST: ${{ steps.push.outputs.digest }}
           ARCH_SLUG: ${{ matrix.slug }}
+          ARCH_PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
-          if [[ ! "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "ERROR: Invalid pushed digest format: ${DIGEST}" >&2
-            exit 1
-          fi
+          python3 scripts/ci/container_runtime.py \
+            --suite "target/evidence/suites/container-${ARCH_SLUG}.json" \
+            --image "${IMAGE}" --digest "${DIGEST}" --platform "${ARCH_PLATFORM}"
           mkdir -p "${RUNNER_TEMP}/digests"
           echo "${DIGEST}" > "${RUNNER_TEMP}/digests/${ARCH_SLUG}.digest"
 
@@ -274,6 +275,8 @@ jobs:
     name: "GHCR Read-Only Trivy Scan, Multi-Arch Evidence & Syft SBOM"
     runs-on: ubuntu-24.04
     needs: [merge-index]
+    outputs:
+      spdx-subject: ${{ steps.collect.outputs.spdx-subject }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -310,17 +313,30 @@ jobs:
           ignore-unfixed: true
           exit-code: "0"
 
+      - name: Generate container SPDX SBOM (Syft, read-only token)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: "${{ needs.merge-index.outputs.image-name }}@${{ needs.merge-index.outputs.image-digest }}"
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          format: spdx-json
+          output-file: target/evidence/sbom/container-spdx.json
+          upload-artifact: false
+
       - name: Collect & enforce GHCR multi-arch + Trivy evidence
+        id: collect
         env:
           IMAGE: ${{ needs.merge-index.outputs.image-name }}
           DIGEST: ${{ needs.merge-index.outputs.image-digest }}
           TAGS_CSV: ${{ needs.merge-index.outputs.image-tags }}
         run: |
+          set -euo pipefail
           python3 scripts/ci/collect_container_evidence.py \
             --output target/evidence/suites/container.json \
             --suite-name container \
             --image "${IMAGE}@${DIGEST}" \
             --platforms "linux/amd64,linux/arm64" \
+            --spdx-json target/evidence/sbom/container-spdx.json \
             --trivy-json target/evidence/trivy-container.json \
             --ghcr-image "${IMAGE}" \
             --ghcr-digest "${DIGEST}" \
@@ -331,15 +347,13 @@ jobs:
             --git-ref "${GITHUB_REF}" \
             --workflow-run-id "${GITHUB_RUN_ID}"
 
-      - name: Generate container SPDX SBOM (Syft, read-only token)
-        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
-        with:
-          image: "${{ needs.merge-index.outputs.image-name }}@${{ needs.merge-index.outputs.image-digest }}"
-          registry-username: ${{ github.actor }}
-          registry-password: ${{ secrets.GITHUB_TOKEN }}
-          format: spdx-json
-          output-file: target/evidence/sbom/container-spdx.json
-          upload-artifact: false
+          # Syft can select one architecture from the index. Attest its exact subject.
+          python3 - <<'PY' >> "${GITHUB_OUTPUT}"
+          import json
+          from pathlib import Path
+          metrics = json.loads(Path("target/evidence/suites/container.json").read_bytes())["metrics"]
+          print("spdx-subject=" + metrics["spdx_subject_digest"])
+          PY
 
       - name: Upload GHCR container suite evidence
         if: always()
@@ -405,6 +419,6 @@ jobs:
         uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
         with:
           subject-name: ${{ needs.merge-index.outputs.image-name }}
-          subject-digest: ${{ needs.merge-index.outputs.image-digest }}
+          subject-digest: ${{ needs.verify-and-sbom.outputs.spdx-subject }}
           sbom-path: target/evidence/sbom/container-spdx.json
           push-to-registry: true

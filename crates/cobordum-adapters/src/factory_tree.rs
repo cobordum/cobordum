@@ -404,6 +404,21 @@ mod tests {
         );
 
         let compiled = compile_open_factory(&bundle).unwrap();
+        let (portable, local) = loader
+            .load_and_compile_factory(&factory_dir.to_string_lossy(), &imports)
+            .unwrap();
+        assert_eq!(local, compiled);
+        assert_eq!(compile_open_factory(&portable).unwrap(), compiled);
+        assert!(
+            portable
+                .files
+                .contains_key("hooks/factory-policy/hooks.json")
+        );
+        assert!(portable.files.contains_key("stages/triage.md"));
+        assert_eq!(
+            portable.imported_sources.contains_key("shared"),
+            compiled.imports.contains_key("shared")
+        );
         assert_eq!(compiled.manifest.name, "cobordum-reference-factory");
         assert_eq!(compiled.foreman_worker, "foreman");
         assert!(compiled.blueprint.is_some());

@@ -37,6 +37,9 @@ pub struct AppConfig {
     /// When true in DualSandbox mode, Zone A persists PQC-signed ExecutionGrants for an external
     /// Zone B `exec-worker` to execute and return signed ExecutionResultReceipts.
     pub remote_exec_zone_b: bool,
+    /// Long-lived roles hand asynchronous turns to the worker queue. Only a
+    /// process with a model-capable poller may consume a new turn there.
+    pub queue_only_async: bool,
 }
 
 impl Default for AppConfig {
@@ -60,6 +63,7 @@ impl Default for AppConfig {
             ollama_base_url: "http://127.0.0.1:11434".to_owned(),
             allow_local_host_exec: false,
             remote_exec_zone_b: false,
+            queue_only_async: false,
         }
     }
 }

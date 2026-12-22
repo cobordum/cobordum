@@ -5,9 +5,11 @@
 
 use crate::agent_config::{
     AgentConfigDefinition, CompiledAgentConfig, ConfigSourceFormat, MAX_SUBAGENT_DEPTH,
-    PeerAgentsConfig, compile_agent_config_definition, validate_env_var_name,
+    PeerAgentsConfig, compile_with_swarm_peers, validate_env_var_name,
 };
 use crate::error::{DomainError, DomainResult};
+use crate::events::ModelOutputStopReason;
+use crate::execution::AgentActivityState;
 use crate::memory::validate_memory_store_name;
 use crate::public_id::PublicId;
 use crate::sandbox_contract::SandboxIsolationMode;
@@ -49,6 +51,34 @@ fn default_swarm_max_messages_per_agent() -> u32 {
 
 fn default_swarm_timeout_seconds() -> u64 {
     DEFAULT_SWARM_TIMEOUT_SECONDS
+}
+
+/// Ordered by severity for aggregation across roots and descendants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmRunOutcome {
+    Completed,
+    Paused,
+    Incomplete,
+}
+
+impl SwarmRunOutcome {
+    pub fn classify(
+        activity: AgentActivityState,
+        started: bool,
+        reason: Option<ModelOutputStopReason>,
+    ) -> Self {
+        match activity {
+            AgentActivityState::WaitingOnInteraction => Self::Paused,
+            AgentActivityState::Idle if !started => Self::Completed,
+            AgentActivityState::Idle | AgentActivityState::Archived
+                if reason == Some(ModelOutputStopReason::EndTurn) =>
+            {
+                Self::Completed
+            }
+            _ => Self::Incomplete,
+        }
+    }
 }
 
 /// Declarative provider specification in a swarm manifest.
@@ -204,9 +234,7 @@ fn validate_relative_config_path(agent_key: &str, raw: &str) -> DomainResult<()>
 }
 
 fn validate_provider_spec(name: &str, spec: &SwarmProviderSpec) -> DomainResult<()> {
-    if name.trim().is_empty() {
-        return Err(DomainError::validation("provider name cannot be empty"));
-    }
+    crate::identity::validate_provider_name(name)?;
     if !SUPPORTED_PROVIDER_API_FORMATS.contains(&spec.api_format.as_str()) {
         return Err(DomainError::validation(format!(
             "provider '{name}' has unsupported api_format '{}' (supported: {})",
@@ -233,9 +261,9 @@ fn validate_provider_spec(name: &str, spec: &SwarmProviderSpec) -> DomainResult<
             "provider '{name}' base_url cannot contain embedded userinfo credentials"
         )));
     }
-    if parsed.fragment().is_some() {
+    if parsed.fragment().is_some() || parsed.query().is_some() {
         return Err(DomainError::validation(format!(
-            "provider '{name}' base_url cannot contain a URL fragment"
+            "provider '{name}' base_url cannot contain a URL fragment or query"
         )));
     }
     let auth_kind = spec.auth_kind.as_deref().unwrap_or("none");
@@ -537,7 +565,7 @@ pub fn compile_swarm_manifest(
             unique.into_iter().collect()
         };
 
-        let mut def: AgentConfigDefinition = if let Some(inline_def) = &spec.config {
+        let def: AgentConfigDefinition = if let Some(inline_def) = &spec.config {
             inline_def.clone()
         } else if let Some(config_file) = &spec.config_file {
             let (raw_source, fmt) = resolved_external_configs
@@ -566,18 +594,11 @@ pub fn compile_swarm_manifest(
             )));
         };
 
-        // Ensure peer communication and shared storage tools are injected whenever resolved_peers is non-empty.
-        // NEVER set all_project_agents = true for swarm-scoped all_peers to preserve strict cross-swarm isolation.
-        if !resolved_peers.is_empty() {
-            let peer_cfg = def.agents.get_or_insert_with(PeerAgentsConfig::default);
-            for peer_key in &resolved_peers {
-                if !peer_cfg.agent_ids.contains(peer_key) {
-                    peer_cfg.agent_ids.push(peer_key.clone());
-                }
-            }
-        }
-
-        let compiled_config = compile_agent_config_definition(def).map_err(|e| {
+        // A swarm-scoped binding supersedes any project-wide peer grant,
+        // even in a one-member swarm where all_peers resolves to nobody.
+        let peers =
+            (spec.all_peers || !resolved_peers.is_empty()).then_some(resolved_peers.as_slice());
+        let compiled_config = compile_with_swarm_peers(def, peers).map_err(|e| {
             DomainError::validation(format!("invalid agent config for swarm agent '{key}': {e}"))
         })?;
 
@@ -1030,6 +1051,43 @@ model:
             "all_peers must NOT set all_project_agents=true (cross-swarm isolation)"
         );
         assert_eq!(lead_peers.agent_ids, vec!["worker"]);
+    }
+
+    #[test]
+    fn all_peers_in_a_singleton_swarm_does_not_inherit_project_wide_access() {
+        let manifest = parse_swarm_manifest(
+            r#"
+version: v1
+name: singleton
+agents:
+  only:
+    all_peers: true
+    config:
+      instruction: "Lead"
+      model: {provider_config: local, name: test}
+      agents: {all_project_agents: true}
+"#,
+            ConfigSourceFormat::Yaml,
+        )
+        .unwrap();
+        let compiled = compile_swarm_manifest(manifest, &BTreeMap::new()).unwrap();
+        let only = &compiled.agents["only"];
+        assert!(only.resolved_peers.is_empty());
+        assert!(
+            !only
+                .compiled_config
+                .definition
+                .agents
+                .as_ref()
+                .unwrap()
+                .has_peers()
+        );
+        assert!(
+            !only
+                .compiled_config
+                .effective_tools
+                .contains_key("list_agents")
+        );
     }
 
     #[test]

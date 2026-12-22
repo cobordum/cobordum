@@ -1,4 +1,4 @@
-# Leader-elected maintenance deployment (PostgreSQL pg_try_advisory_lock prevents split-brain)
+# Maintenance replicas coordinate through the database-backed maintenance_leases table.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

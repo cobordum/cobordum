@@ -85,7 +85,6 @@ impl Application {
             audit.clone(),
             agent_runtime.clone(),
             secret_skill_memory.clone(),
-            platform.clone(),
         );
         Self {
             deps,

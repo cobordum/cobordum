@@ -1,0 +1,62 @@
+; Two concurrent profile promotions, abstracted to one current configuration
+; and one monotonically increasing generation. Config IDs are opaque integers.
+; Both callers are authorized in the same project and provide the same expected
+; ID. Proposed configs are distinct changes. The model assumes atomic project
+; locking and transaction rollback. It is not a proof of SQL or Rust.
+(set-logic QF_LIA)
+(declare-const original Int)
+(declare-const expected Int)
+(declare-const left Int)
+(declare-const right Int)
+(declare-const generation Int)
+(declare-const left-first Bool)
+(assert (and (>= generation 1) (< generation 2147483647)))
+(assert (distinct original left right))
+(define-fun first () Int (ite left-first left right))
+(define-fun second () Int (ite left-first right left))
+(define-fun permitted ((seen Int)) Bool (= seen expected))
+
+; e119e3e checked the expected ID in two snapshots before either upsert.
+; Both clients could receive success, but the last write hid its predecessor.
+(define-fun old-1 () Bool (permitted original))
+(define-fun old-2 () Bool (permitted original))
+(define-fun old-final () Int (ite old-2 second (ite old-1 first original)))
+(push)
+(assert (and old-1 old-2 (= old-final second) (distinct old-final first)))
+(echo "AG01_old_double_success sat")
+(check-sat)
+(pop)
+
+; profiles::change_profile_config checks a locked row and promotes only if
+; that row matches expected. The second writer sees the committed result.
+(define-fun ok1 () Bool (permitted original))
+(define-fun next () Int (ite ok1 first original))
+(define-fun ok2 () Bool (permitted next))
+(define-fun current () Int (ite ok2 second next))
+(define-fun after () Int (+ generation (ite ok1 1 0) (ite ok2 1 0)))
+(push)
+(assert (and left-first ok1 (not ok2) (= current left)))
+(echo "AG01_left_wins sat")
+(check-sat)
+(pop)
+(push)
+(assert (and (not left-first) ok1 (not ok2) (= current right)))
+(echo "AG01_right_wins sat")
+(check-sat)
+(pop)
+(push)
+(assert (and (distinct expected original) (not ok1) (not ok2)))
+(echo "AG01_both_stale sat")
+(check-sat)
+(pop)
+(push)
+(assert (and ok1 ok2))
+(echo "AG01_serial_double_success unsat")
+(check-sat)
+(pop)
+(push)
+(assert (or (distinct current (ite (= expected original) first original))
+            (distinct after (+ generation (ite (= expected original) 1 0)))))
+(echo "AG01_wrong_final_or_generation unsat")
+(check-sat)
+(pop)

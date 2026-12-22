@@ -11,7 +11,31 @@ pub enum ToolPermissionMode {
     AlwaysDeny,
 }
 
+impl ToolPermissionMode {
+    pub const ALL: [Self; 3] = [Self::AlwaysAllow, Self::AlwaysAsk, Self::AlwaysDeny];
+    pub const DEFAULT: Self = Self::AlwaysAllow;
+    pub const MCP_DEFAULT: Self = Self::AlwaysAsk;
+
+    /// A disabled call or a blocking guardrail ends in denial. Approval
+    /// requirements can strengthen an allow decision, never weaken a denial.
+    pub const fn initial_state(
+        self,
+        _caller: ToolCallCaller,
+        allowed: bool,
+        require_approval: bool,
+    ) -> ToolCallState {
+        if !allowed || matches!(self, Self::AlwaysDeny) {
+            ToolCallState::Completed
+        } else if require_approval || matches!(self, Self::AlwaysAsk) {
+            ToolCallState::AwaitingPermission
+        } else {
+            ToolCallState::Ready
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolPermission {
     pub mode: ToolPermissionMode,
     #[serde(default = "empty_object")]
@@ -25,7 +49,7 @@ fn empty_object() -> serde_json::Value {
 impl Default for ToolPermission {
     fn default() -> Self {
         Self {
-            mode: ToolPermissionMode::AlwaysAllow,
+            mode: ToolPermissionMode::DEFAULT,
             parameters: empty_object(),
         }
     }
@@ -52,12 +76,8 @@ impl ToolPermission {
     }
 
     /// Evaluates initial authorization state uniformly across `model` and `program` callers.
-    pub fn evaluate_transition(&self, _caller: ToolCallCaller) -> ToolCallState {
-        match self.mode {
-            ToolPermissionMode::AlwaysAllow => ToolCallState::Ready,
-            ToolPermissionMode::AlwaysAsk => ToolCallState::AwaitingPermission,
-            ToolPermissionMode::AlwaysDeny => ToolCallState::Completed,
-        }
+    pub fn evaluate_transition(&self, caller: ToolCallCaller) -> ToolCallState {
+        self.mode.initial_state(caller, true, false)
     }
 }
 

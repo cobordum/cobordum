@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from evidence_lib import (  # noqa: E402
+    EXPECTED_EXAMPLES,
     build_suite_envelope,
     detect_git_metadata,
     generate_ci_prod_env,
@@ -84,6 +85,43 @@ def sqlite_url_for_path(db_path: Path) -> str:
     """Emit sqlx-compatible sqlite:// URI (2 slashes on Windows drive letters, 3 on POSIX root)."""
     posix_path = db_path.resolve().as_posix()
     return f"sqlite://{posix_path}?mode=rwc"
+
+
+def smoke_daemon_installer(script: str, daemon_bin: Path, work: Path, api_url: str) -> None:
+    """Run the served POSIX installer on a local fixture, without starting the daemon."""
+    host = os.uname()
+    arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}[host.machine]
+    asset = f"cobordum-daemon-{host.sysname.lower()}-{arch}"
+    release, install, state, temp = (work / name for name in ("release", "bin", "state", "tmp"))
+    for path in (release, install, temp):
+        path.mkdir()
+    installer = work / "installer.sh"
+    installer.write_text(script, encoding="utf-8")
+    digest = sha256_file(daemon_bin)
+    shutil.copyfile(daemon_bin, release / asset)
+    checksum = release / f"{asset}.sha256"
+    installed = install / "cobordum-daemon"
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(work),
+        "TMPDIR": str(temp),
+        "COBORDUM_RELEASE_BASE_URL": release.as_uri(),
+        "COBORDUM_INSTALL_DIR": str(install),
+        "COBORDUM_DAEMON_STATE_DIR": str(state),
+        "COBORDUM_MACHINE_TOKEN": "cbdm_ci_smoke_token",
+    }
+    cmd = ["sh", str(installer), "--no-start"]
+    checksum.write_text(f"{'0' * 64}  {asset}\n", encoding="utf-8")
+    rc, _, err, _ = run_cmd(cmd, cwd=work, env=env, timeout=30)
+    if rc == 0 or "Checksum verification failed" not in err or installed.exists():
+        raise ValueError(f"Bad checksum was not rejected before installation (exit {rc})")
+    checksum.write_text(f"{digest}  {asset}\n", encoding="utf-8")
+    rc, _, err, _ = run_cmd(cmd, cwd=work, env=env, timeout=30)
+    if rc != 0:
+        raise ValueError(f"Installer failed (exit {rc}): {err.strip()[:300]}")
+    cfg = json.loads((state / "config.json").read_text(encoding="utf-8"))
+    if sha256_file(installed) != digest or cfg["api_url"] != api_url or any(temp.iterdir()):
+        raise ValueError("Installer binary, configured API URL or cleanup did not match expectations")
 
 
 def main() -> int:
@@ -271,10 +309,7 @@ def main() -> int:
             # 3. Validate example YAML manifests
             t0 = time.perf_counter()
             val_ok = True
-            for rel, kind in (
-                ("examples/agent-assistant.yaml", "agent"),
-                ("examples/swarm-research-review.yaml", "swarm"),
-            ):
+            for rel, kind in EXPECTED_EXAMPLES.items():
                 rc_v, out_v, err_v, _ = run_cmd([str(cobordum_bin), "validate", "--json", str(root / rel)], cwd=root)
                 if rc_v != 0:
                     val_ok = False
@@ -293,7 +328,7 @@ def main() -> int:
                     "id": "validate_examples",
                     "status": "PASS" if val_ok else "FAIL",
                     "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                    "details": {"examples_checked": 2},
+                    "details": {"examples_checked": len(EXPECTED_EXAMPLES)},
                 }
             )
 
@@ -375,6 +410,16 @@ def main() -> int:
                         if im_st != 200 or "# HELP" not in im_body or "cobordum_" not in im_body:
                             http_ok = False
                             errors.append(f"Internal /metrics failed: status={im_st}")
+
+                        if os.name == "posix" and os.uname().sysname in ("Linux", "Darwin"):
+                            try:
+                                st, _, script = http_get(f"{api_base}/install/cobordum-daemon.sh")
+                                if st != 200:
+                                    raise ValueError(f"Installer HTTP status {st}")
+                                smoke_daemon_installer(script, daemon_bin, tmp_path, f"{api_base}/api/v1")
+                            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                                http_ok = False
+                                errors.append(f"Daemon installer smoke failed: {exc}")
                 finally:
                     if proc.poll() is None:
                         if os.name == "posix" and hasattr(signal, "SIGTERM"):

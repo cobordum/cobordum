@@ -4,13 +4,12 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from evidence_lib import is_safe_relative_path, redact_secrets  # noqa: E402
+from evidence_lib import is_safe_relative_path, read_json, redact_secrets  # noqa: E402
 
 
 def key_metrics_summary(suite: str, metrics: Dict[str, Any]) -> str:
@@ -21,9 +20,17 @@ def key_metrics_summary(suite: str, metrics: Dict[str, Any]) -> str:
             f"unsafe: {metrics.get('unsafe_occurrences_found', '?')}"
         )
     if suite == "formal-proofs":
+        review = metrics.get("review")
+        supplemental = ""
+        if isinstance(review, dict):
+            models, rows = review.get("models"), review.get("rust_comparisons")
+            if isinstance(models, dict) and isinstance(rows, dict):
+                unsat = sum(m["unsat"] for m in models.values() if isinstance(m, dict) and type(m.get("unsat")) is int)
+                comparisons = sum(r for r in rows.values() if type(r) is int)
+                supplemental = f", review: {unsat} unsat in {len(models)} files, {comparisons:,} Rust comparisons"
         return (
             f"Z3: {metrics.get('unsat_count', 0)}/{metrics.get('total_theorems', 0)} unsat "
-            f"({metrics.get('proof_files', 0)} files)"
+            f"({metrics.get('proof_files', 0)} files){supplemental}"
         )
     if suite == "infra-contracts":
         oa = metrics.get("openapi", {}) or {}
@@ -33,9 +40,12 @@ def key_metrics_summary(suite: str, metrics: Dict[str, Any]) -> str:
             f"{oa.get('operation_count', 0)} ops, examples: {len(metrics.get('examples_validated', []))}"
         )
     if suite == "postgres-integration":
+        pools = metrics.get("pool_tests")
+        passed = pools.get("passed") if isinstance(pools, dict) else None
+        inventory = f", pool tests passed={len(passed)}" if isinstance(passed, list) else ""
         return (
             f"PG migrate x2, isolated404={metrics.get('public_metrics_isolated_404')}, "
-            f"audit_valid={metrics.get('audit_verify_valid')}"
+            f"audit_valid={metrics.get('audit_verify_valid')}{inventory}"
         )
     if suite.startswith("binary-"):
         size_mb = round(int(metrics.get("cobordum_size_bytes", 0)) / (1024 * 1024), 1)
@@ -65,17 +75,20 @@ def key_metrics_summary(suite: str, metrics: Dict[str, Any]) -> str:
 
 
 def render_markdown(manifest_path: Path, max_bytes: int = 60000) -> str:
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = read_json(manifest_path)
     bundle_root = manifest_path.parent
     verdict = manifest.get("verdict", "FAIL")
     badge = "PASS" if verdict == "PASS" else "FAIL"
     git_sha = str(manifest.get("git_sha", ""))
+    local = manifest.get("mode") == "local"
+    commit_label = "Base commit" if local else "Commit"
 
     lines: List[str] = [
         f"## Cobordum CI/CD Evidence Report — `{badge}`",
         "",
         f"- **Mode**: `{manifest.get('mode')}`",
-        f"- **Commit**: `{git_sha[:12]}` (`{git_sha}`)",
+        f"- **{commit_label}**: `{git_sha[:12]}` (`{git_sha}`)",
+        *([f"- **Local checkout**: `{manifest.get('local_checkout', 'unknown')}`"] if local else []),
         f"- **Ref**: `{manifest.get('git_ref')}`",
         f"- **Workflow Run**: `{manifest.get('workflow_run_id')}`",
         f"- **Generated (UTC)**: `{manifest.get('generated_at_utc')}`",
@@ -89,7 +102,7 @@ def render_markdown(manifest_path: Path, max_bytes: int = 60000) -> str:
 
     binary_rows: List[str] = []
     ghcr_section: List[str] = []
-    failures: List[str] = []
+    failures: List[str] = [f"- {error}" for error in manifest.get("verification_errors", [])]
 
     for entry in manifest.get("suites", []):
         suite_name = str(entry.get("suite", ""))
@@ -98,7 +111,7 @@ def render_markdown(manifest_path: Path, max_bytes: int = 60000) -> str:
         suite_data: Dict[str, Any] = {}
         if safe_path is not None and safe_path.is_file():
             try:
-                loaded = json.loads(safe_path.read_text(encoding="utf-8"))
+                loaded = read_json(safe_path)
                 if isinstance(loaded, dict):
                     suite_data = loaded
             except Exception:

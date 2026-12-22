@@ -8,7 +8,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use cobordum_domain::error::{DomainError, DomainResult, ErrorCode};
 use cobordum_domain::ssrf::SsrfPolicy;
-use cobordum_domain::webhook::{OtelAuthKind, OtelExporter};
+use cobordum_domain::webhook::{
+    OtelAuthKind, OtelExporter, OtelExporterEncoding, validate_header_value,
+};
 use cobordum_ports::observability::{
     EmailPort, MetricsPort, OtelDeliveryPort, WebhookDeliveryPort,
 };
@@ -18,8 +20,11 @@ use prometheus::{
 };
 use regex::Regex;
 use sha2::Sha256;
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::time::Duration;
+
+mod otlp;
 
 pub struct PrometheusMetrics {
     registry: Registry,
@@ -308,17 +313,30 @@ pub fn redact_secrets_for_log(input: &str) -> String {
 
 /// Initializes structured JSON tracing for production K8s or pretty logs locally.
 pub fn init_tracing(json_format: bool, level: &str) {
+    init_tracing_with_writer(json_format, level, std::io::stdout);
+}
+
+/// Keep machine-readable command output separate from diagnostics.
+pub fn init_tracing_with_writer(
+    json_format: bool,
+    level: &str,
+    writer: impl for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(level));
     if json_format {
         let _ = tracing_subscriber::fmt()
             .json()
+            .with_writer(writer)
             .with_env_filter(filter)
             .with_current_span(true)
             .with_span_list(true)
             .try_init();
     } else {
-        let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+        let _ = tracing_subscriber::fmt()
+            .with_writer(writer)
+            .with_env_filter(filter)
+            .try_init();
     }
 }
 
@@ -494,29 +512,67 @@ impl WebhookDeliveryPort for HttpOutboundDeliveryAdapter {
             req = req.header("Webhook-Signature", sig);
         }
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| DomainError::new(ErrorCode::UpstreamUnavailable, e.to_string()))?;
+        let resp = req.send().await.map_err(|e| {
+            DomainError::new(ErrorCode::UpstreamUnavailable, e.without_url().to_string())
+        })?;
         let status = resp.status().as_u16();
         let _ = crate::ssrf_http::read_bounded_response(resp, 64 * 1024).await;
         Ok(status)
     }
+
+    async fn github_repositories(
+        &self,
+        url: &str,
+        token: &str,
+    ) -> DomainResult<(Vec<serde_json::Value>, Option<u64>)> {
+        let parsed = self.ssrf.validate_endpoint_url(url, "github_api")?;
+        let client = self.client_for_url(&parsed, Duration::from_secs(15))?;
+        let response = client
+            .get(parsed)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|_| {
+                DomainError::new(ErrorCode::UpstreamUnavailable, "GitHub API request failed")
+            })?;
+        if !response.status().is_success() {
+            return Err(DomainError::new(
+                ErrorCode::UpstreamUnavailable,
+                format!("GitHub API returned HTTP {}", response.status()),
+            ));
+        }
+        let body = crate::ssrf_http::read_bounded_response(response, 2 * 1024 * 1024)
+            .await
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::UpstreamUnavailable,
+                    "GitHub API response unreadable or oversized",
+                )
+            })?;
+        #[derive(serde::Deserialize)]
+        struct Page {
+            repositories: Vec<serde_json::Value>,
+            total_count: Option<u64>,
+        }
+        serde_json::from_slice::<Page>(&body)
+            .map(|p| (p.repositories, p.total_count))
+            .map_err(|_| {
+                DomainError::new(
+                    ErrorCode::UpstreamUnavailable,
+                    "invalid GitHub repository list",
+                )
+            })
+    }
 }
 
-fn is_forbidden_hop_by_hop_header(name: &str) -> bool {
-    matches!(
-        name.trim().to_ascii_lowercase().as_str(),
-        "host"
-            | "content-length"
-            | "transfer-encoding"
-            | "connection"
-            | "keep-alive"
-            | "proxy-connection"
-            | "te"
-            | "trailer"
-            | "upgrade"
-    )
+fn protected_header(value: &str) -> DomainResult<reqwest::header::HeaderValue> {
+    validate_header_value(value)?;
+    let mut header = reqwest::header::HeaderValue::from_str(value)
+        .map_err(|_| DomainError::validation("invalid OTel header value"))?;
+    header.set_sensitive(true);
+    Ok(header)
 }
 
 #[async_trait]
@@ -527,62 +583,68 @@ impl OtelDeliveryPort for HttpOutboundDeliveryAdapter {
         auth_secret: Option<&str>,
         payload_json: &serde_json::Value,
     ) -> DomainResult<u16> {
+        self.send_otlp_with_headers(exporter, auth_secret, &BTreeMap::new(), payload_json)
+            .await
+    }
+
+    async fn send_otlp_with_headers(
+        &self,
+        exporter: &OtelExporter,
+        auth_secret: Option<&str>,
+        secret_headers: &BTreeMap<String, String>,
+        payload_json: &serde_json::Value,
+    ) -> DomainResult<u16> {
+        exporter.validate()?;
+        if (exporter.auth_kind != OtelAuthKind::None) != auth_secret.is_some()
+            || auth_secret.is_some_and(|s| s.trim().is_empty())
+            || !exporter.secret_headers.keys().eq(secret_headers.keys())
+        {
+            return Err(DomainError::validation("OTel credentials are incomplete"));
+        }
         let parsed = self
             .ssrf
             .validate_endpoint_url(&exporter.endpoint_url, "otel_exporter")?;
         let client = self.client_for_url(&parsed, Duration::from_secs(30))?;
-        let mut req = client
-            .post(parsed.as_str())
-            .timeout(Duration::from_secs(30))
-            .header("Content-Type", "application/json")
-            .json(payload_json);
-
+        let req = client.post(parsed).timeout(Duration::from_secs(30));
+        let mut req = match exporter.encoding {
+            OtelExporterEncoding::Json => req.json(payload_json),
+            OtelExporterEncoding::Protobuf => req
+                .header("Content-Type", "application/x-protobuf")
+                .body(otlp::encode(payload_json)?),
+        };
         for (k, v) in &exporter.headers {
-            if is_forbidden_hop_by_hop_header(k) {
-                return Err(DomainError::validation(format!(
-                    "forbidden hop-by-hop OTLP header '{k}'"
-                )));
-            }
             req = req.header(k, v);
         }
-        if let Some(sec) = auth_secret {
-            match exporter.auth_kind {
-                OtelAuthKind::None => {}
-                OtelAuthKind::BearerToken => {
-                    req = req.header("Authorization", format!("Bearer {sec}"));
-                }
-                OtelAuthKind::ApiKeyHeader => {
-                    let hname = exporter
-                        .auth_options
-                        .as_ref()
-                        .and_then(|o| o.get("header_name"))
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("x-api-key");
-                    if is_forbidden_hop_by_hop_header(hname) {
-                        return Err(DomainError::validation(format!(
-                            "forbidden hop-by-hop OTLP auth header '{hname}'"
-                        )));
-                    }
-                    req = req.header(hname, sec);
-                }
-                OtelAuthKind::Basic => {
-                    let user = exporter
-                        .auth_options
-                        .as_ref()
-                        .and_then(|o| o.get("username"))
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("");
-                    let encoded = B64.encode(format!("{user}:{sec}"));
-                    req = req.header("Authorization", format!("Basic {encoded}"));
-                }
-            }
+        for (k, v) in secret_headers {
+            req = req.header(k, protected_header(v)?);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| DomainError::new(ErrorCode::UpstreamUnavailable, e.to_string()))?;
-        let status = resp.status().as_u16();
-        let _ = crate::ssrf_http::read_bounded_response(resp, 64 * 1024).await;
+        if let Some(secret) = auth_secret {
+            let option = |key: &str| {
+                exporter
+                    .auth_options
+                    .as_ref()
+                    .and_then(|o| o[key].as_str())
+                    .ok_or_else(|| DomainError::validation("missing OTel auth option"))
+            };
+            req = match exporter.auth_kind {
+                OtelAuthKind::None => {
+                    return Err(DomainError::validation("unexpected OTel credential"));
+                }
+                OtelAuthKind::BearerToken => req.header(
+                    "Authorization",
+                    protected_header(&format!("Bearer {secret}"))?,
+                ),
+                OtelAuthKind::ApiKeyHeader => {
+                    req.header(option("header_name")?, protected_header(secret)?)
+                }
+                OtelAuthKind::Basic => req.basic_auth(option("username")?, Some(secret)),
+            };
+        }
+        let response = req.send().await.map_err(|e| {
+            DomainError::new(ErrorCode::UpstreamUnavailable, e.without_url().to_string())
+        })?;
+        let status = response.status().as_u16();
+        let _ = crate::ssrf_http::read_bounded_response(response, 64 * 1024).await;
         Ok(status)
     }
 }

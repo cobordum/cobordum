@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import postgres_pools  # noqa: E402
 from evidence_lib import (  # noqa: E402
     build_suite_envelope,
     detect_git_metadata,
@@ -34,6 +35,8 @@ def main() -> int:
     parser.add_argument("--output", required=True, help="Path to output postgres-integration.json")
     parser.add_argument("--cobordum-bin", required=True, help="Path to compiled cobordum binary")
     parser.add_argument("--database-url", default=os.environ.get("COBORDUM_DATABASE_URL", ""))
+    parser.add_argument("--with-pool-tests", action="store_true",
+                        help="Also test independent connections to a disposable COBORDUM_TEST_POSTGRES_URL")
     parser.add_argument("--git-sha", default=None)
     parser.add_argument("--git-ref", default=None)
     parser.add_argument("--workflow-run-id", default=os.environ.get("GITHUB_RUN_ID", "local"))
@@ -260,6 +263,15 @@ def main() -> int:
                 }
             )
             errors.append("Skipped read-only audit-verify because /api/v1/pqc/public-keys failed")
+
+    if args.with_pool_tests:
+        result, duration, failures = postgres_pools.run()
+        metrics["pool_tests"] = result
+        checks.append({
+            "id": "postgres_pool_tests", "status": "FAIL" if failures else "PASS",
+            "duration_ms": duration, "details": {},
+        })
+        errors.extend(failures)
 
     envelope = build_suite_envelope(
         suite="postgres-integration",

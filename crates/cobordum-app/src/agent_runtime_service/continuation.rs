@@ -1,0 +1,122 @@
+//! A turn can finish publishing its pause before or after a human completes
+//! the last tool. Whichever transition happens second, that transaction
+//! must also publish the one response input a worker can consume.
+
+use super::*;
+use cobordum_ports::storage::ResourceWritePort;
+
+impl AgentRuntimeService {
+    /// A steering submission or promotion can close the final pending
+    /// control. Pin the response to that exact cancellation, even if the
+    /// agent finished publishing its pause after we read the queue.
+    pub(super) async fn stage_canceled_continuation(
+        &self,
+        tx: &mut dyn ResourceWritePort,
+        events: &[AgentEvent],
+    ) -> DomainResult<Option<AgentInputRecord>> {
+        let Some(last) = events.last() else {
+            return Ok(None);
+        };
+        let AgentEventPayload::ToolResult { tool_call_id, .. } = &last.payload else {
+            return Err(DomainError::internal("expected a cancellation result"));
+        };
+        let current = tx
+            .lock(KIND_AGENT, &last.agent_id.encode())
+            .await?
+            .filter(|r| configuration::in_project(r, last.org_id, last.project_id))
+            .ok_or_else(|| DomainError::not_found("agent not found"))?;
+        let live: AgentRecord = configuration::decode(&current)?;
+        if live.turn_counter != last.turn_sequence {
+            return Err(DomainError::new(
+                ErrorCode::StateTransitionConflict,
+                "agent changed turns during cancellation",
+            ));
+        }
+        self.stage_continuation(tx, &live, last.turn_id, Some(*tool_call_id))
+            .await
+    }
+
+    /// The caller holds the agent lock and has staged the new agent and
+    /// tool states. The response is private until those writes also commit.
+    pub(super) async fn stage_continuation(
+        &self,
+        tx: &mut dyn ResourceWritePort,
+        agent: &AgentRecord,
+        turn_id: PublicId,
+        completing_tool: Option<PublicId>,
+    ) -> DomainResult<Option<AgentInputRecord>> {
+        if agent.state != AgentState::Active
+            || agent.activity_state != AgentActivityState::WaitingOnInteraction
+        {
+            return Ok(None);
+        }
+        let calls = tx
+            .continuation_calls(agent.org_id, agent.project_id, agent.id, turn_id)
+            .await?;
+        let turn = turn_id.encode();
+        let model_calls = calls
+            .iter()
+            .filter(|row| row.payload["caller"] != "program");
+        if model_calls
+            .clone()
+            .any(|row| row.state.as_deref() != Some("completed"))
+        {
+            return Ok(None);
+        }
+        let completing_tool = completing_tool.map(|id| id.encode());
+        let mut matching = model_calls.filter(|row| {
+            row.payload["turn_id"] == turn
+                && completing_tool.as_ref().is_none_or(|id| id == &row.id)
+        });
+        let Some(last) = matching.next() else {
+            return Ok(None);
+        };
+        // Older calls lack the issuing position. New controls can never
+        // create a response for a later pause of the same agent.
+        if last
+            .payload
+            .get("issued_turn_sequence")
+            .is_some_and(|seq| *seq != agent.turn_counter)
+        {
+            return Ok(None);
+        }
+        // A direct completion knows exactly who triggered it. If the pause
+        // committed last and different people answered, preserve each form's
+        // attribution without guessing an author from wall clock ordering.
+        let actor_id = if matching
+            .all(|call| call.payload["response_actor_id"] == last.payload["response_actor_id"])
+        {
+            last.payload["response_actor_id"]
+                .as_str()
+                .map(|id| PublicId::parse(IdKind::Actor, id))
+                .transpose()?
+        } else {
+            None
+        };
+        let input = AgentInputRecord {
+            id: PublicId::new(IdKind::AgentInput),
+            org_id: agent.org_id,
+            project_id: agent.project_id,
+            agent_id: agent.id,
+            input_kind: AgentInputKind::InteractionResponse,
+            delivery_mode: AgentInputDeliveryMode::Immediate,
+            state: AgentInputState::Received,
+            content_blocks: Vec::new(),
+            initial_taint: agent.taint_level,
+            actor_id,
+            idempotency_key: None,
+            scheduled_for: None,
+            backlog_order: 0,
+            created_at: self.deps.clock.now(),
+        };
+        // The store checks this key under the same agent lock, including
+        // already consumed inputs. Public content cannot exhaust this slot.
+        let key = cobordum_ports::storage::response_input_key(agent.turn_counter);
+        let row = Self::input_resource(&input, Some(key), false)?;
+        let saved = tx.stage_input(row, usize::MAX, Vec::new(), &mut []).await?;
+        if saved.id != input.id.encode() {
+            return Ok(None);
+        }
+        configuration::decode(&saved).map(Some)
+    }
+}

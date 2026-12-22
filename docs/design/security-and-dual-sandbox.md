@@ -47,13 +47,13 @@ sequenceDiagram
         CB->>AUD: Record contract_broker.grant_minted
         CB-->>ZA: BrokerDecision::Granted(ExecutionGrant)
         ZA->>DB: Persist KIND_EXEC_GRANT ('execution_grant', state='pending')<br/>+ publish WorkerControlSignal::WakeAgent
-        ZB->>DB: Atomic CAS transition_state('execution_grant', id, 'pending' -> 'running')
+        ZB->>DB: Lock pending grant and originating tool, require live matching call<br/>and no prior receipt, then claim grant as running
         ZB->>ZB: verify_grant_in_exec_sandbox(): expiry, contract.digest(),<br/>intent.canonical_hash(), tool/capability, Ed25519+ML-DSA-65 sig
         ZB->>DB: Reload immutable contract.config_id (never mutable current_config_id)<br/>Re-populate local exec_only_secret_redactions
         ZB->>ZB: Execute tool -> redact_exec_secrets() + redact_json_secrets()<br/>Replace with [REDACTED_EXEC_SECRET] & bound to max_result_bytes
         ZB->>ZB: Sign ExecutionResultReceipt (Ed25519+ML-DSA-65)
-        ZB->>DB: Persist KIND_EXEC_RECEIPT ('execution_receipt', receipt + observed_taint)<br/>Transition KIND_EXEC_GRANT 'running' -> 'completed'
-        ZA->>DB: Read KIND_EXEC_RECEIPT
+        ZB->>DB: In one transaction insert execution_receipt (receipt + observed_taint)<br/>and complete the claimed execution_grant
+        ZA->>DB: Require a completed grant and read its execution_receipt
         ZA->>CB: verify_receipt(grant, receipt) (IDs + Ed25519+ML-DSA-65 sig)
         ZA->>ZA: Join observed_taint monotonically into turn taint & feed redacted result to LLM
     end
@@ -65,7 +65,8 @@ Key cryptographic and concurrency invariants (`crates/cobordum-domain/src/sandbo
   - `SandboxContract::digest()` computes `sha3-256:<hex>` over `"cobordum-sandbox-contract-v1:" || canonical_json` binding `contract_id`, tenant/agent/config IDs, `allowed_tools` (including `mcp__<server>__*` wildcards), `allowed_capabilities`, `allowed_machines`, read/write memory stores, `max_result_bytes`, `grant_ttl_seconds`, and `require_human_approval_on_tainted_escalation`.
   - `ExecutionIntent::canonical_hash()` computes `sha3-256:<hex>` over `"cobordum-exec-intent-v1:" || canonical_json` binding intent/tool_call/agent/turn IDs, `tool_name`, `capability`, `arguments`, target machine/memory store, `taint`, and `idempotency_key`.
 - **Grant Bounds & TTL**: `ExecutionGrant` binds `contract_id`, `contract_digest`, `intent_id`, `intent_hash`, `tool_call_id`, `tool_name`, `capability`, `human_approved`, `issued_at`, `expires_at` (TTL clamped `5..=3600` seconds; default `120` seconds), and `signer_key_id`, signed over `"cobordum-exec-grant-v1:" || canonical_json`.
-- **Atomic Claim & Timeout Cancellation**: Zone B claims `KIND_EXEC_GRANT` via atomic SQL CAS `pending -> running` so duplicate execution across multiple `exec-worker` pods is impossible. If Zone A times out (60s) or the turn is canceled while awaiting `KIND_EXEC_RECEIPT`, Zone A atomically transitions `pending -> canceled` so Zone B never executes a stale grant. On verification failure, Zone B transitions `running -> rejected`.
+- **Grant claims and timeouts.** [The handoff implementation](../../crates/cobordum-app/src/agent_runtime_service/execution_grants.rs) inserts a new grant only if its ID is unused. Zone B locks the pending grant and checks that the original tool call is still running with the same scope and arguments. A canceled or mismatched call, an existing receipt or a failed verification prevents execution. Cancellation or a 60-second timeout in Zone A can recall a pending grant. Once Zone B has claimed it, the external effect may already be in progress.
+- **Receipt publication.** Zone B inserts the receipt and changes the exact claimed grant from `running` to `completed` in one SQL transaction. Zone A accepts a receipt only for a completed grant. A crash between an external effect and this transaction can leave a running grant with an unknown outcome. Workers never automatically claim it again. The [state transition model](../../review/formal/execution_grants.smt2) checks single claims and atomic publication assuming the database operations are atomic. It makes no guarantee about external tool delivery.
 - **Recursive Secret Redaction**: Before sealing `ExecutionResultReceipt` (signed over `"cobordum-exec-receipt-v1:" || canonical_json`), Zone B re-collects `exec_only_secret_redactions` locally from its KEK ring and replaces every occurrence (length `>= 4`) with `[REDACTED_EXEC_SECRET]` across both `output_text` (`redact_exec_secrets`) and recursively across every string leaf in `structured_data` (`redact_json_secrets`), then UTF-8-safely truncates to `contract.max_result_bytes`.
 - **Monotonic Taint Lattice & Escalation Gating**:
   - `TaintLevel` forms a 3-point join-semilattice: `Trusted < Internal < Untrusted` with pure `join_taint(a, b)` where `Untrusted` is strictly absorbing (never downgraded across tool results, `spawn_agent`, or `send_agent_message`).

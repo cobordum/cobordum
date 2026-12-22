@@ -5,8 +5,8 @@ from __future__ import annotations
 
 import argparse
 import gzip
-import json
 import os
+import re
 import shutil
 import stat
 import sys
@@ -16,7 +16,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from evidence_lib import detect_git_metadata, repo_root, sha256_file, utc_now_iso, write_json  # noqa: E402
+from evidence_lib import (  # noqa: E402
+    container_spdx_sha256, detect_git_metadata, read_json, repo_root, sha256_file, utc_now_iso, write_json,
+)
 
 # Mapping from Rust target triple to (os, arch, uname_arch, libc, installer_daemon_name)
 TARGET_META: Dict[str, Tuple[str, str, str, str, Optional[str]]] = {
@@ -65,8 +67,20 @@ def write_reproducible_zip(archive_path: Path, entries: List[Tuple[Path, str, in
             zf.writestr(zinfo, src.read_bytes())
 
 
+def archive_name(target: str, version: str) -> str:
+    if target not in TARGET_META or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", version):
+        raise ValueError(f"Unknown target or invalid release version: {target!r}, {version!r}")
+    extension = "zip" if "windows" in target else "tar.gz"
+    return f"cobordum-{version}-{target}.{extension}"
+
+
 def cmd_package(args: argparse.Namespace) -> int:
     root = repo_root()
+    try:
+        arc_name = archive_name(args.target, args.version)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -89,22 +103,19 @@ def cmd_package(args: argparse.Namespace) -> int:
     if license_file.is_file():
         entries.append((license_file, "LICENSE", 0o644))
 
+    arc_path = out_dir / arc_name
     if "windows" in target:
-        arc_name = f"cobordum-{args.version}-{target}.zip"
-        arc_path = out_dir / arc_name
         write_reproducible_zip(arc_path, entries)
     else:
-        arc_name = f"cobordum-{args.version}-{target}.tar.gz"
-        arc_path = out_dir / arc_name
         write_reproducible_tar_gz(arc_path, entries, mtime)
 
     arc_sha = sha256_file(arc_path)
     (out_dir / f"{arc_name}.sha256").write_text(f"{arc_sha}  {arc_name}\n", encoding="utf-8")
 
     # Emit installer-compatible raw daemon binary + .sha256 sidecar for /install/cobordum-daemon.sh
-    meta = TARGET_META.get(target)
+    meta = TARGET_META[target]
     raw_daemon_meta: Optional[Dict[str, Any]] = None
-    if meta and meta[4]:
+    if meta[4]:
         raw_name = meta[4]
         raw_dst = out_dir / raw_name
         shutil.copy2(daemon_bin, raw_dst)
@@ -127,10 +138,10 @@ def cmd_package(args: argparse.Namespace) -> int:
 
     target_meta = {
         "target": target,
-        "os": meta[0] if meta else "unknown",
-        "arch": meta[1] if meta else "unknown",
-        "uname_arch": meta[2] if meta else "unknown",
-        "libc": meta[3] if meta else "unknown",
+        "os": meta[0],
+        "arch": meta[1],
+        "uname_arch": meta[2],
+        "libc": meta[3],
         "archive": {
             "filename": arc_name,
             "sha256": arc_sha,
@@ -155,7 +166,28 @@ def cmd_package(args: argparse.Namespace) -> int:
     return 0
 
 
+def verify_asset(assets_dir: Path, expected_name: str, record: Dict[str, Any]) -> None:
+    """Check both the artifact and the exact checksum line consumed by installers."""
+    if record["filename"] != expected_name:
+        raise ValueError(f"Expected {expected_name}, got {record['filename']!r}")
+    path = assets_dir / expected_name
+    digest = sha256_file(path)
+    if digest != record["sha256"] or path.stat().st_size != record["size_bytes"]:
+        raise ValueError(f"Digest or size mismatch for {expected_name}")
+    checksum = assets_dir / f"{expected_name}.sha256"
+    if checksum.read_text(encoding="utf-8") != f"{digest}  {expected_name}\n":
+        raise ValueError(f"Checksum file mismatch for {expected_name}")
+
+
 def cmd_manifest(args: argparse.Namespace) -> int:
+    try:
+        return assemble_manifest(args)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        print(f"ERROR: Invalid release assets: {exc}", file=sys.stderr)
+        return 1
+
+
+def assemble_manifest(args: argparse.Namespace) -> int:
     root = repo_root()
     git_sha, _ = detect_git_metadata(root, args.git_sha, None)
     assets_dir = Path(args.assets_dir).resolve()
@@ -163,11 +195,9 @@ def cmd_manifest(args: argparse.Namespace) -> int:
     expected_targets = [t.strip() for t in (args.expected_targets or "").split(",") if t.strip()]
     evidence_dir = Path(args.evidence_dir).resolve() if args.evidence_dir else None
 
-    # Fail closed if unexpected subdirectories landed inside assets_dir (e.g., nested artifact upload)
-    subdirs = [p.name for p in sorted(assets_dir.iterdir()) if p.is_dir()]
-    if subdirs:
-        print(f"ERROR: Unexpected subdirectories inside release assets dir: {subdirs}", file=sys.stderr)
-        return 1
+    for path in assets_dir.iterdir():
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"Expected regular release file: {path.name}")
 
     targets_map: Dict[str, Any] = {}
     tracked_release_files: set[str] = set()
@@ -177,36 +207,31 @@ def cmd_manifest(args: argparse.Namespace) -> int:
         return 1
 
     for meta_file in meta_files:
-        info = json.loads(meta_file.read_text(encoding="utf-8"))
+        info = read_json(meta_file)
         t = str(info["target"])
+        if meta_file.name != f"target-meta-{t}.json" or t in targets_map:
+            raise ValueError(f"Unexpected or duplicate target metadata: {meta_file.name}")
+        expected_archive = archive_name(t, args.version)
+        meta_row = TARGET_META[t]
+        if tuple(info[k] for k in ("os", "arch", "uname_arch", "libc")) != meta_row[:4]:
+            raise ValueError(f"Platform mismatch for {t}")
         arc = dict(info["archive"])
-        arc_file = assets_dir / arc["filename"]
-        if not arc_file.is_file():
-            print(f"ERROR: Missing release archive for {t}: {arc['filename']}", file=sys.stderr)
-            return 1
-        actual_arc_sha = sha256_file(arc_file)
-        if actual_arc_sha != arc["sha256"]:
-            print(f"ERROR: Archive SHA-256 mismatch for {t}: disk={actual_arc_sha} meta={arc['sha256']}", file=sys.stderr)
-            return 1
+        verify_asset(assets_dir, expected_archive, arc)
         arc["url"] = f"{base_url}/{arc['filename']}"
         tracked_release_files.add(arc["filename"])
 
         bins = dict(info["binaries"])
+        ext = ".exe" if "windows" in t else ""
         daemon_bin = dict(bins["cobordum-daemon"])
-        meta_row = TARGET_META.get(t)
-        expected_raw_daemon = meta_row[4] if meta_row else None
+        expected_raw_daemon = meta_row[4]
+        if (
+            set(bins) != {"cobordum", "cobordum-daemon"}
+            or bins["cobordum"]["filename"] != f"cobordum{ext}"
+            or daemon_bin["filename"] != (expected_raw_daemon or f"cobordum-daemon{ext}")
+        ):
+            raise ValueError(f"Unexpected binary names for {t}")
         if expected_raw_daemon:
-            raw_path = assets_dir / expected_raw_daemon
-            if not raw_path.is_file():
-                print(f"ERROR: Missing raw daemon installer binary for {t}: {expected_raw_daemon}", file=sys.stderr)
-                return 1
-            actual_raw_sha = sha256_file(raw_path)
-            if actual_raw_sha != daemon_bin["sha256"]:
-                print(
-                    f"ERROR: Raw daemon SHA-256 mismatch for {t}: disk={actual_raw_sha} meta={daemon_bin['sha256']}",
-                    file=sys.stderr,
-                )
-                return 1
+            verify_asset(assets_dir, expected_raw_daemon, daemon_bin)
             daemon_bin["url"] = f"{base_url}/{expected_raw_daemon}"
             tracked_release_files.add(expected_raw_daemon)
         bins["cobordum-daemon"] = daemon_bin
@@ -217,21 +242,17 @@ def cmd_manifest(args: argparse.Namespace) -> int:
             if not ev_path.is_file():
                 print(f"ERROR: Missing verified binary evidence for {t}: {ev_path}", file=sys.stderr)
                 return 1
-            ev_data = json.loads(ev_path.read_text(encoding="utf-8"))
+            ev_data = read_json(ev_path)
             ev_metrics = ev_data.get("metrics", {}) or {}
-            if ev_metrics.get("archive_sha256") != actual_arc_sha:
-                print(
-                    f"ERROR: Release archive SHA-256 for {t} does not match verified smoke evidence "
-                    f"(disk={actual_arc_sha} evidence={ev_metrics.get('archive_sha256')})",
-                    file=sys.stderr,
-                )
-                return 1
-            if ev_metrics.get("daemon_sha256") != daemon_bin["sha256"]:
-                print(
-                    f"ERROR: Daemon SHA-256 for {t} does not match verified smoke evidence",
-                    file=sys.stderr,
-                )
-                return 1
+            if (
+                ev_data.get("suite") != f"binary-{t}" or ev_data.get("status") != "PASS"
+                or ev_data.get("git_sha") != git_sha or ev_metrics.get("target") != t
+            ):
+                raise ValueError(f"Stale or unsuccessful smoke evidence for {t}")
+            for name, record in (("archive", arc), ("cobordum", bins["cobordum"]), ("daemon", daemon_bin)):
+                for field in ("sha256", "size_bytes"):
+                    if ev_metrics.get(f"{name}_{field}") != record[field]:
+                        raise ValueError(f"{name} {field} for {t} disagrees with smoke evidence")
 
         targets_map[t] = {
             "os": info["os"],
@@ -243,10 +264,15 @@ def cmd_manifest(args: argparse.Namespace) -> int:
         }
 
     if expected_targets:
-        missing_targets = [t for t in expected_targets if t not in targets_map]
-        if missing_targets:
-            print(f"ERROR: Missing required release targets: {missing_targets}", file=sys.stderr)
-            return 1
+        if set(expected_targets) != set(targets_map):
+            raise ValueError(f"Release target mismatch: {sorted(set(expected_targets) ^ set(targets_map))}")
+
+    # Validate the complete inventory before writing any output or removing helper files.
+    allowed_files = tracked_release_files | {f"{name}.sha256" for name in tracked_release_files}
+    allowed_files |= ALLOWED_EXTRA_RELEASE_FILES | {"SHA256SUMS.txt"} | {p.name for p in meta_files}
+    for item in assets_dir.iterdir():
+        if item.name not in allowed_files:
+            raise ValueError(f"Unexpected stray file in release assets dir: {item.name}")
 
     manifest: Dict[str, Any] = {
         "schema_version": 1,
@@ -262,25 +288,32 @@ def cmd_manifest(args: argparse.Namespace) -> int:
         },
         "targets": targets_map,
     }
+    sbom = assets_dir / "cobordum-container-spdx.sbom.json"
+    if evidence_dir is not None and (args.container_image or args.container_digest or sbom.exists()):
+        suite = read_json(evidence_dir / "container.json")
+        if suite["suite"] != "container" or suite["status"] != "PASS" or suite["git_sha"] != git_sha:
+            raise ValueError("Stale or unsuccessful container evidence")
+        metrics = suite["metrics"]
+        if metrics["image"] != f"{args.container_image}@{args.container_digest}":
+            raise ValueError("Container image disagrees with published evidence")
+        sbom_sha = container_spdx_sha256(sbom, metrics)
+        if sbom_sha != metrics["spdx_sha256"]:
+            raise ValueError("Released container SPDX disagrees with published evidence")
+        manifest["container"]["spdx_sha256"] = sbom_sha
+        manifest["container"]["spdx_subject_digest"] = metrics["spdx_subject_digest"]
     manifest_path = assets_dir / "release-manifest.json"
     write_json(manifest_path, manifest)
 
-    # Remove helper target-meta-*.json files before generating final SHA256SUMS.txt
-    for meta_file in meta_files:
-        meta_file.unlink()
-
-    allowed_files = tracked_release_files | ALLOWED_EXTRA_RELEASE_FILES
     checksum_lines: List[str] = []
     for item in sorted(assets_dir.iterdir(), key=lambda p: p.name):
-        if not item.is_file() or item.name == "SHA256SUMS.txt" or item.name.endswith(".sha256"):
+        if item.name == "SHA256SUMS.txt" or item in meta_files:
             continue
-        if item.name not in allowed_files:
-            print(f"ERROR: Unexpected stray file in release assets dir: {item.name}", file=sys.stderr)
-            return 1
         checksum_lines.append(f"{sha256_file(item)}  {item.name}")
 
     sums_path = assets_dir / "SHA256SUMS.txt"
     sums_path.write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
+    for meta_file in meta_files:
+        meta_file.unlink()
     print(
         f"[package_release] wrote release-manifest.json ({len(targets_map)} targets) "
         f"and SHA256SUMS.txt ({len(checksum_lines)} entries)"

@@ -1,0 +1,949 @@
+use super::*;
+use chrono::{DateTime, Utc};
+use cobordum_domain::audit::{AuditCategory, AuditCheckpoint, AuditOutcome};
+use cobordum_domain::rbac::AuthContext;
+use cobordum_domain::sandbox_contract::TaintLevel;
+use serde_json::{Value, json};
+use std::time::Duration;
+
+#[tokio::test]
+async fn maintenance_reports_the_whole_backlog_beyond_one_worker_page() {
+    let (_, app) = spawn_server(true).await;
+    let now = app.deps.clock.now();
+    let org = PublicId::new(IdKind::Organization);
+    let project = PublicId::new(IdKind::Project);
+    let mut tx = app.deps.resources.begin_resource_write().await.unwrap();
+    // The 401 old terminal rows share a timestamp across three pages.
+    let old = now - chrono::Duration::days(8);
+    for i in 0..1403 {
+        let (state, updated_at) = match i {
+            0..=1000 => ("received", now),
+            1001 => ("resolved", now),
+            _ => (["resolved", "consumed", "canceled"][(i - 1002) % 3], old),
+        };
+        tx.insert(&StoredResource {
+            id: PublicId::new(IdKind::AgentInput).encode(),
+            org_id: Some(org.encode()),
+            project_id: Some(project.encode()),
+            parent_id: Some(PublicId::new(IdKind::Agent).encode()),
+            kind: "agent_input".to_owned(),
+            name: None,
+            state: Some(state.to_owned()),
+            payload: json!({"state":state}),
+            created_at: old,
+            updated_at,
+            deleted_at: None,
+        })
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let report = app.platform.run_maintenance_cycle().await.unwrap();
+    assert_eq!(report["pending_agent_backlog"], 1001);
+    assert_eq!(report["jobs"]["sample_agent_backlog"], 1001);
+    assert_eq!(report["jobs"]["cleanup_completed_inbox"], 268);
+    assert_eq!(report["jobs"]["cleanup_deleted_inbox"], 133);
+    assert_eq!(
+        app.deps
+            .resources
+            .count_live("agent_input", Some("resolved"))
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+struct Fixture {
+    app: Application,
+    ctx: AuthContext,
+    org: PublicId,
+    project: PublicId,
+    root: PublicId,
+    url: String,
+    pat: String,
+    client: reqwest::Client,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        Self::at(spawn_server(true).await).await
+    }
+
+    async fn at((addr, app): (std::net::SocketAddr, Application)) -> Self {
+        let (user, pat, org, project, _) =
+            setup_user_org_project(&app, &format!("{}@example.org", Uuid::new_v4())).await;
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}/api/v1/orgs/{org}");
+        let resp: Value = client
+            .post(format!("{base}/assistant-agents"))
+            .bearer_auth(&pat)
+            .json(&json!({"project_id": project, "name": "Queue fixture"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let agent = resp["agent"]["id"].as_str().unwrap();
+        let ctx = app
+            .auth_org
+            .build_auth_context(PrincipalKind::User, user, true)
+            .await
+            .unwrap();
+        Self {
+            url: format!("{base}/projects/{project}/agents/{agent}/inputs"),
+            org: PublicId::parse(IdKind::Organization, &org).unwrap(),
+            project: PublicId::parse(IdKind::Project, &project).unwrap(),
+            root: PublicId::parse(IdKind::Agent, agent).unwrap(),
+            app,
+            ctx,
+            client,
+            pat,
+        }
+    }
+
+    async fn hold_turn(&self) {
+        self.app
+            .deps
+            .events
+            .try_acquire_runtime_lock(self.root, "fixture", 90)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    async fn create(&self, key: &str, schedule: Option<DateTime<Utc>>, status: u16) -> Value {
+        let response = self
+            .client
+            .post(&self.url)
+            .bearer_auth(&self.pat)
+            .header("Idempotency-Key", key)
+            .json(&json!({"message":key, "scheduled_for":schedule}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        response.json::<Value>().await.unwrap()["agent_input"].take()
+    }
+
+    async fn edit(&self, id: &str, action: &str, body: Value) -> u16 {
+        self.client
+            .post(format!("{}/{id}/{action}", self.url))
+            .bearer_auth(&self.pat)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    }
+
+    async fn backlog(&self) -> Vec<String> {
+        let response: Value = self
+            .client
+            .get(format!("{}/backlog", self.url))
+            .bearer_auth(&self.pat)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        response["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["input_idempotency_key"].as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn api_waiting_order_and_replays_survive_mode_edits() {
+    let f = Fixture::new().await;
+    f.hold_turn().await;
+    let a = f.create("a", None, 201).await;
+    let b = f.create("b", None, 201).await;
+    let c = f.create("c", None, 201).await;
+    let aid = a["id"].as_str().unwrap();
+    let bid = b["id"].as_str().unwrap();
+    let cid = c["id"].as_str().unwrap();
+
+    assert_eq!(
+        f.edit(
+            aid,
+            "move",
+            json!({"position":"after","anchor_input_id":bid})
+        )
+        .await,
+        200
+    );
+    assert_eq!(f.backlog().await, ["b", "a", "c"]);
+    assert_eq!(
+        f.edit(
+            cid,
+            "move",
+            json!({"position":"before","anchor_input_id":aid})
+        )
+        .await,
+        200
+    );
+    assert_eq!(f.backlog().await, ["b", "c", "a"]);
+    assert_eq!(
+        f.edit(
+            cid,
+            "move",
+            json!({"position":"front","after_input_id":bid})
+        )
+        .await,
+        400
+    );
+    assert_eq!(f.edit(cid, "move", json!({"position":"after"})).await, 400);
+    assert_eq!(
+        f.edit(cid, "move", json!({"before_input_id":cid})).await,
+        400
+    );
+    assert_eq!(f.create("c", None, 200).await["id"], cid);
+
+    assert_eq!(
+        f.edit(
+            cid,
+            "promote_to_steering",
+            json!({"cancel_open_interactions":true})
+        )
+        .await,
+        200
+    );
+    assert_eq!(f.backlog().await, ["c", "b", "a"]);
+    let original = f.create("c", None, 200).await;
+    assert_eq!(original["id"], cid);
+    assert_eq!(original["delivery_mode"], "steering");
+    assert_eq!(
+        f.edit(cid, "move", json!({"after_input_id":aid})).await,
+        404
+    );
+    assert_eq!(f.edit(cid, "demote_to_queued", json!({})).await, 200);
+    assert_eq!(f.backlog().await, ["b", "a", "c"]);
+    assert_eq!(f.create("c", None, 200).await["delivery_mode"], "queued");
+}
+
+#[tokio::test]
+async fn api_schedules_follow_received_inputs_and_cancel_loses_to_claim() {
+    let f = Fixture::new().await;
+    f.hold_turn().await;
+    let now = f.app.deps.clock.now();
+    let later = now + chrono::Duration::days(2);
+    let sooner = now + chrono::Duration::days(1);
+    let scheduled = f.create("later", Some(later), 201).await;
+    let id = scheduled["id"].as_str().unwrap();
+    assert_eq!(f.create("later", Some(later), 200).await["id"], id);
+    f.create("sooner", Some(sooner), 201).await;
+    let queued = f.create("now", None, 201).await;
+    let ready_id = queued["id"].as_str().unwrap();
+    assert_eq!(f.backlog().await, ["now", "sooner", "later"]);
+    assert_eq!(f.edit(id, "move", json!({"position":"front"})).await, 409);
+    assert_eq!(f.edit(id, "cancel", json!({})).await, 200);
+    assert_eq!(f.edit(id, "cancel", json!({})).await, 409);
+    assert_eq!(
+        f.create("later", Some(later), 200).await["state"],
+        "canceled"
+    );
+
+    f.app
+        .deps
+        .resources
+        .claim_input(ready_id, &f.root.encode(), now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(f.edit(ready_id, "cancel", json!({})).await, 409);
+    assert_eq!(
+        f.edit(ready_id, "promote_to_steering", json!({})).await,
+        409
+    );
+    assert_eq!(f.create("now", None, 200).await["state"], "resolved");
+    assert_eq!(f.backlog().await, ["sooner"]);
+}
+
+async fn record_audit(app: &Application) {
+    app.audit
+        .record(
+            None,
+            None,
+            None,
+            AuditCategory::ContractBroker,
+            "test.audit",
+            None,
+            AuditOutcome::Succeeded,
+            None,
+            json!({}),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn maintenance_reuses_verified_tip_and_visits_due_rows_beyond_first_page() {
+    let (_, app) = spawn_server(true).await;
+    record_audit(&app).await;
+    let (a, b) = tokio::join!(
+        app.audit.verify_and_checkpoint(true),
+        app.audit.verify_and_checkpoint(true)
+    );
+    let checkpoint = a.unwrap().1.unwrap();
+    assert_eq!(b.unwrap().1.unwrap(), checkpoint);
+    app.platform.run_maintenance_cycle().await.unwrap();
+
+    let now = app.deps.clock.now();
+    let mut due_id = String::new();
+    for i in 0..=200 {
+        let due = i == 200;
+        let created_at = now - chrono::Duration::minutes(if due { 1 } else { 2 });
+        let input = AgentInputRecord {
+            id: PublicId::new(IdKind::AgentInput),
+            org_id: PublicId::new(IdKind::Organization),
+            project_id: PublicId::new(IdKind::Project),
+            agent_id: PublicId::new(IdKind::Agent),
+            state: AgentInputState::Scheduled,
+            content_blocks: vec![],
+            input_kind: AgentInputKind::Content,
+            delivery_mode: AgentInputDeliveryMode::Queued,
+            initial_taint: TaintLevel::Trusted,
+            actor_id: None,
+            idempotency_key: None,
+            scheduled_for: Some(if due {
+                now
+            } else {
+                now + chrono::Duration::days(1)
+            }),
+            backlog_order: 1,
+            created_at,
+        };
+        if due {
+            due_id = input.id.encode();
+        }
+        app.deps
+            .resources
+            .upsert(StoredResource {
+                id: input.id.encode(),
+                org_id: Some(input.org_id.encode()),
+                project_id: Some(input.project_id.encode()),
+                parent_id: Some(input.agent_id.encode()),
+                kind: KIND_AGENT_INPUT.to_owned(),
+                name: None,
+                state: Some("scheduled".to_owned()),
+                payload: serde_json::to_value(&input).unwrap(),
+                created_at,
+                updated_at: created_at,
+                deleted_at: None,
+            })
+            .await
+            .unwrap();
+    }
+    app.platform.run_maintenance_cycle().await.unwrap();
+    let orphan = app
+        .deps
+        .resources
+        .get(KIND_AGENT_INPUT, &due_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(orphan.state.as_deref(), Some("canceled"));
+    assert_eq!(orphan.payload["state"], "canceled");
+    assert_eq!(
+        app.deps
+            .audit_log
+            .latest_checkpoint()
+            .await
+            .unwrap()
+            .unwrap(),
+        checkpoint
+    );
+}
+
+#[tokio::test]
+async fn unchanged_audit_tip_still_checks_the_stored_signature() {
+    let (_, app) = spawn_server(true).await;
+    record_audit(&app).await;
+    let verified = app.audit.verify_and_checkpoint(false).await.unwrap().0;
+    app.deps
+        .audit_log
+        .save_checkpoint(AuditCheckpoint {
+            sequence: verified.tip_sequence,
+            tip_hash: verified.tip_hash,
+            signed_at: app.deps.clock.now(),
+            signer_key_id: "fixture".into(),
+            hybrid_signature_b64: "invalid".into(),
+        })
+        .await
+        .unwrap();
+    let (check, _) = app.audit.verify_and_checkpoint(true).await.unwrap();
+    assert!(!check.valid);
+    assert!(
+        check
+            .failure_reason
+            .unwrap()
+            .contains("signature verification failed")
+    );
+}
+
+fn stream_event(
+    app: &Application,
+    oid: PublicId,
+    pid: PublicId,
+    root: PublicId,
+    aid: PublicId,
+    sequence: i64,
+) -> AgentEvent {
+    AgentEvent {
+        id: PublicId::new(IdKind::AgentEvent),
+        org_id: oid,
+        project_id: pid,
+        agent_id: aid,
+        agent_profile_id: None,
+        parent_agent_id: (aid != root).then_some(root),
+        root_agent_id: root,
+        turn_id: PublicId::new(IdKind::AgentTurn),
+        turn_sequence: 1,
+        is_opening_event: true,
+        sequence,
+        event_kind: AgentEventKind::AgentInput,
+        created_at: app.deps.clock.now(),
+        payload: AgentEventPayload::AgentInput {
+            agent_input_id: PublicId::new(IdKind::AgentInput),
+            input_kind: AgentInputKind::Content,
+            actor_id: None,
+            input_idempotency_key: None,
+            control_type: None,
+            interaction_id: None,
+            agent_config_id: None,
+            content_blocks: vec![ContentBlock::Text {
+                text: "stream test".into(),
+                metadata: None,
+            }],
+        },
+    }
+}
+async fn root_channel(
+    app: &Application,
+    ctx: &AuthContext,
+    oid: PublicId,
+    pid: PublicId,
+    aid: PublicId,
+    header: Option<&str>,
+) -> axum::body::BodyDataStream {
+    use axum::extract::{Path as AxumPath, Query, State};
+    use cobordum_http::{
+        auth_extract::AuthPrincipal,
+        sse::{StreamEventsQuery, stream_agent_events},
+    };
+    let mut headers = axum::http::HeaderMap::new();
+    if let Some(h) = header {
+        headers.insert("last-event-id", h.parse().unwrap());
+    }
+    stream_agent_events(
+        State(app.clone()),
+        AuthPrincipal(ctx.clone()),
+        AxumPath((oid.encode(), pid.encode(), aid.encode())),
+        headers,
+        Query(StreamEventsQuery {
+            after_sequence: Some(0),
+            stream_deltas: None,
+        }),
+        None,
+    )
+    .await
+    .unwrap()
+    .into_body()
+    .into_data_stream()
+}
+async fn read_frame(stream: &mut axum::body::BodyDataStream) -> String {
+    let bytes = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+async fn read_durable(stream: &mut axum::body::BodyDataStream) -> (i64, PublicId, i64) {
+    let text = read_frame(stream).await;
+    let id = text
+        .lines()
+        .find_map(|line| line.strip_prefix("id:"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let event: AgentEvent = serde_json::from_str(
+        text.lines()
+            .find_map(|line| line.strip_prefix("data:"))
+            .unwrap()
+            .trim(),
+    )
+    .unwrap();
+    (id, event.agent_id, event.sequence)
+}
+
+#[tokio::test]
+async fn root_reconnect_uses_tree_order_even_with_a_stale_query_cursor() {
+    let f = Fixture::new().await;
+    let child = PublicId::new(IdKind::Agent);
+    let mut stream = root_channel(&f.app, &f.ctx, f.org, f.project, f.root, None).await;
+    for (pos, owner, seq) in [(1, f.root, 1), (2, child, 1), (3, child, 2), (4, child, 3)] {
+        let event = stream_event(&f.app, f.org, f.project, f.root, owner, seq);
+        f.app.deps.events.append_event(&event).await.unwrap();
+        f.app
+            .deps
+            .event_bus
+            .publish_agent_stream(f.root, SseStreamEvent::AgentEvent(event))
+            .await
+            .unwrap();
+        assert_eq!(read_durable(&mut stream).await, (pos, owner, seq));
+    }
+    drop(stream);
+    for (owner, seq) in [(f.root, 2), (f.root, 3), (child, 4), (f.root, 4)] {
+        let event = stream_event(&f.app, f.org, f.project, f.root, owner, seq);
+        f.app.deps.events.append_event(&event).await.unwrap();
+    }
+    let mut resumed = root_channel(&f.app, &f.ctx, f.org, f.project, f.root, Some("4")).await;
+    for expected in [
+        (5, f.root, 2),
+        (6, f.root, 3),
+        (7, child, 4),
+        (8, f.root, 4),
+    ] {
+        assert_eq!(read_durable(&mut resumed).await, expected);
+    }
+}
+
+#[tokio::test]
+async fn lagged_stream_recovers_multiple_pages_before_the_closing_error() {
+    let f = Fixture::new().await;
+    let mut stream = root_channel(&f.app, &f.ctx, f.org, f.project, f.root, None).await;
+    for sequence in 1..=513 {
+        let event = stream_event(&f.app, f.org, f.project, f.root, f.root, sequence);
+        f.app.deps.events.append_event(&event).await.unwrap();
+        f.app
+            .deps
+            .event_bus
+            .publish_agent_stream(f.root, SseStreamEvent::AgentEvent(event))
+            .await
+            .unwrap();
+    }
+    f.app
+        .deps
+        .event_bus
+        .publish_agent_stream(
+            f.root,
+            SseStreamEvent::Error {
+                code: "service_unavailable".into(),
+                error: "fixture".into(),
+            },
+        )
+        .await
+        .unwrap();
+    for expected in 1..=513 {
+        assert_eq!(
+            read_durable(&mut stream).await,
+            (expected, f.root, expected)
+        );
+    }
+    let error = read_frame(&mut stream).await;
+    assert!(error.contains("service_unavailable") && !error.contains("id:"));
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn maintenance_reports_observations_and_retries_provider_cleanup() {
+    use cobordum_app::auth_org_service::KIND_DAEMON_TOKEN;
+    use cobordum_app::platform_service::KIND_MACHINE_POOL;
+    use cobordum_domain::machine::{
+        Machine, MachineKind, MachinePool, MachineStatus, SandboxProviderKind,
+    };
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let (_, app) = spawn_server(true).await;
+    let provider = MockServer::start().await;
+    let org = PublicId::new(IdKind::Organization);
+    let pool_id = PublicId::new(IdKind::MachinePool);
+    let machine_id = PublicId::new(IdKind::Machine);
+    let token_id = PublicId::new(IdKind::MachineDaemonToken);
+    let old = app.deps.clock.now() - chrono::Duration::days(2);
+    let pool = MachinePool {
+        id: pool_id,
+        org_id: org,
+        name: "fixture".into(),
+        provider: SandboxProviderKind::E2b,
+        provider_config: json!({"api_base_url":provider.uri()}),
+        provider_auth_secret_id: None,
+        settings: Default::default(),
+        created_at: old,
+        updated_at: old,
+    };
+    let machine = Machine {
+        id: machine_id,
+        org_id: org,
+        name: "fixture".into(),
+        kind: MachineKind::Pool,
+        defaults: Default::default(),
+        lifecycle: Default::default(),
+        allocation: None,
+        last_observed_at: None,
+        owner_agent_id: None,
+        machine_pool_id: Some(pool_id),
+        status: MachineStatus::Offline,
+        provider_resource_id: Some("test-runtime".into()),
+        sandbox_url: None,
+        observed_platform: None,
+        created_at: old,
+        updated_at: old,
+    };
+    let resources = &app.deps.resources;
+    for (kind, id, parent, state, payload) in [
+        (KIND_MACHINE_POOL, pool_id, org, "active", json!(pool)),
+        (KIND_MACHINE, machine_id, pool_id, "offline", json!(machine)),
+        (KIND_DAEMON_TOKEN, token_id, machine_id, "active", json!({})),
+    ] {
+        resources
+            .upsert(StoredResource {
+                kind: kind.to_owned(),
+                id: id.encode(),
+                parent_id: Some(parent.encode()),
+                org_id: Some(org.encode()),
+                project_id: None,
+                name: None,
+                state: Some(state.to_owned()),
+                payload,
+                created_at: old,
+                updated_at: old,
+                deleted_at: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let deletion = |status| {
+        Mock::given(method("DELETE"))
+            .and(path("/sandboxes/test-runtime"))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(1)
+    };
+    deletion(503).mount(&provider).await;
+    let report = app.platform.run_maintenance_cycle().await.unwrap();
+    provider.verify().await;
+    assert_eq!(report["jobs_registered"], 30);
+    assert_eq!(report["jobs_executed"], 24);
+    assert_eq!(
+        report["jobs_observed_only"],
+        json!([
+            "update_assistants",
+            "discover_provider_runtimes",
+            "merge_hourly_model_costs",
+            "reconcile_github_checks",
+            "provision_default_model_provider",
+            "refresh_model_prices",
+        ])
+    );
+    assert_eq!(report["jobs"]["delete_idle_pool_machines"], 0);
+    let retry = resources
+        .get(KIND_MACHINE, &machine_id.encode())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.state.as_deref(), Some("deleting"));
+    assert_eq!(retry.payload["provider_resource_id"], "test-runtime");
+    assert!(
+        resources
+            .get(KIND_DAEMON_TOKEN, &token_id.encode())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // A prior delete may have succeeded despite a lost acknowledgement.
+    provider.reset().await;
+    deletion(404).mount(&provider).await;
+    let report = app.platform.run_maintenance_cycle().await.unwrap();
+    provider.verify().await;
+    assert_eq!(report["jobs"]["cleanup_pool_machines"], 1);
+    assert!(
+        resources
+            .get(KIND_MACHINE, &machine_id.encode())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        resources
+            .get(KIND_DAEMON_TOKEN, &token_id.encode())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn cron_retries_the_same_occurrence_after_the_backlog_drains() {
+    use cobordum_app::platform_service::KIND_CRON_TRIGGER;
+    use cobordum_domain::cron::{CronTriggerTarget, cron_idempotency_key};
+    use cobordum_domain::execution::MAX_PENDING_AGENT_CONTENT_INPUTS;
+
+    let f = Fixture::new().await;
+    f.hold_turn().await;
+    let resources = &f.app.deps.resources;
+    let mut trigger = f
+        .app
+        .platform
+        .create_cron_trigger(
+            &f.ctx,
+            f.org,
+            f.project,
+            "fixture",
+            "* * * * *",
+            "UTC",
+            "scheduled message",
+            CronTriggerTarget::Agent {
+                agent_id: f.root,
+                delivery_mode: "queued".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let now = f.app.deps.clock.now();
+    let due = now - chrono::Duration::minutes(1);
+    trigger.next_fire_at = Some(due);
+    let id = trigger.id.encode();
+    let mut row = resources
+        .get(KIND_CRON_TRIGGER, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    row.payload = json!(trigger);
+    resources.upsert(row).await.unwrap();
+    let mut oldest = String::new();
+    for order in 1..=MAX_PENDING_AGENT_CONTENT_INPUTS {
+        let id = PublicId::new(IdKind::AgentInput).encode();
+        if order == 1 {
+            oldest = id.clone();
+        }
+        resources.upsert(StoredResource {
+            kind:KIND_AGENT_INPUT.into(),id,org_id:Some(f.org.encode()),
+            project_id:Some(f.project.encode()),parent_id:Some(f.root.encode()),
+            state:Some("received".into()),name:None,
+            payload:json!({"state":"received","input_kind":"content","delivery_mode":"queued","backlog_order":order}),
+            created_at:now,updated_at:now,deleted_at:None,
+        }).await.unwrap();
+    }
+    let report = f.app.platform.run_maintenance_cycle().await.unwrap();
+    assert_eq!(report["fired_cron_triggers"], 0);
+    let pending = resources
+        .get(KIND_CRON_TRIGGER, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        pending.payload["failure_report"]["code"],
+        "AgentBacklogFull"
+    );
+    assert_eq!(pending.payload["next_fire_at"], json!(due));
+    assert!(pending.payload["last_fired_at"].is_null());
+
+    resources
+        .transition_state(KIND_AGENT_INPUT, &oldest, "received", "canceled", now)
+        .await
+        .unwrap();
+    let retry = f.app.platform.run_maintenance_cycle().await.unwrap();
+    assert_eq!(retry["fired_cron_triggers"], 1);
+    let completed = resources
+        .get(KIND_CRON_TRIGGER, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(completed.payload["failure_report"].is_null());
+    assert!(completed.payload["last_fired_at"].is_string());
+    let saved = resources
+        .find_by_name(
+            KIND_AGENT_INPUT,
+            Some(&f.org.encode()),
+            Some(&f.project.encode()),
+            &cron_idempotency_key(trigger.id, due),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.payload["scheduled_for"], json!(due));
+    assert_eq!(
+        saved.payload["backlog_order"],
+        MAX_PENDING_AGENT_CONTENT_INPUTS + 1
+    );
+}
+
+#[tokio::test]
+async fn verification_carries_a_signed_anchor_across_a_page_boundary() {
+    let (_, app) = spawn_server(true).await;
+    record_audit(&app).await;
+    let (_, anchor) = app.audit.verify_and_checkpoint(true).await.unwrap();
+    assert_eq!(anchor.unwrap().sequence, 1);
+    for _ in 0..1000 {
+        record_audit(&app).await;
+    }
+    let (check, later) = app.audit.verify_and_checkpoint(true).await.unwrap();
+    assert!(check.valid);
+    assert_eq!(check.entries_checked, 1001);
+    let checkpoint = later.unwrap();
+    assert_eq!(checkpoint.sequence, 1001);
+    let (unchanged, reused) = app.audit.verify_and_checkpoint(true).await.unwrap();
+    assert_eq!(unchanged, check);
+    assert_eq!(reused.unwrap(), checkpoint);
+}
+
+#[tokio::test]
+async fn input_rejects_duplicate_replay_headers_before_admission() {
+    let f = Fixture::new().await;
+    f.hold_turn().await;
+    let response = f
+        .client
+        .post(&f.url)
+        .bearer_auth(&f.pat)
+        .header("Idempotency-Key", "first")
+        .header("Idempotency-Key", "other")
+        .json(&json!({"message":"first"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    f.create("first", None, 201).await;
+}
+
+#[tokio::test]
+async fn input_cleanup_never_reopens_a_consumed_key() {
+    let f = Fixture::new().await;
+    f.hold_turn().await;
+    let store = &*f.app.deps.resources;
+    for state in ["resolved", "consumed", "canceled"] {
+        let value = f.create(state, None, 201).await;
+        let id = value["id"].as_str().unwrap();
+        let mut row = store.get("agent_input", id).await.unwrap().unwrap();
+        row.state = Some(state.into());
+        row.payload["state"] = state.into();
+        row.updated_at -= chrono::Duration::days(8);
+        row.created_at = row.updated_at;
+        store.upsert(row).await.unwrap();
+        let report = f.app.platform.run_maintenance_cycle().await.unwrap();
+        assert_eq!(report["cleaned_inbox_records"], 1);
+        assert!(store.get("agent_input", id).await.unwrap().is_none());
+        f.create(state, None, 409).await;
+        assert_eq!(
+            store
+                .count_live("agent_input", Some("received"))
+                .await
+                .unwrap(),
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn actor_and_input_share_one_admission_and_replay_cannot_mutate_an_actor() {
+    use cobordum_app::auth_org_service::KIND_ACTOR;
+    use cobordum_domain::rbac::OrgRole;
+    let f = Fixture::new().await;
+    f.hold_turn().await;
+    let (api_key, key) = f
+        .app
+        .auth_org
+        .create_org_api_key(&f.ctx, f.org, "actor-test", OrgRole::Admin)
+        .await
+        .unwrap();
+    let send = |token: &str, idem: &str, user: &str, name: &str| {
+        let req=f.client.post(&f.url).bearer_auth(token).header("Idempotency-Key",idem)
+            .json(&json!({"message":"text","actor":{"provider_user_id":user,"provider_tenant_id":"example","display_name":name}}));
+        async move {
+            let resp = req.send().await.unwrap();
+            let status = resp.status().as_u16();
+            let body: Value = resp.json().await.unwrap();
+            (status, body)
+        }
+    };
+    assert_eq!(send(&f.pat, "u", "fake", "User").await.0, 400);
+    let first = f.create("normal-user", None, 201).await;
+    let second = f.create("normal-user2", None, 201).await;
+    assert_eq!(first["actor_id"], second["actor_id"]);
+    assert!(first["actor_id"].as_str().unwrap().starts_with("actr_"));
+    let key_input = f
+        .client
+        .post(&f.url)
+        .bearer_auth(&key)
+        .header("Idempotency-Key", "key")
+        .json(&json!({"message":"text"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let key_actor = &key_input["agent_input"]["actor_id"];
+    assert!(key_actor.as_str().unwrap().starts_with("actr_"));
+    assert_ne!(key_actor, &first["actor_id"]);
+    assert_eq!(send(&key, "key", "changed", "X").await.0, 409);
+    let (a, b) = tokio::join!(
+        send(&key, "once", "x", "Old"),
+        send(&key, "once", "x", "Old")
+    );
+    assert!(matches!((a.0, b.0), (201, 200) | (200, 201)), "{a:?} {b:?}");
+    assert_eq!(a.1["agent_input"], b.1["agent_input"]);
+    let input = &a.1["agent_input"];
+    assert_eq!(input["initial_taint"], "untrusted");
+    let (status, updated) = send(&key, "twice", "x", "New").await;
+    assert_eq!(status, 201);
+    assert_eq!(input["actor_id"], updated["agent_input"]["actor_id"]);
+    assert_eq!(send(&key, "once", "x", "Old").await.0, 200);
+    assert_eq!(
+        send(&key, "once", "never-committed", "Spurious").await.0,
+        409
+    );
+    let actors = f
+        .app
+        .deps
+        .resources
+        .list(
+            KIND_ACTOR,
+            Some(&f.org.encode()),
+            Some(&f.project.encode()),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        actors
+            .iter()
+            .filter(|r| r.payload["kind"] == "external")
+            .count(),
+        1
+    );
+    let actor = actors
+        .iter()
+        .find(|r| r.payload["kind"] == "external")
+        .unwrap();
+    assert_eq!(actor.id, input["actor_id"]);
+    assert_eq!(actor.payload["display_name"], "New");
+    assert_eq!(actor.payload["external_id"], "x");
+    let user = actors.iter().find(|r| r.id == first["actor_id"]).unwrap();
+    assert_eq!(user.payload["kind"], "cobordum");
+    assert_eq!(user.payload["external_id"], f.ctx.principal_id.encode());
+    let auth_key = actors.iter().find(|r| r.id == *key_actor).unwrap();
+    assert_eq!(auth_key.payload["kind"], "cobordum");
+    assert_eq!(auth_key.payload["external_id"], api_key.id.encode());
+}
+
+#[path = "cron_contracts.rs"]
+mod cron_contracts;

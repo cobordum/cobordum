@@ -15,10 +15,9 @@
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 use cobordum_adapters::crypto_pqc::HybridPqcSigner;
-#[cfg(unix)]
-use cobordum_domain::machine::DAEMON_MAX_MESSAGE_BYTES;
-use cobordum_domain::machine::{DAEMON_MAX_FILE_DOWNLOAD_BYTES, DaemonWsMessage};
-#[cfg(any(unix, test))]
+use cobordum_domain::machine::{
+    DAEMON_MAX_FILE_DOWNLOAD_BYTES, DAEMON_MAX_MESSAGE_BYTES, DaemonWsMessage, ProcessAction,
+};
 use cobordum_domain::public_id::IdKind;
 use cobordum_domain::public_id::PublicId;
 use cobordum_domain::sandbox_contract::{Capability, ExecutionGrant, ExecutionIntent};
@@ -33,9 +32,9 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
+use tokio::io::AsyncWriteExt;
 #[cfg(unix)]
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 #[cfg(unix)]
 use tokio::sync::Semaphore;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
@@ -400,29 +399,7 @@ impl BrokerPqcVerifier {
     }
 }
 
-/// Returns true for dynamic-linker / shell-injection / runtime-profiler env vars that are ALWAYS blocked.
-fn is_always_blocked_env_key(key: &str) -> bool {
-    let upper = key.to_ascii_uppercase();
-    upper.starts_with("LD_")
-        || upper.starts_with("DYLD_")
-        || upper.starts_with("COR_")
-        || upper.starts_with("CORECLR_")
-        || matches!(
-            upper.as_str(),
-            "BASH_ENV"
-                | "ENV"
-                | "SHELLOPTS"
-                | "PS4"
-                | "PROMPT_COMMAND"
-                | "IFS"
-                | "CDPATH"
-                | "COMSPEC"
-                | "PATHEXT"
-                | "PSMODULEPATH"
-                | "SYSTEMROOT"
-                | "WINDIR"
-        )
-}
+use cobordum_domain::machine::blocked_process_variable as is_always_blocked_env_key;
 
 /// Normalizes shell identifiers (`bash`, `zsh`, `sh`/`/bin/sh`/empty/`None`) so
 /// `execution_spec["shell"]` and `intent.arguments["shell"]` compare canonically.
@@ -544,253 +521,8 @@ fn verify_command_matches_intent(
     Ok(())
 }
 
-struct RunningProc {
-    cancel_tx: watch::Sender<bool>,
-    stdin_tx: mpsc::Sender<Vec<u8>>,
-}
-
-#[derive(Clone, Default)]
-struct ProcessSupervisor {
-    procs: Arc<Mutex<HashMap<PublicId, RunningProc>>>,
-}
-
-impl ProcessSupervisor {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn spawn_process(
-        &self,
-        process_id: PublicId,
-        execution_spec: serde_json::Value,
-        cwd: Option<String>,
-        env: Option<serde_json::Value>,
-        allow_signed_path: bool,
-        timeout_seconds: u64,
-        ipc_socket_path: PathBuf,
-        ws_out_tx: mpsc::Sender<WsOutbound>,
-    ) -> Result<(), String> {
-        let (cancel_tx, mut cancel_rx) = watch::channel(false);
-        let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(32);
-        {
-            let mut guard = self.procs.lock().await;
-            if guard.contains_key(&process_id) {
-                return Err(format!("duplicate active process_id '{process_id}'"));
-            }
-            guard.insert(
-                process_id,
-                RunningProc {
-                    cancel_tx,
-                    stdin_tx,
-                },
-            );
-        }
-
-        let procs_map = Arc::clone(&self.procs);
-        tokio::spawn(async move {
-            let effective_timeout = execution_spec
-                .get("timeout_seconds")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(timeout_seconds)
-                .clamp(1, 3600);
-
-            let mut cmd = match build_process_command(
-                &execution_spec,
-                cwd.as_deref(),
-                env.as_ref(),
-                allow_signed_path,
-                process_id,
-                &ipc_socket_path,
-            ) {
-                Ok(c) => c,
-                Err(msg) => {
-                    let _ = ws_out_tx
-                        .send(WsOutbound::Protocol(DaemonWsMessage::Report {
-                            report_id: Uuid::now_v7(),
-                            event: serde_json::json!({
-                                "kind": "process_finished",
-                                "process_id": process_id,
-                                "state": "failed",
-                                "exit_code": -1,
-                                "output": msg,
-                            }),
-                        }))
-                        .await;
-                    procs_map.lock().await.remove(&process_id);
-                    return;
-                }
-            };
-            cmd.stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = ws_out_tx
-                        .send(WsOutbound::Protocol(DaemonWsMessage::Report {
-                            report_id: Uuid::now_v7(),
-                            event: serde_json::json!({
-                                "kind": "process_finished",
-                                "process_id": process_id,
-                                "state": "failed",
-                                "exit_code": -1,
-                                "output": format!("failed to spawn process: {e}"),
-                            }),
-                        }))
-                        .await;
-                    procs_map.lock().await.remove(&process_id);
-                    return;
-                }
-            };
-
-            if let Some(mut child_stdin) = child.stdin.take() {
-                tokio::spawn(async move {
-                    while let Some(chunk) = stdin_rx.recv().await {
-                        if child_stdin.write_all(&chunk).await.is_err() {
-                            break;
-                        }
-                        let _ = child_stdin.flush().await;
-                    }
-                });
-            }
-
-            let stdout_pipe = child.stdout.take();
-            let stderr_pipe = child.stderr.take();
-
-            let stdout_task = tokio::spawn(async move {
-                match stdout_pipe {
-                    Some(p) => read_bounded_stream(p, MAX_DAEMON_OUTPUT_BYTES).await,
-                    None => Ok((Vec::new(), false)),
-                }
-            });
-            let stderr_task = tokio::spawn(async move {
-                match stderr_pipe {
-                    Some(p) => read_bounded_stream(p, MAX_DAEMON_OUTPUT_BYTES / 4).await,
-                    None => Ok((Vec::new(), false)),
-                }
-            });
-
-            let timeout_sleep = tokio::time::sleep(Duration::from_secs(effective_timeout));
-            tokio::pin!(timeout_sleep);
-
-            let (state, exit_code, extra_msg) = tokio::select! {
-                wait_res = child.wait() => {
-                    match wait_res {
-                        Ok(status) => ("exited", status.code().unwrap_or(0), None),
-                        Err(e) => ("failed", -1, Some(format!("wait failed: {e}"))),
-                    }
-                }
-                _ = &mut timeout_sleep => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    ("timed_out", -1, Some(format!("command timed out after {effective_timeout}s")))
-                }
-                _ = async {
-                    while cancel_rx.changed().await.is_ok() {
-                        if *cancel_rx.borrow() {
-                            break;
-                        }
-                    }
-                } => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    ("killed", -1, Some("process terminated by control plane".to_owned()))
-                }
-            };
-
-            let (stdout_res, stderr_res) = tokio::join!(
-                tokio::time::timeout(Duration::from_secs(2), stdout_task),
-                tokio::time::timeout(Duration::from_secs(2), stderr_task),
-            );
-            let (stdout_bytes, out_trunc) = stdout_res
-                .ok()
-                .and_then(Result::ok)
-                .and_then(Result::ok)
-                .unwrap_or_default();
-            let (stderr_bytes, err_trunc) = stderr_res
-                .ok()
-                .and_then(Result::ok)
-                .and_then(Result::ok)
-                .unwrap_or_default();
-
-            let mut output_text = String::from_utf8_lossy(&stdout_bytes).replace('\0', "\u{2400}");
-            if !stderr_bytes.is_empty() {
-                if !output_text.is_empty() {
-                    output_text.push('\n');
-                }
-                output_text.push_str("[stderr]\n");
-                output_text
-                    .push_str(&String::from_utf8_lossy(&stderr_bytes).replace('\0', "\u{2400}"));
-            }
-            if let Some(msg) = extra_msg {
-                if !output_text.is_empty() {
-                    output_text.push('\n');
-                }
-                output_text.push_str(&msg);
-            }
-            if output_text.len() > MAX_DAEMON_OUTPUT_BYTES {
-                let mut end = MAX_DAEMON_OUTPUT_BYTES;
-                while end > 0 && !output_text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                output_text.truncate(end);
-                output_text.push_str("\n[truncated at 1 MiB]");
-            } else if out_trunc || err_trunc {
-                output_text.push_str("\n[truncated at 1 MiB]");
-            }
-
-            let _ = ws_out_tx
-                .send(WsOutbound::Protocol(DaemonWsMessage::Report {
-                    report_id: Uuid::now_v7(),
-                    event: serde_json::json!({
-                        "kind": "process_finished",
-                        "process_id": process_id,
-                        "state": state,
-                        "exit_code": exit_code,
-                        "output": output_text,
-                    }),
-                }))
-                .await;
-
-            procs_map.lock().await.remove(&process_id);
-        });
-        Ok(())
-    }
-
-    async fn terminate(&self, process_id: PublicId) -> bool {
-        let guard = self.procs.lock().await;
-        if let Some(proc) = guard.get(&process_id) {
-            let _ = proc.cancel_tx.send(true);
-            true
-        } else {
-            false
-        }
-    }
-
-    async fn write_stdin(&self, process_id: PublicId, data: Vec<u8>) -> Result<(), String> {
-        let tx = {
-            let guard = self.procs.lock().await;
-            guard.get(&process_id).map(|p| p.stdin_tx.clone())
-        };
-        let Some(stdin_tx) = tx else {
-            return Err(format!("process {process_id} is not running"));
-        };
-        stdin_tx
-            .send(data)
-            .await
-            .map_err(|_| format!("process {process_id} stdin closed"))
-    }
-
-    async fn terminate_all(&self) {
-        let guard = self.procs.lock().await;
-        for proc in guard.values() {
-            let _ = proc.cancel_tx.send(true);
-        }
-    }
-}
+mod supervisor;
+use supervisor::{ProcessSupervisor, finished_report};
 
 fn build_process_command(
     execution_spec: &serde_json::Value,
@@ -824,7 +556,8 @@ fn build_process_command(
         let command_str = execution_spec
             .get("command")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or(if cfg!(windows) { "exit /b 0" } else { "true" });
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "execution_spec requires a nonempty command or argv".to_owned())?;
         #[cfg(unix)]
         let c = {
             let shell = match normalize_shell(
@@ -836,7 +569,8 @@ fn build_process_command(
             {
                 "bash" => "bash",
                 "zsh" => "zsh",
-                _ => "/bin/sh",
+                "default" | "/bin/sh" => "/bin/sh",
+                _ => return Err("unsupported shell on this machine".to_owned()),
             };
             let mut c = tokio::process::Command::new(shell);
             c.arg("-c").arg(command_str);
@@ -905,35 +639,6 @@ fn build_process_command(
         cmd.current_dir(dir);
     }
     Ok(cmd)
-}
-
-/// Reads from an async pipe up to `max_bytes`, then continues draining to EOF (discarding
-/// excess bytes) so noisy children never OOM the daemon AND never get killed spuriously by `SIGPIPE`.
-async fn read_bounded_stream<R: AsyncRead + Unpin>(
-    mut reader: R,
-    max_bytes: usize,
-) -> std::io::Result<(Vec<u8>, bool)> {
-    let mut out = Vec::new();
-    let mut truncated = false;
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = reader.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        if !truncated {
-            let rem = max_bytes.saturating_sub(out.len());
-            if rem == 0 {
-                truncated = true;
-            } else if n > rem {
-                out.extend_from_slice(&buf[..rem]);
-                truncated = true;
-            } else {
-                out.extend_from_slice(&buf[..n]);
-            }
-        }
-    }
-    Ok((out, truncated))
 }
 
 fn verify_skill_digest(bytes: &[u8], expected_digest: &str) -> Result<(), String> {
@@ -1401,6 +1106,7 @@ fn read_pid_file(state_dir: &Path) -> Option<u32> {
     std::fs::read_to_string(pid_path(state_dir))
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&pid| pid > 1 && pid != std::process::id())
 }
 
 #[cfg(unix)]
@@ -1632,18 +1338,26 @@ async fn run_single_ws_session(
     )?;
     req.headers_mut()
         .insert("Authorization", format!("Bearer {}", cfg.token).parse()?);
-    let (ws_stream, _) = tokio_tungstenite::connect_async(req).await?;
+    let limits = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(DAEMON_MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(DAEMON_MAX_MESSAGE_BYTES));
+    let (ws_stream, _) =
+        tokio_tungstenite::connect_async_with_config(req, Some(limits), false).await?;
     let (mut ws_write, mut ws_read) = ws_stream.split();
     tracing::info!(ws_url = %ws_url, "daemon outbound WebSocket connected");
 
     let (ws_out_tx, mut ws_out_rx) = mpsc::channel::<WsOutbound>(WS_OUTBOX_CAPACITY);
     let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<String>();
 
-    let writer_handle = tokio::spawn(async move {
+    let mut writer_handle = tokio::spawn(async move {
         while let Some(item) = ws_out_rx.recv().await {
             let wire_msg = match item {
                 WsOutbound::Protocol(proto) => match serde_json::to_string(&proto) {
-                    Ok(raw) => Message::Text(raw.into()),
+                    Ok(raw) if raw.len() <= DAEMON_MAX_MESSAGE_BYTES => Message::Text(raw.into()),
+                    Ok(_) => {
+                        let _ = writer_done_tx.send("daemon frame exceeded 1 MiB".to_owned());
+                        return;
+                    }
                     Err(e) => {
                         tracing::warn!(error = %e, "failed serializing outbound DaemonWsMessage");
                         continue;
@@ -1783,16 +1497,8 @@ async fn run_single_ws_session(
                                 );
                                 if let Err(reason) = verify_res {
                                     tracing::warn!(process_id = %process_id, reason = %reason, "rejected ProcessOffer grant");
-                                    let _ = ws_out_tx.try_send(WsOutbound::Protocol(DaemonWsMessage::Report {
-                                        report_id: Uuid::now_v7(),
-                                        event: serde_json::json!({
-                                            "kind": "process_finished",
-                                            "process_id": process_id,
-                                            "state": "denied",
-                                            "exit_code": -1,
-                                            "output": reason,
-                                        }),
-                                    }));
+                                    let report = finished_report(process_id, "denied", -1, reason);
+                                    if ws_out_tx.try_send(WsOutbound::Protocol(report)).is_err() { break; }
                                     continue;
                                 }
                                 let allow_signed_path = execution_grant.is_some()
@@ -1810,72 +1516,39 @@ async fn run_single_ws_session(
                                     )
                                     .await
                                 {
-                                    Ok(()) => {
-                                        let _ = ws_out_tx.try_send(WsOutbound::Protocol(
-                                            DaemonWsMessage::ProcessAccept { process_id },
-                                        ));
-                                    }
-                                    Err(err) => {
-                                        let _ = ws_out_tx.try_send(WsOutbound::Protocol(
-                                            DaemonWsMessage::Error {
-                                                error_code: Some("duplicate_process".to_owned()),
-                                                error: err,
-                                                process_id: Some(process_id),
-                                                process_action_id: None,
-                                            },
-                                        ));
+                                    Ok(()) => {}
+                                    Err(error) => {
+                                        let reply = if error.starts_with("duplicate active") {
+                                            DaemonWsMessage::Error { error_code: Some("duplicate_process".to_owned()),
+                                                error, process_id: Some(process_id), process_action_id: None }
+                                        } else {
+                                            finished_report(process_id, "failed", -1, error)
+                                        };
+                                        if ws_out_tx.try_send(WsOutbound::Protocol(reply)).is_err() { break; }
                                     }
                                 }
                             }
                             DaemonWsMessage::ProcessTerminate { process_id } => {
-                                let terminated = supervisor.terminate(process_id).await;
-                                if !terminated {
-                                    let _ = ws_out_tx.try_send(WsOutbound::Protocol(
-                                        DaemonWsMessage::Report {
-                                            report_id: Uuid::now_v7(),
-                                            event: serde_json::json!({
-                                                "kind": "process_finished",
-                                                "process_id": process_id,
-                                                "state": "killed",
-                                                "exit_code": -1,
-                                                "output": "process already exited or not found",
-                                            }),
-                                        },
-                                    ));
+                                if !supervisor.terminate(process_id).await {
+                                    let reply = DaemonWsMessage::Error {
+                                        error_code: Some("process_not_running".to_owned()),
+                                        error: "process already exited or not found".to_owned(),
+                                        process_id: Some(process_id), process_action_id: None,
+                                    };
+                                    if ws_out_tx.try_send(WsOutbound::Protocol(reply)).is_err() { break; }
                                 }
                             }
                             DaemonWsMessage::ActionOffer {
-                                process_id,
-                                process_action_id,
-                                action_kind,
-                                seq,
-                                payload,
+                                process_id, process_action_id, action_kind, seq, payload,
                             } => {
-                                let _ = ws_out_tx.try_send(WsOutbound::Protocol(
-                                    DaemonWsMessage::ActionAccept {
-                                        process_id,
-                                        process_action_id,
-                                    },
-                                ));
-                                let action_res = match action_kind.as_str() {
-                                    "write_stdin" | "stdin" => {
-                                        let data = payload
-                                            .get("data")
-                                            .or_else(|| payload.get("input"))
-                                            .and_then(serde_json::Value::as_str)
-                                            .unwrap_or("");
-                                        supervisor
-                                            .write_stdin(process_id, data.as_bytes().to_vec())
-                                            .await
-                                    }
-                                    "stop" | "kill" | "terminate" | "signal" => {
-                                        if supervisor.terminate(process_id).await {
-                                            Ok(())
-                                        } else {
-                                            Err(format!("process {process_id} is not running"))
-                                        }
-                                    }
-                                    other => Err(format!("unsupported action_kind '{other}'")),
+                                if ws_out_tx.try_send(WsOutbound::Protocol(DaemonWsMessage::ActionAccept {
+                                    process_id, process_action_id,
+                                })).is_err() { break; }
+                                let action_res = match ProcessAction::from_wire(&action_kind, &payload) {
+                                    Ok(action) if process_action_id.kind() == IdKind::ProcessAction && seq > 0 =>
+                                        supervisor.apply(process_id, action).await,
+                                    Ok(_) => Err("invalid process action id or sequence".to_owned()),
+                                    Err(error) => Err(error),
                                 };
                                 let ev = match action_res {
                                     Ok(()) => serde_json::json!({
@@ -1894,12 +1567,9 @@ async fn run_single_ws_session(
                                         "error": err,
                                     }),
                                 };
-                                let _ = ws_out_tx.try_send(WsOutbound::Protocol(
-                                    DaemonWsMessage::Report {
-                                        report_id: Uuid::now_v7(),
-                                        event: ev,
-                                    },
-                                ));
+                                if ws_out_tx.try_send(WsOutbound::Protocol(
+                                    DaemonWsMessage::Report { report_id: Uuid::now_v7(), event: ev },
+                                )).is_err() { break; }
                             }
                             DaemonWsMessage::SkillOffer {
                                 request_id,
@@ -1966,8 +1636,14 @@ async fn run_single_ws_session(
         *ws_out_tx_slot.lock().await = None;
         pending_tool_calls.lock().await.clear();
     }
+    supervisor.terminate_all().await;
     drop(ws_out_tx);
-    let _ = tokio::time::timeout(Duration::from_secs(2), writer_handle).await;
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer_handle)
+        .await
+        .is_err()
+    {
+        writer_handle.abort();
+    }
     Ok(graceful_shutdown)
 }
 
@@ -1996,11 +1672,6 @@ async fn wait_for_shutdown_signal() {
 
 async fn run_daemon_loop(cfg: DaemonSessionConfig) -> Result<(), Box<dyn std::error::Error>> {
     ensure_private_dir(&cfg.state_dir)?;
-    std::fs::write(
-        pid_path(&cfg.state_dir),
-        format!("{}\n", std::process::id()),
-    )?;
-
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()?;
@@ -2032,6 +1703,11 @@ async fn run_daemon_loop(cfg: DaemonSessionConfig) -> Result<(), Box<dyn std::er
         shutdown_rx.clone(),
     )
     .await?;
+
+    std::fs::write(
+        pid_path(&cfg.state_dir),
+        format!("{}\n", std::process::id()),
+    )?;
 
     let mut backoff_secs = MIN_RECONNECT_BACKOFF_SECS;
     loop {
@@ -2599,6 +2275,9 @@ mod tests {
             .await
             .unwrap();
 
+        assert!(
+            matches!(rx.recv().await, Some(WsOutbound::Protocol(DaemonWsMessage::ProcessAccept {process_id})) if process_id == pid)
+        );
         let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .unwrap()
@@ -2655,6 +2334,9 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(supervisor.terminate(pid2).await);
 
+        assert!(
+            matches!(rx.recv().await, Some(WsOutbound::Protocol(DaemonWsMessage::ProcessAccept {process_id})) if process_id == pid2)
+        );
         let msg2 = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .unwrap()
@@ -2917,3 +2599,6 @@ mod tests {
         assert_eq!(written, gzip_body);
     }
 }
+
+#[cfg(all(test, unix))]
+mod process_contract;

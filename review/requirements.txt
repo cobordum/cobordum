@@ -1,0 +1,4 @@
+# Optional loopback HTTP contract replay only. The proof runner uses the standard library.
+PyYAML>=6,<7
+openapi-spec-validator>=0.9,<1
+jsonschema[format]>=4,<5

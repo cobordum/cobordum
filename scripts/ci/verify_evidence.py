@@ -4,31 +4,52 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import postgres_pools  # noqa: E402
+import review_evidence  # noqa: E402
 from evidence_lib import (  # noqa: E402
+    EXPECTED_EXAMPLES,
     EXPECTED_WORKSPACE_CRATES,
     GIT_SHA_RE,
     ISO_UTC_RE,
     SCHEMA_VERSION,
     SHA256_RE,
     compute_manifest_fingerprint,
+    container_spdx_sha256,
+    counter,
     is_safe_relative_path,
+    read_json,
     sha256_file,
 )
 
+# A summary can exercise only one native runtime. Every release needs both.
+CD_SUITES = [
+    "rust-quality", "formal-proofs", "infra-contracts", "postgres-integration",
+    "security", "container", "container-amd64", "container-arm64",
+]
 REQUIRED_SUITES_BY_MODE: Dict[str, List[str]] = {
     "local": ["rust-quality", "formal-proofs", "infra-contracts"],
     "pr": ["rust-quality", "formal-proofs", "infra-contracts", "postgres-integration", "security", "container"],
-    "main": ["rust-quality", "formal-proofs", "infra-contracts", "postgres-integration", "security", "container"],
-    "release": ["rust-quality", "formal-proofs", "infra-contracts", "postgres-integration", "security", "container"],
+    "main": CD_SUITES,
+    "release": CD_SUITES,
 }
 
+BINARY_CHECKS = [
+    "binary_digests", "cli_version_help", "validate_examples", "sqlite_migrate",
+    "ephemeral_serve_smoke", "audit_verify_sqlite", "daemon_install_status_uninstall",
+]
+RUNTIME_CHECKS = [
+    "image_metadata_and_oci_labels", "distroless_no_shell", "container_binaries_version",
+    "container_validate_manifest_ro", "container_postgres_e2e_and_nonroot",
+]
+NATIVE_CONTAINER_CHECKS = RUNTIME_CHECKS + ["trivy_scan", "published_runtime_matches_local"]
 REQUIRED_CHECK_IDS: Dict[str, List[str]] = {
+    "container-amd64": NATIVE_CONTAINER_CHECKS,
+    "container-arm64": NATIVE_CONTAINER_CHECKS,
     "rust-quality": [
         "rustfmt",
         "clippy",
@@ -37,7 +58,7 @@ REQUIRED_CHECK_IDS: Dict[str, List[str]] = {
         "cargo_test_compile_all",
         "cargo_test_workspace",
     ],
-    "formal-proofs": ["z3_run_proofs", "formal_evidence_integrity"],
+    "formal-proofs": ["z3_run_proofs", "review_models_and_compiled_rust", "formal_evidence_integrity"],
     "infra-contracts": ["kustomize_k8s_contracts", "openapi_contract", "examples_manifest_validation"],
     "postgres-integration": [
         "postgres_migrate_first",
@@ -50,26 +71,86 @@ REQUIRED_CHECK_IDS: Dict[str, List[str]] = {
 }
 
 
+def required_checks(suite: str, mode: str, metrics: Dict[str, Any]) -> List[str]:
+    """The CD index delegates runtime checks to the two native suites."""
+    cd = mode in ("main", "release")
+    checks = list(REQUIRED_CHECK_IDS.get(suite, []))
+    if suite.startswith("binary-"):
+        checks.extend(BINARY_CHECKS)
+        if suite.endswith("-musl"):
+            checks.append("static_musl_linkage")
+        if cd or metrics.get("archive_sha256"):
+            checks.append("archive_extract")
+    elif suite == "container":
+        if mode == "pr" or metrics.get("non_root_uid", -1) != -1:
+            checks.extend(RUNTIME_CHECKS)
+        if mode != "local" or metrics.get("trivy") is not None:
+            checks.append("trivy_scan")
+        if cd or (metrics.get("ghcr") or {}).get("pushed") is True:
+            checks.extend(["ghcr_multiarch_publish", "container_spdx"])
+    elif suite == "postgres-integration" and (mode != "local" or "pool_tests" in metrics):
+        checks.append("postgres_pool_tests")
+    return checks
+
+
+def verify_test_counts(tests: Dict[str, Any], errors: List[str]) -> None:
+    """Reconcile each Cargo target, crate and workspace total without rounding."""
+    if counter(tests, "total_passed") <= 0:
+        errors.append("[rust-quality] tests.total_passed must be > 0")
+    if counter(tests, "total_failed") != 0:
+        errors.append(f"[rust-quality] tests.total_failed must be 0, got {tests.get('total_failed')}")
+    by_crate = tests.get("by_crate")
+    if not isinstance(by_crate, dict) or set(by_crate) != set(EXPECTED_WORKSPACE_CRATES):
+        errors.append("[rust-quality] tests.by_crate must contain each workspace crate")
+        return
+    totals = dict.fromkeys(("passed", "failed", "ignored", "filtered_out"), 0)
+    target_count = 0
+    for crate, row in by_crate.items():
+        if not isinstance(row, dict) or counter(row, "exit_code") != 0 or counter(row, "failed") != 0:
+            errors.append(f"[rust-quality] missing or unsuccessful test result for {crate}")
+            continue
+        targets = row.get("targets")
+        if not isinstance(targets, list) or not targets or any(
+            not isinstance(t, dict) or t.get("outcome") != "ok"
+            or not isinstance(t.get("name"), str) or t["name"].strip() in ("", "default")
+            for t in targets
+        ):
+            errors.append(f"[rust-quality] missing or unsuccessful test targets for {crate}")
+            continue
+        target_count += len(targets)
+        for key in totals:
+            values = [counter(t, key) for t in targets]
+            if min(values) < 0 or sum(values) != counter(row, key):
+                errors.append(f"[rust-quality] invalid or inconsistent {key} count for {crate}")
+            totals[key] += sum(values)
+    for key, value in {**totals, "targets": target_count}.items():
+        if value != counter(tests, "total_" + key):
+            errors.append(f"[rust-quality] tests.total_{key} disagrees with Cargo test targets")
+
+
 def verify_trivy_dict(suite_name: str, trivy: Any, errors: List[str], *, required: bool) -> None:
     if not isinstance(trivy, dict):
         if required:
             errors.append(f"[{suite_name}] missing required Trivy scan metrics")
         return
-    if int(trivy.get("critical", 1)) != 0:
+    if counter(trivy, "critical") != 0:
         errors.append(f"[{suite_name}] Trivy critical vulnerabilities={trivy.get('critical')} must be 0")
-    if int(trivy.get("high", 1)) != 0:
+    if counter(trivy, "high") != 0:
         errors.append(f"[{suite_name}] Trivy high vulnerabilities={trivy.get('high')} must be 0")
-    if int(trivy.get("secrets", 0)) != 0:
+    if counter(trivy, "secrets") != 0:
         errors.append(f"[{suite_name}] Trivy secrets={trivy.get('secrets')} must be 0")
     if not SHA256_RE.match(str(trivy.get("report_sha256", ""))):
         errors.append(f"[{suite_name}] invalid trivy.report_sha256")
 
 
 def verify_container_runtime_invariants(suite_name: str, metrics: Dict[str, Any], errors: List[str]) -> None:
-    if int(metrics.get("non_root_uid", 0)) != 65532:
+    expected_platform = "linux/arm64" if suite_name == "container-arm64" else "linux/amd64"
+    if metrics.get("runtime_platform") != expected_platform:
+        errors.append(f"[{suite_name}] Runtime image must be {expected_platform}")
+    if counter(metrics, "non_root_uid") != 65532:
         errors.append(f"[{suite_name}] non_root_uid must be 65532, got {metrics.get('non_root_uid')}")
-    if str(metrics.get("config_user", "")).strip() in ("", "0", "0:0", "root", "root:root"):
-        errors.append(f"[{suite_name}] config_user must be non-root, got {metrics.get('config_user')!r}")
+    if metrics.get("config_user") != "65532:65532":
+        errors.append(f"[{suite_name}] config_user must be 65532:65532, got {metrics.get('config_user')!r}")
     if metrics.get("distroless_no_shell") is not True:
         errors.append(f"[{suite_name}] distroless_no_shell must be true")
     if metrics.get("public_metrics_isolated_404") is not True:
@@ -90,37 +171,36 @@ def verify_suite_domain_invariants(
         errors.append(f"[{suite_name}] metrics must be a JSON object")
         return
 
-    check_ids = {str(c.get("id", "")) for c in (data.get("checks") or []) if isinstance(c, dict)}
-    for req_chk in REQUIRED_CHECK_IDS.get(suite_name, []):
+    checks = data.get("checks") or []
+    check_ids = {c["id"] for c in checks if isinstance(c, dict) and isinstance(c.get("id"), str) and c["id"].strip()}
+    if len(check_ids) != len(checks):
+        errors.append(f"[{suite_name}] check IDs must be unique nonempty strings")
+    for req_chk in required_checks(suite_name, mode, metrics):
         if req_chk not in check_ids:
             errors.append(f"[{suite_name}] missing required check id: {req_chk}")
 
     if suite_name == "rust-quality":
         tests = metrics.get("tests", {}) or {}
-        if int(metrics.get("unsafe_occurrences_found", -1)) != 0:
+        if counter(metrics, "unsafe_occurrences_found") != 0:
             errors.append(f"[rust-quality] unsafe_occurrences_found must be 0, got {metrics.get('unsafe_occurrences_found')}")
-        if int(metrics.get("unsafe_code_forbid_crates", 0)) < len(EXPECTED_WORKSPACE_CRATES):
+        if counter(metrics, "unsafe_code_forbid_crates") < len(EXPECTED_WORKSPACE_CRATES):
             errors.append(f"[rust-quality] unsafe_code_forbid_crates < {len(EXPECTED_WORKSPACE_CRATES)}")
-        if int(tests.get("total_passed", 0)) <= 0:
-            errors.append("[rust-quality] tests.total_passed must be > 0")
-        if int(tests.get("total_failed", -1)) != 0:
-            errors.append(f"[rust-quality] tests.total_failed must be 0, got {tests.get('total_failed')}")
-        by_crate = tests.get("by_crate", {}) or {}
-        for crate in EXPECTED_WORKSPACE_CRATES:
-            if crate not in by_crate:
-                errors.append(f"[rust-quality] missing crate in tests.by_crate: {crate}")
-            else:
-                ci = by_crate[crate]
-                if int(ci.get("exit_code", 0)) != 0 or int(ci.get("failed", 0)) != 0:
-                    errors.append(f"[rust-quality] crate {crate} failed tests: {ci}")
+        verify_test_counts(tests, errors)
 
     elif suite_name == "formal-proofs":
-        proof_files = int(metrics.get("proof_files", 0))
-        total_theorems = int(metrics.get("total_theorems", 0))
-        unsat_count = int(metrics.get("unsat_count", 0))
-        sat_count = int(metrics.get("sat_count", -1))
-        unknown_count = int(metrics.get("unknown_count", -1))
-        error_count = int(metrics.get("error_count", -1))
+        for check in data.get("checks") or []:
+            if not isinstance(check, dict) or check.get("id") not in ("z3_run_proofs", "review_models_and_compiled_rust"):
+                continue
+            details = check.get("details")
+            if not isinstance(details, dict) or counter(details, "exit_code") != 0:
+                errors.append(f"[formal-proofs] {check['id']} needs a successful exit")
+        errors.extend(f"[formal-proofs] {msg}" for msg in review_evidence.problems(metrics.get("review")))
+        proof_files = counter(metrics, "proof_files")
+        total_theorems = counter(metrics, "total_theorems")
+        unsat_count = counter(metrics, "unsat_count")
+        sat_count = counter(metrics, "sat_count")
+        unknown_count = counter(metrics, "unknown_count")
+        error_count = counter(metrics, "error_count")
         if proof_files < 9:
             errors.append(f"[formal-proofs] proof_files={proof_files} < 9")
         if total_theorems < 67:
@@ -133,6 +213,9 @@ def verify_suite_domain_invariants(
         if not SHA256_RE.match(str(metrics.get("formal_evidence_sha256", ""))):
             errors.append("[formal-proofs] invalid formal_evidence_sha256")
         proof_digests = metrics.get("proof_digests", {}) or {}
+        if not isinstance(proof_digests, dict):
+            errors.append("[formal-proofs] proof_digests must be a JSON object")
+            return
         if len(proof_digests) != proof_files:
             errors.append(f"[formal-proofs] proof_digests count={len(proof_digests)} != proof_files={proof_files}")
         if "proof_09_open_factory.smt2" not in proof_digests:
@@ -143,12 +226,12 @@ def verify_suite_domain_invariants(
                 not isinstance(info, dict)
                 or info.get("status") != "PASS"
                 or not SHA256_RE.match(str(info.get("sha256", "")))
-                or int(info.get("expected_check_sats", 0)) <= 0
-                or int(info.get("unsat_count", -1)) != int(info.get("expected_check_sats", 0))
+                or counter(info, "expected_check_sats") <= 0
+                or counter(info, "unsat_count") != counter(info, "expected_check_sats")
             ):
                 errors.append(f"[formal-proofs] invalid proof_digest entry for {fname}")
             else:
-                digest_unsat_sum += int(info.get("unsat_count", 0))
+                digest_unsat_sum += counter(info, "unsat_count")
         if digest_unsat_sum != total_theorems or digest_unsat_sum != unsat_count:
             errors.append(
                 f"[formal-proofs] proof_digests unsat sum={digest_unsat_sum} != total_theorems={total_theorems}"
@@ -161,48 +244,54 @@ def verify_suite_domain_invariants(
             if not isinstance(ov, dict):
                 errors.append(f"[infra-contracts] missing overlay: {req_ov}")
                 continue
-            if int(ov.get("nginx_matches", 1)) != 0:
+            if counter(ov, "nginx_matches") != 0:
                 errors.append(f"[infra-contracts] overlay {req_ov} has nginx_matches={ov.get('nginx_matches')}")
             if ov.get("hardened_security_context") is not True:
                 errors.append(f"[infra-contracts] overlay {req_ov} missing hardened_security_context=true")
             if ov.get("routing_exposes_metrics") is not False:
                 errors.append(f"[infra-contracts] overlay {req_ov} exposes metrics via routing")
         gw = overlays.get("gateway-api", {}) or {}
-        if int(gw.get("ingress_count", 1)) != 0 or int(gw.get("httproute_count", 0)) < 1:
+        if counter(gw, "ingress_count") != 0 or counter(gw, "httproute_count") < 1:
             errors.append("[infra-contracts] gateway-api contract violated (ingress!=0 or httproute<1)")
         prod = overlays.get("production", {}) or {}
         if prod.get("dual_sandbox") is not True or prod.get("direct_worker_removed") is not True:
             errors.append("[infra-contracts] production dual-sandbox contract violated")
 
         oa = metrics.get("openapi", {}) or {}
-        if int(oa.get("path_count", 0)) < 50 or int(oa.get("operation_count", 0)) < 150:
+        if counter(oa, "path_count") < 50 or counter(oa, "operation_count") < 150:
             errors.append("[infra-contracts] OpenAPI route counts below threshold")
-        if int(oa.get("duplicate_paths", 1)) != 0 or int(oa.get("unresolved_refs", 1)) != 0:
+        if counter(oa, "duplicate_paths") != 0 or counter(oa, "unresolved_refs") != 0:
             errors.append("[infra-contracts] OpenAPI has duplicate paths or unresolved $refs")
 
         examples = metrics.get("examples_validated", []) or []
-        if len(examples) < 7 or not all(
-            isinstance(e, dict)
-            and e.get("valid") is True
-            and SHA256_RE.match(str(e.get("hash", "")))
-            for e in examples
-        ):
-            errors.append("[infra-contracts] examples_validated must contain >= 7 valid manifests with SHA-256 hashes")
-        if not any(
-            isinstance(e, dict)
-            and e.get("file") == "examples/open-factory"
-            and e.get("kind") == "factory"
-            and e.get("valid") is True
-            for e in examples
-        ):
-            errors.append("[infra-contracts] examples_validated missing valid examples/open-factory (kind=factory)")
+        if not isinstance(examples, list):
+            errors.append("[infra-contracts] examples_validated must be a list")
+            examples = []
+        verified = set()
+        for example in examples:
+            if not isinstance(example, dict) or not isinstance(example.get("file"), str):
+                errors.append("[infra-contracts] invalid example record")
+                continue
+            path = example["file"]
+            if path in verified:
+                errors.append(f"[infra-contracts] duplicate example {path}")
+            if (path not in EXPECTED_EXAMPLES or example.get("kind") != EXPECTED_EXAMPLES[path]
+                    or example.get("valid") is not True
+                    or not SHA256_RE.fullmatch(str(example.get("hash", "")))):
+                errors.append(f"[infra-contracts] invalid manifest evidence for {path}")
+                continue
+            verified.add(path)
+        for missing in sorted(EXPECTED_EXAMPLES.keys() - verified):
+            errors.append(f"[infra-contracts] examples_validated missing valid {missing}")
 
     elif suite_name == "postgres-integration":
-        if int(metrics.get("healthz_status", 0)) != 200:
+        if mode != "local" or "pool_tests" in metrics or "postgres_pool_tests" in check_ids:
+            errors.extend(f"[{suite_name}] {msg}" for msg in postgres_pools.problems(metrics.get("pool_tests")))
+        if counter(metrics, "healthz_status") != 200:
             errors.append(f"[postgres-integration] healthz_status={metrics.get('healthz_status')} != 200")
         if metrics.get("readyz_pqc_signer") != "Ed25519+ML-DSA-65":
             errors.append(f"[postgres-integration] readyz_pqc_signer={metrics.get('readyz_pqc_signer')!r} invalid")
-        if int(metrics.get("openapi_bytes", 0)) <= 0 or int(metrics.get("internal_metrics_lines", 0)) <= 0:
+        if counter(metrics, "openapi_bytes") <= 0 or counter(metrics, "internal_metrics_lines") <= 0:
             errors.append("[postgres-integration] openapi_bytes and internal_metrics_lines must be > 0")
         if metrics.get("public_metrics_isolated_404") is not True:
             errors.append("[postgres-integration] public_metrics_isolated_404 must be true")
@@ -219,7 +308,7 @@ def verify_suite_domain_invariants(
             errors.append(f"[{suite_name}] invalid cobordum_sha256")
         if not SHA256_RE.match(str(metrics.get("daemon_sha256", ""))):
             errors.append(f"[{suite_name}] invalid daemon_sha256")
-        if int(metrics.get("cobordum_size_bytes", 0)) <= 0 or int(metrics.get("daemon_size_bytes", 0)) <= 0:
+        if counter(metrics, "cobordum_size_bytes") <= 0 or counter(metrics, "daemon_size_bytes") <= 0:
             errors.append(f"[{suite_name}] binary size_bytes must be > 0")
         if not str(metrics.get("cobordum_version", "")).startswith("cobordum "):
             errors.append(f"[{suite_name}] missing cobordum_version")
@@ -228,7 +317,7 @@ def verify_suite_domain_invariants(
         if expected_target.endswith("-musl") and metrics.get("static_musl_verified") is not True:
             errors.append(f"[{suite_name}] static_musl_verified must be true for musl target")
         if mode in ("main", "release"):
-            if not SHA256_RE.match(str(metrics.get("archive_sha256", ""))) or int(metrics.get("archive_size_bytes", 0)) <= 0:
+            if not SHA256_RE.match(str(metrics.get("archive_sha256", ""))) or counter(metrics, "archive_size_bytes") <= 0:
                 errors.append(f"[{suite_name}] archive_sha256 and archive_size_bytes required in {mode} mode")
         if metrics.get("http_checks_passed") is not True:
             errors.append(f"[{suite_name}] http_checks_passed must be true")
@@ -272,11 +361,11 @@ def verify_suite_domain_invariants(
     elif suite_name == "security":
         if metrics.get("rsa_absent_from_graph") is not True:
             errors.append("[security] rsa_absent_from_graph must be true")
-        if int(metrics.get("vulnerabilities_found", 1)) != 0:
+        if counter(metrics, "vulnerabilities_found") != 0:
             errors.append(f"[security] vulnerabilities_found={metrics.get('vulnerabilities_found')} must be 0")
         if metrics.get("cargo_deny_passed") is not True:
             errors.append("[security] cargo_deny_passed must be true")
-        if int(metrics.get("sbom_component_count", 0)) <= 0:
+        if counter(metrics, "sbom_component_count") <= 0:
             errors.append("[security] sbom_component_count must be > 0")
         if not SHA256_RE.match(str(metrics.get("sbom_sha256", ""))):
             errors.append("[security] invalid sbom_sha256")
@@ -289,15 +378,29 @@ def verify_bundle(
     expected_git_sha: Optional[str] = None,
     expected_binary_targets: Sequence[str] = (),
 ) -> List[str]:
-    errors: List[str] = []
     if not manifest_path.is_file():
         return [f"Evidence manifest not found: {manifest_path}"]
 
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = read_json(manifest_path)
     except Exception as exc:
         return [f"Failed parsing evidence manifest JSON: {exc}"]
+    return verify_manifest(
+        manifest, manifest_path.parent, mode=mode, expected_git_sha=expected_git_sha,
+        expected_binary_targets=expected_binary_targets,
+    )
 
+
+def verify_manifest(
+    manifest: Dict[str, Any],
+    bundle_root: Path,
+    *,
+    mode: str,
+    expected_git_sha: Optional[str] = None,
+    expected_binary_targets: Sequence[str] = (),
+) -> List[str]:
+    """Apply the same checks before reporting a verdict and when replaying a bundle."""
+    errors: List[str] = []
     if not isinstance(manifest, dict):
         return ["Evidence manifest root must be a JSON object"]
 
@@ -305,6 +408,10 @@ def verify_bundle(
         errors.append(f"Unsupported schema_version: {manifest.get('schema_version')!r}")
     if manifest.get("mode") != mode:
         errors.append(f"Manifest mode={manifest.get('mode')!r} != required mode={mode!r}")
+    if "local_checkout" in manifest and (
+        mode != "local" or manifest["local_checkout"] not in ("clean", "modified", "unknown")
+    ):
+        errors.append("Invalid local checkout state")
     if manifest.get("verdict") != "PASS":
         errors.append(f"Manifest verdict={manifest.get('verdict')!r} != 'PASS'")
 
@@ -315,9 +422,18 @@ def verify_bundle(
         errors.append(f"Zero placeholder git_sha forbidden in {mode} mode")
     if expected_git_sha and manifest_sha != expected_git_sha:
         errors.append(f"Manifest git_sha={manifest_sha} != expected_git_sha={expected_git_sha}")
+    for field in ("git_ref", "workflow_run_id"):
+        if not isinstance(manifest.get(field), str) or not manifest[field].strip():
+            errors.append(f"Missing manifest {field}")
 
     if not ISO_UTC_RE.match(str(manifest.get("generated_at_utc", ""))):
         errors.append(f"Invalid manifest generated_at_utc: {manifest.get('generated_at_utc')!r}")
+
+    suites_list = manifest.get("suites")
+    if not isinstance(suites_list, list) or not suites_list:
+        return errors + ["Manifest contains no suites"]
+    if not all(isinstance(s, dict) for s in suites_list):
+        return errors + ["Non-object suite entry in manifest"]
 
     expected_fp = compute_manifest_fingerprint(manifest)
     if manifest.get("manifest_fingerprint_sha256") != expected_fp:
@@ -326,22 +442,13 @@ def verify_bundle(
             f"computed={expected_fp}"
         )
 
-    suites_list = manifest.get("suites")
-    if not isinstance(suites_list, list) or len(suites_list) == 0:
-        errors.append("Manifest contains no suites")
-        return errors
-
-    if int(manifest.get("suite_count", -1)) != len(suites_list):
+    if counter(manifest, "suite_count") != len(suites_list):
         errors.append(f"Manifest suite_count={manifest.get('suite_count')} != len(suites)={len(suites_list)}")
 
-    bundle_root = manifest_path.parent
     seen_suites: Dict[str, Dict[str, Any]] = {}
     referenced_suite_paths: set[Path] = set()
 
     for entry in suites_list:
-        if not isinstance(entry, dict):
-            errors.append("Non-object suite entry in manifest")
-            continue
         suite_name = str(entry.get("suite", ""))
         rel_file = str(entry.get("file", ""))
         recorded_sha = str(entry.get("sha256", ""))
@@ -372,9 +479,11 @@ def verify_bundle(
                 f"[{suite_name}] Tampered suite file digest: recorded={recorded_sha} disk={disk_sha}"
             )
             continue
+        if counter(entry, "size_bytes") != resolved.stat().st_size:
+            errors.append(f"[{suite_name}] Incorrect suite size_bytes")
 
         try:
-            suite_data = json.loads(resolved.read_text(encoding="utf-8"))
+            suite_data = read_json(resolved)
         except Exception as exc:
             errors.append(f"[{suite_name}] Failed parsing suite JSON: {exc}")
             continue
@@ -396,10 +505,14 @@ def verify_bundle(
             errors.append(
                 f"[{suite_name}] Suite git_sha={suite_data.get('git_sha')!r} != manifest git_sha={manifest_sha!r}"
             )
+        for field in ("git_ref", "workflow_run_id"):
+            if suite_data.get(field) != manifest.get(field):
+                errors.append(f"[{suite_name}] Suite {field} does not match manifest {field}")
         if not ISO_UTC_RE.match(str(suite_data.get("generated_at_utc", ""))):
             errors.append(f"[{suite_name}] Invalid generated_at_utc")
-        if float(suite_data.get("duration_ms", -1)) < 0:
-            errors.append(f"[{suite_name}] Negative duration_ms")
+        duration = suite_data.get("duration_ms")
+        if type(duration) not in (int, float) or not 0 <= duration < float("inf") or duration != entry.get("duration_ms"):
+            errors.append(f"[{suite_name}] Invalid or inconsistent duration_ms")
         if suite_data.get("errors"):
             errors.append(f"[{suite_name}] Non-empty errors list: {suite_data.get('errors')}")
 
@@ -410,7 +523,7 @@ def verify_bundle(
             for chk in checks:
                 if not isinstance(chk, dict) or chk.get("status") != "PASS":
                     errors.append(f"[{suite_name}] Check failed: {chk}")
-            if int(entry.get("checks_total", -1)) != len(checks) or int(entry.get("checks_passed", -1)) != len(checks):
+            if counter(entry, "checks_total") != len(checks) or counter(entry, "checks_passed") != len(checks):
                 errors.append(
                     f"[{suite_name}] Manifest check counts ({entry.get('checks_passed')}/{entry.get('checks_total')}) "
                     f"do not match suite checks ({len(checks)})"
@@ -428,42 +541,66 @@ def verify_bundle(
                 a_name = str(art.get("name", ""))
                 a_path = str(art.get("path", ""))
                 a_sha = str(art.get("sha256", ""))
-                a_size = int(art.get("size_bytes", 0))
-                if not a_name or not a_path or not SHA256_RE.match(a_sha) or a_size <= 0:
+                a_size = art.get("size_bytes", 0)
+                if not a_name or not a_path or not SHA256_RE.match(a_sha) or type(a_size) is not int or a_size <= 0:
                     errors.append(f"[{suite_name}] invalid artifact record: {art}")
                     continue
                 base_name = Path(a_name).name
                 for cand_rel in (a_path, f"extras/{base_name}", f"sbom/{base_name}"):
                     local_art = is_safe_relative_path(bundle_root, cand_rel)
                     if local_art is not None and local_art.is_file():
-                        if sha256_file(local_art) != a_sha:
+                        if local_art.stat().st_size != a_size or sha256_file(local_art) != a_sha:
                             errors.append(f"[{suite_name}] Tampered artifact on disk: {cand_rel}")
 
-        verify_suite_domain_invariants(suite_name, suite_data, mode, errors)
+        try:
+            verify_suite_domain_invariants(suite_name, suite_data, mode, errors)
+        except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+            errors.append(f"[{suite_name}] Invalid domain metrics: {exc}")
 
-    # In main/release modes, when extras/ companion directory exists, cross-verify exact companion SHA-256 digests
-    extras_dir = bundle_root / "extras"
-    if mode in ("main", "release") and extras_dir.is_dir():
-        companion_checks = [
-            ("formal-proofs", "evidence.json", lambda m: str(m.get("formal_evidence_sha256", ""))),
-            ("security", "cobordum-cyclonedx.json", lambda m: str(m.get("sbom_sha256", ""))),
-            ("container", "trivy-container.json", lambda m: str((m.get("trivy") or {}).get("report_sha256", ""))),
-        ]
-        for s_name, fname, getter in companion_checks:
-            fpath = extras_dir / fname
-            if fpath.is_file() and s_name in seen_suites:
-                expected_sha = getter(seen_suites[s_name].get("metrics", {}) or {})
-                disk_sha = sha256_file(fpath)
-                if not expected_sha or disk_sha != expected_sha:
-                    errors.append(
-                        f"[{s_name}] Companion artifact extras/{fname} digest mismatch "
-                        f"(disk={disk_sha} expected={expected_sha})"
-                    )
+    # The offline check enforces the same companion inventory as the CD job.
+    if mode in ("main", "release"):
+        # Connect the artifact tested on each native runner to the exact
+        # repository and child digest observed after merging the OCI index.
+        for platform in ("linux/amd64", "linux/arm64"):
+            name = "container-" + platform.split("/")[1]
+            if name not in seen_suites or "container" not in seen_suites:
+                continue  # Required suites are checked below.
+            try:
+                native = seen_suites[name]["metrics"]
+                ghcr = seen_suites["container"]["metrics"]["ghcr"]
+                ref = f"{ghcr['image']}@{ghcr['platform_digests'][platform]}"
+                if (native["runtime_manifest"] != ref or not SHA256_RE.fullmatch(native["runtime_sha256"])
+                        or native["published_runtime_sha256"] != native["runtime_sha256"]):
+                    errors.append(f"[{name}] Published runtime differs from tested image")
+            except (TypeError, KeyError) as exc:
+                errors.append(f"[{name}] Missing or invalid runtime evidence: {exc}")
+
+        for suite, filename, metric in (
+            ("formal-proofs", "evidence.json", "formal_evidence_sha256"),
+            ("security", "cobordum-cyclonedx.json", "sbom_sha256"),
+            ("container", "trivy-container.json", "report_sha256"),
+            ("container", "container-spdx.json", "spdx_sha256"),
+        ):
+            rel = f"extras/{filename}"
+            path = is_safe_relative_path(bundle_root, rel)
+            if path is None or not path.is_file():
+                errors.append(f"[{suite}] Missing required companion {rel}")
+                continue
+            if suite not in seen_suites:
+                continue  # Required suites are checked below.
+            try:
+                metrics = seen_suites[suite]["metrics"]
+                expected = metrics["trivy"][metric] if metric == "report_sha256" else metrics[metric]
+                observed = container_spdx_sha256(path, metrics) if metric == "spdx_sha256" else sha256_file(path)
+                if observed != expected:
+                    errors.append(f"[{suite}] Companion artifact {rel} digest mismatch")
+            except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+                errors.append(f"[{suite}] Invalid companion {rel}: {exc}")
 
     # Reject untracked *.json files sitting in bundle_root/suites/
     suites_dir = bundle_root / "suites"
     if suites_dir.is_dir():
-        for on_disk in sorted(suites_dir.glob("*.json")):
+        for on_disk in sorted(suites_dir.rglob("*.json")):
             if on_disk.resolve() not in referenced_suite_paths:
                 errors.append(f"Untracked suite file in suites/ not listed in manifest: {on_disk.name}")
 
@@ -481,16 +618,6 @@ def verify_bundle(
                 errors.append(f"Missing required binary smoke suite: {key}")
     elif not binary_suites:
         errors.append(f"Mode={mode} requires at least one binary-<target> smoke suite")
-
-    # In main/release mode, if container summary skipped runtime, require BOTH native per-arch runtime suites
-    if mode in ("main", "release") and "container" in seen_suites:
-        c_metrics = seen_suites["container"].get("metrics", {}) or {}
-        if c_metrics.get("non_root_uid", -1) == -1:
-            for arch_suite in ("container-amd64", "container-arm64"):
-                if arch_suite not in seen_suites:
-                    errors.append(
-                        f"Missing per-arch runtime container suite {arch_suite} (required when container summary skipped runtime)"
-                    )
 
     return errors
 

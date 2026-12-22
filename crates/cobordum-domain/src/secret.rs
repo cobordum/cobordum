@@ -1,3 +1,8 @@
+mod material;
+pub use material::{
+    OAuthRefresh, SecretMaterial, check_access_token_expiry, set_access_token_expiry,
+};
+
 use crate::error::{DomainError, DomainResult};
 use crate::public_id::PublicId;
 use chrono::{DateTime, Utc};
@@ -129,8 +134,15 @@ pub fn validate_secret_payload(
                     "oauth_token_set secret requires 'access_token'",
                 ));
             }
+            if payload
+                .get("access_token_expires_at")
+                .is_some_and(|s| DateTime::parse_from_rfc3339(s).is_err())
+            {
+                return Err(DomainError::validation("invalid access token expiration"));
+            }
             let allowed = [
                 "access_token",
+                "access_token_expires_at",
                 "refresh_token",
                 "id_token",
                 "client_secret",

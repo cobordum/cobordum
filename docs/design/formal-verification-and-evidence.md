@@ -1,10 +1,9 @@
 # Formal Verification & Fail-Closed CI/CD Evidence
 
-This document describes Cobordum's two complementary assurance layers:
-1. **Formal Verification**: **67 machine-checked Z3 SMT-LIB2 theorems** across **9 proof files** (`formal/proof_01`–`proof_09`), proving safety, isolation, non-interference, and termination invariants mathematically over Cobordum's core state machines, multi-agent swarms, Open Factory Spec v0.2.0 compiler/runtime, and policies.
-2. **Fail-Closed CI/CD & Tamper-Evident Evidence**: A Python-stdlib-only verification harness (`scripts/ci/*`) and least-privilege GitHub Actions pipeline (`.github/workflows/*`) that aggregates SHA-256-fingerprinted JSON evidence suites across code quality, formal proofs, Kubernetes/OpenAPI contracts, PostgreSQL 17 integration, multi-OS binaries, native multi-arch distroless containers, SBOMs, and SLSA attestations.
+The core suite runs 67 Z3 queries across nine SMT-LIB2 files. Additional [review models](../../review/formal) cover claims, transactions, admission, scheduling and recovery. The [runner](../../review/verify.py) checks for reachable premises and compares selected functions with the compiled Rust implementation.
 
-Related documentation:
+The [evidence harness](../../scripts/ci) uses the Python standard library to collect and verify code quality, formal checks, infrastructure, PostgreSQL, binary and release results. The separate [HTTP replay](../../review/http_contracts.py) needs [additional Python packages](../../review/requirements.txt).
+
 - [Documentation Index](../README.md) · [Project Overview](../../README.md)
 - [Getting Started](../getting-started.md) · [Multiple Installations, Tenants & Machines](../multi-installation.md) · [Building Software Factories](../software-factories.md)
 - [System Architecture](./architecture.md) · [Security & Dual-Sandbox Design](./security-and-dual-sandbox.md)
@@ -13,31 +12,46 @@ Related documentation:
 
 ## 1. Z3 Formal Verification Suite (9 Files, 67 Theorems)
 
-Every proof file under `formal/` uses SMT-LIB2 `(set-logic ALL)` and encodes negated safety/liveness properties: Z3 returning **`unsat`** proves that **zero counterexamples exist** across the entire modeled domain. To prevent vacuous axiom systems, both `formal/proof_08_swarm_multiagent.smt2` (`8h_swarm_axioms_nontrivial_reachability`) and `formal/proof_09_open_factory.smt2` (`9l_ofs_axioms_nontrivial_reachability`) include explicit non-vacuity and reachability sanity checks refuting denial of concrete valid configurations.
+Each query under `formal/` asks Z3 whether a counterexample exists. An **`unsat`** answer rules out counterexamples within the model and its assumptions. The reachability checks `8h` and `9l` also exercise specific admitted configurations.
+
+`make review` runs this suite and [the review runner](../../review/verify.py). The runner pins the expected answers for [additional models](../../review/formal) and checks that every negative query there, plus 62 of the original theorems, is satisfiable immediately before its final assertion. The five audit-chain queries use quantified axioms over infinite sorts and are excluded from this prefix check. A satisfiable prefix can still leave an individual branch unreachable. The runner also compares selected functions with [compiled Rust observations](../../crates/cobordum-domain/examples/proof_cases.rs). Agreement holds on those inputs. The SQL, asynchronous workers and external services need separate integration tests.
+
+The JSON form, `python3 review/verify.py --json`, reports each review model’s SHA-256 digest, expected SAT witnesses, UNSAT results and SAT prefix checks. It also reports the core premise count and row count for every compiled comparison group. The [evidence checker](../../scripts/ci/review_evidence.py) compares `metrics.review` in `suites/formal-proofs.json` with the checkout’s model files, `review/expected.json` and comparison inventory. Use the same sources when replaying a bundle offline. Check IDs must be unique within a suite. Repeated JSON fields and unsuccessful proof commands invalidate a pass.
+
+### Checking the runtime contracts
+
+Run `make review` for the core proofs, review models and compiled comparisons. For a live HTTP replay with scripted loopback services, run these commands from the repository root in an activated Python 3.10+ virtual environment.
+
+```sh
+python3 -m pip install -r review/requirements.txt
+make api-contracts
+```
+
+The replay uses a temporary SQLite installation. The PostgreSQL CI job repeats it against a fresh database. To reproduce that step with the default Cargo target directory, set `COBORDUM_TEST_POSTGRES_URL` to a new disposable PostgreSQL database and run `python3 review/http_contracts.py --postgres`. Run `make postgres-test` for independent connection pools and processes on a disposable database. Do not use a deployed installation for these tests. The runner requires a successful Cargo exit and each expected test name exactly once. An empty filter result fails.
 
 ### Execution & Integrity Harness (`./formal/run_proofs.sh` & `formal/evidence.json`)
 
 Running `./formal/run_proofs.sh` (or `make proofs`) executes Z3 against all 9 proof files and emits `formal/evidence.json` (`schema_version: "1.0.0"`):
 - Computes the exact SHA-256 digest of each `.smt2` source file.
-- Counts every non-comment `(check-sat)` invocation in the SMT-LIB2 source and asserts `unsat_count == expected_check_sats > 0`, `sat_count == 0`, `unknown_count == 0`, `error_count == 0`, empty `stderr`, and zero unexpected output lines.
-- Verified with Z3 (`67/67 unsat` in ~86 ms total; see `formal/evidence.json` and CI check `formal-proofs`).
+- Requires one unique theorem ID per query. The collector checks IDs and descriptions in source order, all results `unsat`, clean solver exits and no unexpected output.
+- Set `COBORDUM_PROOF_OUTPUT` to place the report outside the source tree. The collector's `--use-existing` option only checks an existing report. A complete CI bundle requires fresh solver and Rust comparisons.
 
 ### Complete Breakdown of All 9 Proof Files & 67 Theorems
 
 #### Proof 1 — Agent Execution State Machine (`formal/proof_01_state_machine.smt2`, 8 theorems)
 
-Models `crates/cobordum-domain/src/execution.rs` (`SelectNext`, `ToolCallState`, cancellation watermarks):
+The [execution probe](../../crates/cobordum-domain/examples/proof_cases/execution.rs) compares every field of `SelectionResult` on 8,408 validated inputs and checks all 36 pairs of `ToolCallState` values. [The domain selector](../../crates/cobordum-domain/src/execution.rs) prioritizes Initial, Retry, Semantic, Config, Tools, OutputLimit and Checkpoint after batch and steering decisions. A future deadline retains priority over queued input. The head updates are a specification with fresh event numbers. The live worker has its own queue, lease and interaction paths.
 
 | Theorem ID | Verified Invariant (`unsat`) |
 |---|---|
-| `1a_determinism` | `SelectNext` is deterministic: identical `ExecutionView` inputs never yield distinct `WorkKind`s. |
-| `1a_totality` | `SelectNext` is total: every valid state view maps to a defined `WorkKind`. |
-| `1b_mutual_exclusion_base` | Initial state satisfies `!(pending_tool_output && pending_output_limit)`. |
-| `1b_mutual_exclusion_inductive` | All state transitions preserve `!(pending_tool_output && pending_output_limit)`. |
-| `1c_priority_dominance` | An active incomplete `ToolBatch` strictly preempts `Steering` input admission and all Model candidates 1..7. |
-| `1d_crash_recovery_non_reexecution` | Completed or lease-reaped tool calls can never transition back to `Ready` or `Running`. |
-| `1e_stop_sequence_monotonic` | `stop_sequence` is monotonically non-decreasing across all transitions. |
-| `1e_canceled_batch_never_reselected` | Once `EvCancel` advances `stop_sequence > batch_seq`, the canceled tool batch is never reselected. |
+| `1a_determinism` | Equal views and clocks cannot choose distinct tasks or results. |
+| `1a_totality` | The ordered selector always returns a witness for the minimum eligible rank. |
+| `1b_mutual_exclusion_base` | Initial sequence numbers fit in range and the batch and output-limit pointers are empty. |
+| `1b_mutual_exclusion_inductive` | Every modeled head update preserves exclusion of simultaneous batch and output-limit pointers. |
+| `1c_priority_dominance` | A live incomplete batch on an active agent runs or waits ahead of steering, model and queue. |
+| `1d_crash_recovery_non_reexecution` | A committed interruption completes a running call. No completed call admits another state transition. |
+| `1e_stop_sequence_monotonic` | Head updates preserve sequence bounds and never decrease `stop_sequence`. |
+| `1e_canceled_batch_never_reselected` | Cancellation establishes a cutoff preserved by arbitrary later updates. Both tool dispatch and continuation exclude that batch. |
 
 #### Proof 2 — Dual-Sandbox Contract Broker & Taint Containment (`formal/proof_02_dual_sandbox.smt2`, 6 theorems)
 
@@ -67,13 +81,13 @@ Models `crates/cobordum-domain/src/rbac.rs`:
 
 #### Proof 4 — Tool Permission Lattice (`formal/proof_04_permissions.smt2`, 6 theorems)
 
-Models `crates/cobordum-domain/src/permission.rs` (`AlwaysDeny > AlwaysAsk > AlwaysAllow`):
+The policy model holds the tool ID and effective policy fixed while answers can arrive on different steps. The [compiled checks](../../crates/cobordum-domain/examples/proof_cases/governance.rs) compare normalized forms and approval decisions from [interaction.rs](../../crates/cobordum-domain/src/interaction.rs). The main probe checks both callers against `ToolPermission::evaluate_transition`. Layer composition is a specification. The application separately checks live configuration, guardrails and storage claims.
 
 | Theorem ID | Verified Invariant (`unsat`) |
 |---|---|
 | `4a_deny_dominance_direct` | An `AlwaysDeny` tool can never reach `Ready` or `Running` regardless of caller or human approval. |
 | `4a_deny_dominance_lattice` | Any `AlwaysDeny` layer in org/project/tool policy composition blocks `Ready` and `Running`. |
-| `4b_ask_necessity` | An `AlwaysAsk` tool can only reach `Ready`/`Running` with resolved permission interaction option `0` (Allow). |
+| `4b_ask_necessity` | An `AlwaysAsk` tool can reach `Ready` or `Running` only after a matching, normalized Allow. A concrete approval after waiting succeeds. |
 | `4c_caller_program_no_bypass` | `caller = program` (`cobordum-daemon call`) cannot bypass `always_deny` or unapproved `always_ask`. |
 | `4c_caller_equivalence` | `CallerModel` and `CallerProgram` yield identical permission state transitions. |
 | `4d_lattice_monotonicity` | Policy join is associative, commutative, and monotonically non-weakening. |
@@ -92,15 +106,15 @@ Models `crates/cobordum-domain/src/audit.rs`:
 
 #### Proof 6 — Context Compaction Boundaries (`formal/proof_06_compaction.smt2`, 5 theorems)
 
-Models `crates/cobordum-domain/src/compaction.rs`:
+The [planner](../../crates/cobordum-domain/src/compaction.rs) filters safe event boundaries and keeps the first prefix closest to the requested token target. The proof follows an arbitrary supplied interval through each scan step, allowing every other interval to block the same cut. A caller that omits an interval cannot rely on its protection. The [compiled probe](../../crates/cobordum-domain/examples/proof_cases/compaction.rs) checks the boundary validator and three-event scans with overlapping, nested and open intervals, ties and integer limits.
 
 | Theorem ID | Verified Invariant (`unsat`) |
 |---|---|
 | `6a_cumulative_continuity` | Every valid compaction plan satisfies `start == prior_summarized_through + 1`. |
 | `6a_consecutive_no_gap_no_overlap` | Consecutive compaction plans have zero gap, zero overlap, and strictly advance. |
 | `6b_verbatim_opening_protection` | When `opening_requires_verbatim = true`, `end < opening_seq` always holds. |
-| `6c_atomic_group_single` | No valid compaction plan splits an atomic `(tool_call, tool_result)` group. |
-| `6c_atomic_groups_universal_disjoint` | Snapping before a straddled group preserves **all** disjoint atomic groups and the verbatim opening. |
+| `6c_atomic_group_single` | Neither the prior cut nor the end of the new window splits a supplied atomic group. |
+| `6c_atomic_groups_universal_disjoint` | Every scan step preserves all groups and keeps the first nearest safe prefix. The historical ID remains, and the proof now allows overlap. |
 
 #### Proof 7 — Guardrails, Bounded Self-Recursive Learning & Daemon Isolation (`formal/proof_07_guardrails_learning.smt2`, 7 theorems)
 
@@ -118,7 +132,9 @@ Models `crates/cobordum-domain/src/guardrails.rs`, `learning.rs`, `eval.rs`, and
 
 #### Proof 8 — Multi-Agent Swarms, Inter-Agent Auth & Taint Non-Laundering (`formal/proof_08_swarm_multiagent.smt2`, 12 theorems)
 
-Models `crates/cobordum-domain/src/swarm.rs`, `sandbox_contract.rs`, and `crates/cobordum-app/src/swarm_service.rs`:
+The [compiled checks](../../crates/cobordum-domain/examples/proof_cases/governance.rs) compare the decision table for peer access and lineage with [swarm.rs](../../crates/cobordum-domain/src/swarm.rs). They exercise all 512 dependency graphs and all 64 parent maps on three named agents. The general proofs assume a valid topological order for accepted graphs and complete traversal for cascading archive.
+
+The [workflow model](../../review/formal/workflows.smt2) also checks how child pauses and failures affect the swarm outcome. Its [Rust comparisons](../../crates/cobordum-domain/examples/proof_cases/workflows.rs) cover all 56 participant states and all nine pairs of outcomes. The remaining queries model admission limits, denied tool calls, turn settlement and learning publication. They assume serialized admission and atomic writes. The [storage tests](../../crates/cobordum-adapters/tests/storage_transactions.rs) exercise those assumptions across independent connection pools.
 
 | Theorem ID | Verified Invariant (`unsat`) |
 |---|---|
@@ -127,10 +143,10 @@ Models `crates/cobordum-domain/src/swarm.rs`, `sandbox_contract.rs`, and `crates
 | `8c_no_message_to_archived_agent` | `SendMessage` is never authorized when `target_is_active` is `false`, regardless of relation. |
 | `8d_spawn_quota_hard_bounds` | `check_spawn_quota` strictly enforces `MAX_SUBAGENT_DEPTH` (`8`), `MAX_SWARM_AGENTS` (`64`), `max_subagents`, and `max_instances`. |
 | `8e_subagent_privilege_stripping_and_depth_cap` | `derive_subagent_config` strips privileged and depth-cap tools from both `definition.tools` and `effective_tools`, preserved across recompilation and `depth + 1`. |
-| `8f_swarm_dag_strict_acyclicity` | Kahn topological rank postcondition `dep(u, v) => rank(v) < rank(u)` forbids self-loops, 2-cycles, 3-cycles, and 4-cycles. |
+| `8f_swarm_dag_strict_acyclicity` | Under `dep(u, v) => rank(v) < rank(u)`, induction over nonempty paths excludes cycles of any finite length. |
 | `8g_cascade_archive_no_active_orphans` | Cascading archive of a target and all descendants leaves zero `Active` agents in the target's subtree. |
 | `8h_swarm_axioms_nontrivial_reachability` | **Non-vacuity check**: concrete valid coordinator→child spawn, peer read/message, ancestor stop, and sub-cap config derivation are simultaneously permitted. |
-| `8i_taint_monotonic_no_laundering` | `join_taint` is strictly monotonic and `Untrusted`-absorbing; no multi-hop spawn/message chain can downgrade `Untrusted` taint. |
+| `8i_taint_monotonic_no_laundering` | `join_taint` is monotone and idempotent. A chain of joins cannot downgrade `Untrusted` taint. |
 | `8j_swarm_all_peers_strict_swarm_isolation` | An `all_peers = true` swarm agent never authorizes `List`, `Read`, `SendMessage`, or `Stop` on a same-project non-descendant outside `swarm_profiles`. |
 | `8k_archived_irreversible_under_inflight_turn` | Once reloaded storage state is `StArchived`, no in-flight turn completion or tool attempt can resurrect `StActive` or permit `spawn_agent`. |
 | `8l_sandbox_mode_upgrade_only` | Across CLI, manifest, and agent layers, any `SmDualSandbox` forces effective mode `SmDualSandbox` (never downgraded). |
@@ -143,7 +159,7 @@ Models `crates/cobordum-domain/src/open_factory.rs` and `crates/cobordum-app/src
 |---|---|
 | `9a_single_effective_foreman_and_root_exclusivity` | Executable `foreman_and_root_valid` enforces a unique effective foreman, foreman-owned root blueprint scope, and zero foreman nesting. |
 | `9b_blueprint_worker_containment_acyclic` | Kahn topological rank forbids 1-cycle, 2-cycle, 3-cycle, and 4-cycle worker containment across nested blueprint scopes. |
-| `9c_blueprint_start_never_end_and_end_reachable` | Finite-hop `dist_to_end` enforces `start.to != end` and forbids edgeless or non-terminating scopes. |
+| `9c_blueprint_start_never_end_and_end_reachable` | The start has a nonempty route to the end. Strictly descending witness ranks exclude disconnected cycles from reachability. Execution can still take a loop until the transition budget runs out. |
 | `9d_blueprint_bounded_transition_termination` | Blueprint stage transitions strictly respect default budget `32`, hard cap `128`, and reject zero budgets. |
 | `9e_scorer_isolation_from_worker_defaults` | Scorer `model`, `runner`, `secrets`, and `mcpServers` never inherit from `workerDefaults` under tri-state overrides. |
 | `9f_factory_hooks_non_removable_and_deny_dominance` | Symmetric worker + factory hook safety, capability failure, `onAsk: fail_run => !allowed`, and non-strict diagnostic semantics. |
@@ -206,10 +222,10 @@ flowchart LR
   - macOS (`macos-15` with Rosetta 2 smoke-testing x86_64): `aarch64-apple-darwin` (deployment target `11.0`), `x86_64-apple-darwin` (`10.15`) + raw daemon installers **`cobordum-daemon-darwin-arm64`**, **`cobordum-daemon-darwin-amd64`**.
   - Windows (`windows-2025`): `x86_64-pc-windows-msvc` (`.zip`).
 - **`docker`** (calls `_reusable-docker-publish.yml`):
-  - **`build-and-test-arch`**: native builds on `ubuntu-24.04` (`linux/amd64`) and `ubuntu-24.04-arm` (`linux/arm64`) using `Dockerfile` (multi-stage static musl into digest-pinned `gcr.io/distroless/static-debian13:nonroot`, UID `65532`). Runs **pre-push Trivy + Postgres 17 E2E + PQC `audit-verify` gate BEFORE logging into GHCR**; only passing images are pushed by digest with BuildKit provenance (`mode=max`) and SBOM.
-  - **`merge-index`**: merges verified amd64 + arm64 digests into a multi-arch OCI index (`:main`, `:edge`, `:sha-<short>` on `main`; `:vX.Y.Z`, `:X.Y`, `:X`, and `:latest` only on stable non-prerelease tags).
-  - **`verify-and-sbom`**: isolated read-only job (`packages: read` only, zero OIDC tokens) running Trivy on the merged GHCR index, verifying multi-arch OCI manifest via `collect_container_evidence.py`, and generating an **SPDX JSON SBOM** (`container-spdx.json`) via Syft (`anchore/sbom-action`).
-  - **`attest-container`**: dedicated job holding `id-token: write` + `attestations: write` solely for official GitHub actions (`actions/attest-build-provenance` + `actions/attest-sbom` pushed to GHCR).
+  - **`build-and-test-arch`**: native builds on `ubuntu-24.04` (`linux/amd64`) and `ubuntu-24.04-arm` (`linux/arm64`) using `Dockerfile` (multi-stage static musl into digest-pinned `gcr.io/distroless/static-debian13:nonroot`, UID `65532`). Runs Trivy, Postgres 17 E2E and PQC `audit-verify` on a locally loaded image before logging into GHCR. A second build publishes by digest with BuildKit provenance (`mode=max`) and SBOM. The job pulls the published platform manifest by digest and compares its Docker configuration, platform and ordered uncompressed layers with the tested image before handing the index to the merge job.
+  - **`merge-index`**: merges the published amd64 and arm64 digests into a multi-arch OCI index (`:main`, `:edge`, `:sha-<short>` on `main`; `:vX.Y.Z`, `:X.Y`, `:X`, and `:latest` only on stable non-prerelease tags).
+  - **`verify-and-sbom`**: isolated read-only job (`packages: read` only, zero OIDC tokens) running Trivy on the merged GHCR index, verifying multi-arch OCI manifest via `collect_container_evidence.py`, and generating an **SPDX JSON SBOM** (`container-spdx.json`) via Syft (`anchore/sbom-action`). A single Syft scan may describe only the platform selected by the runner. Registry tags already exist at this point, before this job and the CD evidence gate finish.
+  - **`attest-container`**: dedicated job holding `id-token: write` + `attestations: write` solely for official GitHub actions (`actions/attest-build-provenance` + `actions/attest-sbom` pushed to GHCR). Provenance names the merged index. The SBOM attestation names the exact index or child manifest described by Syft. The release manifest records `container.spdx_subject_digest`. The offline verifier checks that both native runtime receipts match the merged repository and platform digests.
 - **`CD Fail-Closed Evidence Gate` (`cd-evidence-gate`)**: aggregates all suites + companion artifacts (`evidence.json`, `cobordum-cyclonedx.json`, `container-spdx.json`, `trivy-container.json`), uploads a 90-day evidence bundle, and runs `verify_evidence.py` across all 7 expected binary targets.
 - **`publish-release`**: runs **only** if `cd-evidence-gate` succeeds (never `if: always()`). Invokes `package_release.py manifest` to assemble `release-manifest.json` + `SHA256SUMS.txt` (cross-checked against binary suite SHA-256 digests), cleans stale rolling `edge` assets on `main`, publishes the GitHub Release with `SUMMARY.md` as release body, and runs `actions/attest-build-provenance` over all archives, raw daemon binaries, `SHA256SUMS.txt`, `release-manifest.json`, and `evidence-manifest.json`.
 
@@ -231,17 +247,18 @@ All scripts under `scripts/ci/` depend **solely on Python 3 stdlib** (zero `pip`
 |---|---|
 | `evidence_lib.py` | Shared schema `v1.0.0` envelope builder, SHA-256 hashing, secret redaction, canonical `compute_manifest_fingerprint`, and CycloneDX SBOM generator. |
 | `collect_rust_quality.py` | Runs `rustfmt`, `clippy -D warnings`, `hexagonal_domain_purity` (verifying zero forbidden deps in `cobordum-domain`), `unsafe_code_forbid` across all 7 crates, and per-crate `cargo test`. |
-| `collect_formal_proofs.py` | Executes `./formal/run_proofs.sh` and checks `formal/evidence.json` integrity (`>= 9` files including `proof_09_open_factory.smt2`, `>= 67` theorems, per-file sum equality, 100% `unsat`, valid SHA-256 digests). |
+| `collect_formal_proofs.py` | Verifies the 67 Z3 checks and proof digests, then runs `review/verify.py` for model controls, expected witnesses and comparisons with compiled Rust. |
 | `collect_infra_contracts.py` | Validates all 4 Kustomize overlays (`base`, `local-kind`, `production` dual-sandbox, `gateway-api`), zero Nginx coupling, hardened security contexts, metrics route isolation, OpenAPI duplicate/ref checks, and `cobordum validate --json` on all `examples/*.yaml` plus `examples/open-factory`. |
 | `collect_postgres_integration.py` | Tests idempotent `cobordum migrate`, fail-closed `audit-verify` without key, live `:8000` API + `:9090` isolated metrics (`404` on `:8000/metrics`), `/readyz` PQC signer `Ed25519+ML-DSA-65`, and read-only `audit-verify --pqc-public-key-file`. |
 | `collect_security.py` | Enforces `verify_rsa_uncompiled`, `.cargo/audit.toml` / `deny.toml` ignore allowlists, `cargo-audit`, `cargo-deny`, and CycloneDX SBOM output. |
-| `collect_binary_smoke.py` | Verifies archive/binary SHA-256 digests, static ELF linking on musl targets, `--version`, offline manifest validation, and smoke tests. |
+| `collect_binary_smoke.py` | Checks archive and binary digests, musl static linking, versions and manifests. Linux and macOS also run the served installer with local files and `--no-start`, including a bad-checksum case. |
+| `postgres_pools.py` | Runs the PostgreSQL transaction tests against the explicit test database. The collector records each passing name and the Cargo exit code under `metrics.pool_tests` when invoked with `--with-pool-tests`. |
 | `collect_container_evidence.py` | Validates OCI metadata, UID `65532` non-root, distroless no-shell, Trivy zero `CRITICAL`/`HIGH`/secrets, live Postgres 17 E2E, isolated metrics, fail-closed `audit-verify`, and graceful `SIGTERM` exit `0`. |
-| `collect_evidence.py` | Aggregates all `suites/*.json` into `evidence-manifest.json` with `manifest_fingerprint_sha256`. |
+| `collect_evidence.py` | Aggregates suite JSON files and applies the same bundle checks as the verifier before reporting a pass. Suites must agree on commit, ref and workflow run. |
 | `verify_evidence.py` | Fail-closed verifier validating schema, `manifest_fingerprint_sha256`, every suite SHA-256 & `git_sha`, required suite sets by mode (`local`, `pr`, `main`, `release`), required check IDs, and domain-specific invariants. |
 | `render_evidence_summary.py` | Renders human-readable Markdown `SUMMARY.md` for GitHub Job Summaries, PR comments, and Release notes. |
 | `check_workflows.py` | Static linter enforcing 40-char action SHA pinning, `permissions: {}`, job-level reusable workflow permissions, `persist-credentials: false`, zero `${{ }}` in `run:`, and `@sha256:` image digests in workflows and `Dockerfile`. |
-| `package_release.py` | Builds reproducible `.tar.gz`/`.zip` archives, raw daemon installer binaries, `SHA256SUMS.txt`, and `release-manifest.json` cross-checked against binary smoke evidence. |
+| `package_release.py` | Checks the target inventory, archives, raw daemon installers and their `.sha256` files. Release assembly compares both binary digests and sizes with smoke evidence and includes the checksum files in `SHA256SUMS.txt`. |
 | `test_evidence_tools.py` | Self-test unit suite verifying that tampering with any digest, theorem count, Trivy count, workflow pin, or manifest fingerprint is rejected fail-closed. |
 | `run_local_evidence.sh` | Runs the local evidence workflow end-to-end and outputs `target/evidence/evidence-manifest.json` + `SUMMARY.md`. |
 
@@ -250,5 +267,11 @@ All scripts under `scripts/ci/` depend **solely on Python 3 stdlib** (zero `pip`
 ```sh
 make evidence-test   # Run Python stdlib unit self-tests (scripts/ci/test_evidence_tools.py)
 make evidence        # Run self-tests + local fail-closed evidence bundle -> target/evidence/
-make verify          # Fast local gate: fmt, clippy, tests, 67 Z3 proofs, K8s overlays
+make verify          # fmt, clippy, tests, Z3 and Rust comparisons, overlays and evidence self-tests
 ```
+
+Set `CARGO_TARGET_DIR` to keep the build and its evidence in a separate directory. A successful run publishes `evidence/SUMMARY.md` and `evidence/evidence-manifest.json` under that directory. Earlier bundles move to `evidence.previous.*/evidence`. Failed runs retain their diagnostics in `evidence.run.*` and leave the previous bundle in place. The POSIX installer smoke test uses `curl` with local file URLs.
+
+Local evidence distinguishes the base commit from the checkout observed during the run. The manifest includes `local_checkout` in its fingerprint. A modified checkout may include uncommitted modules. A clean label records checks at the start and end and does not freeze files during testing.
+
+The local harness clears deployment settings from its environment. To include PostgreSQL, set `COBORDUM_EVIDENCE_POSTGRES_URL` to an **isolated disposable database** before running `make evidence`. The collector migrates that database twice and runs the independent pool tests. CI uses its own ephemeral PostgreSQL service. The PR, main and release gates require the `postgres_pool_tests` check and its named results. A standalone local invocation of the collector without `--with-pool-tests` can still produce smoke-only evidence.

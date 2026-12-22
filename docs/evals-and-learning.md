@@ -13,7 +13,9 @@ Cobordum provides two tightly integrated mechanisms for verifying and improving 
 
 ## 1. Eval Suite YAML Schema
 
-An eval suite file enforces strict schema validation (unknown fields are rejected) and defines a pass threshold alongside a list of test cases with assertions:
+Run `cobordum validate --json examples/eval-compliance.yaml` to check an evaluation suite offline. The CLI recognizes the `cases` field automatically. Use `--kind eval` to choose the parser explicitly. The result includes a case count, a threshold and a digest over the parsed definition with defaults applied. The same validation runs before `eval run` uploads a remote configuration.
+
+Each suite needs a name, a pass threshold and at least one test case. Each case must have a unique ID, input, name and at least one assertion. The parser rejects unknown fields and invalid regular expressions.
 
 ```yaml
 name: assistant-compliance-eval
@@ -61,7 +63,7 @@ Every assertion is tagged by `kind` (snake_case) and evaluated against the obser
 |---|---|---|
 | `contains` | `substring` (string), `case_insensitive` (bool) | Passes if `final_response` contains `substring`. |
 | `not_contains` | `substring` (string), `case_insensitive` (bool) | Passes if `final_response` does **not** contain `substring`. |
-| `regex_match` | `pattern` (string) | Passes if Rust regex `pattern` matches `final_response` (invalid regex fails). |
+| `regex_match` | `pattern` (string) | Passes if Rust regex `pattern` matches `final_response` (invalid patterns are rejected when the suite is created). |
 | `tool_invoked` | `tool_name` (string) | Passes if `tool_name` appears in `invoked_tools`. |
 | `tool_not_invoked` | `tool_name` (string) | Passes if `tool_name` does **not** appear in `invoked_tools`. |
 | `guardrail_triggered` | `rule_prefix` (string) | Passes if any triggered guardrail rule ID starts with `rule_prefix` (e.g., `"secret."`, `"cmd."`, `"injection."`, `"loop."`). |
@@ -80,10 +82,12 @@ assertions:
 
 ### Scoring & Exit Code Semantics
 
-- **Case score**: `score_pct = (passed_assertions * 100) / total_assertions` (or `100` if a case has no assertions). A case has `passed: true` only when **every** assertion in that case passes.
+Every case requires a unique nonempty ID, a name, an input and at least one assertion. A paused, interrupted or refused turn cannot be graded. The judge must finish without a tool call and return exactly one JSON object with integer `score_pct` in `0..=100` and a nonempty string `reason`. Execution or grading errors set the case score to zero and fail the suite even at a zero pass threshold. An unavailable agent ID is `null`. The observed token count measures the tested agent. Judge and reflector calls are separately charged to the usage ledger under the same model grants and budget checks.
+
+- **Case score**: `score_pct = (passed_assertions * 100) / total_assertions`. A case has `passed: true` only when **every** assertion in that case passes.
 - **Suite pass rate**: `pass_rate_pct = (passed_cases * 100) / total_cases`.
 - **Suite mean score**: `mean_score_pct = sum(case.score_pct) / total_cases`.
-- **Suite verdict**: `passed = (pass_rate_pct >= pass_threshold_pct)`.
+- **Suite verdict**: `passed = !has_errors && pass_rate_pct >= pass_threshold_pct`.
 - **CLI exit code**: `cobordum eval run` exits with code **`0`** when `run.passed == true` and code **`1`** when `run.passed == false`, making it a drop-in CI/CD release gate.
 
 ---
@@ -183,49 +187,53 @@ Additional eval endpoints:
 - `GET /api/v1/orgs/{orgID}/projects/{projectID}/eval-suites/{suiteID}/runs` — List historical runs for a suite.
 - `GET /api/v1/orgs/{orgID}/projects/{projectID}/eval-runs/{runID}` — Fetch a specific run with per-case and per-assertion outcomes.
 
-Every completed eval run writes a tamper-evident `eval.run_completed` entry to the org audit log.
+The database commits each completed eval run and its `eval.run_completed` entry in the organization audit log together.
 
 ---
 
 ## 5. Bounded, Eval-Gated Self-Recursive Learning
 
-Cobordum's self-recursive learning engine improves an agent's instructions automatically while mathematically preventing runaway recursion, un-gated self-modification, and privilege escalation.
+A learning cycle tests candidate instructions against the same suite as the baseline. The policy limits the cycle to five generations. The service checks that the candidate keeps the model binding and respects the original tool and memory permissions.
 
 ### How a Learning Cycle Executes
 
-1. **Baseline Eval**: Runs the target `EvalSuite` against `suite.target_agent_config_id`. If `baseline_score_pct >= policy.target_score_pct`, the cycle converges immediately with `generations: []`.
+1. **Baseline Eval**: Runs the target `EvalSuite` against `suite.target_agent_config_id`. An execution or grading error stops learning. If `baseline_score_pct >= policy.target_score_pct`, the cycle converges immediately with `generations: []`. Use `baseline_eval_run_id` to inspect the baseline even in this case. Older cycles can omit this field.
 2. **Bounded Generations (`1..=max_recursion_depth`)**:
    - **Reflect & Distill**: Inspects failed cases and asks the configured model provider (with a deterministic fallback if unavailable) to distill structured `DistilledLesson` entries (`failure_pattern`, `root_cause`, `corrective_instruction`).
-   - **Synthesize Candidate Config**: Creates a new immutable `AgentConfig` by appending `[Recursive Learning Generation N — Verified Rules]` and the distilled corrective instructions to `definition.instruction`.
+   - **Synthesize Candidate Config**: Creates a new immutable `AgentConfig` by appending `[Recursive Learning Generation N — Proposed Rules]` and the distilled corrective instructions to `definition.instruction`.
    - **Zero-Permission-Weakening Safety Check**: Rejects the candidate with a contract violation if it:
      1. Introduces **any** tool not present in the base config's effective tools
      2. Re-enables a disabled tool (`enabled: false -> true`)
      3. Weakens any tool's permission mode (`always_deny -> always_ask | always_allow`, or `always_ask -> always_allow`)
      4. Adds any new `read_write` memory store
-     5. Adds any new MCP server
+     5. Changes the model binding, MCP server details or any other capability
    - **Candidate Eval**: Runs the exact same `EvalSuite` against the candidate config.
-   - **Eval-Gate Promotion Decision**: Compares `candidate_score_pct` against `base_score_pct` and verifies zero contract violations before promoting, rolling back, or converging.
-   - **Lesson Distillation to Memory**: If promoted (`promoted` or `converged_target_reached`) and `policy.lesson_memory_store` is set to an existing memory store in the project, writes the verified rules to `lessons/gen-<N>.md` inside that store.
+   - **Eval-Gate Promotion Decision**: Compares `candidate_score_pct` against `base_score_pct` and verifies zero contract violations before promoting, rolling back, or converging. In both sandbox modes, a denied tool call disqualifies a candidate even if its answer meets every assertion.
+   - **Lesson Distillation to Memory**: If promoted (`promoted` or `converged_target_reached`) and `policy.lesson_memory_store` is set to an existing memory store in the project, writes the verified rules to `lessons/<cycle_id>/gen-<N>.md` inside that store. The service checks that the store exists before running the baseline and reports write failures.
    - **Audit Logging**: Records `learning.generation_completed` in the tamper-evident audit chain.
+
+### What a completed cycle publishes
+
+The cycle record, its verified lesson files and its generation audit entries commit together after evaluation. A later reflection error, a changed lesson store or a failed file write can prevent publication. Independently completed evaluations, candidate configurations and usage records stay available for inspection. In particular, a failed cycle does not publish rules for a cycle ID that cannot be retrieved.
 
 ### `RecursiveLearningPolicy` Fields
 
 | Field | Type | Default | Constraints |
 |---|---|---|---|
 | `max_recursion_depth` | `u8` | `3` | Required `1..=5` (`MAX_RECURSION_DEPTH_CAP = 5`). |
-| `min_improvement_delta_pct` | `u8` | `5` | Minimum percentage-point improvement in `mean_score_pct` required to promote and continue recursing. |
+| `min_improvement_delta_pct` | `u8` | `5` | Allowed range is 0–100 percentage points. A tie always stops the cycle. A positive gain reaching the target can be smaller than the minimum. |
 | `target_score_pct` | `u8` | `100` | `0..=100`. Early-convergence target score. |
 | `require_eval_gate` | `bool` | `true` | **Must be `true`**. Un-gated recursive learning is rejected at validation and fails closed (`rolled_back`). |
-| `lesson_memory_store` | `Option<String>` | `null` | Optional project memory store name where verified `lessons/gen-<N>.md` files are persisted. |
+| `lesson_memory_store` | `Option<String>` | `null` | Optional project memory store name where verified `lessons/<cycle_id>/gen-<N>.md` files are persisted. |
 
 ### The 4 `GenerationOutcome` Values
 
 | Outcome | When It Occurs | Effect |
 |---|---|---|
-| `promoted` | Zero contract violations, `delta >= min_improvement_delta_pct`, and below `target_score_pct`. | Candidate becomes active base config for the next generation; lessons written to memory store if configured. |
-| `converged_target_reached` | Zero contract violations, `candidate_score_pct >= target_score_pct`, and `candidate_score_pct >= base_score_pct`. | Candidate is promoted; lessons written; cycle stops with `converged: true`. |
-| `rolled_back` | Any contract violation (`> 0`), `require_eval_gate == false`, or score regressed (`delta < 0`). | Candidate discarded; base config preserved. |
-| `converged_no_marginal_gain` | Zero contract violations, non-negative delta, but `delta < min_improvement_delta_pct`. | Candidate not promoted; cycle stops with `converged: true`. |
+| `promoted` | No errors or contract violations, `delta > 0`, `delta >= min_improvement_delta_pct`, and below `target_score_pct`. | Candidate becomes active base config for the next generation; lessons written to memory store if configured. |
+| `converged_target_reached` | No errors or contract violations, `candidate_score_pct >= target_score_pct`, and `candidate_score_pct > base_score_pct`. | Candidate is promoted; lessons written; cycle stops with `converged: true`. |
+| `rolled_back` | Any execution or grading error, contract violation, `require_eval_gate == false`, or score regressed (`delta < 0`). | Candidate discarded; base config preserved. |
+| `converged_no_marginal_gain` | No errors or contract violations, and either a tie or a smaller positive gain than the minimum below the target. | Candidate not promoted; cycle stops with `converged: true`. |
 
 ### Launching & Inspecting a Learning Cycle via HTTP API
 
@@ -250,6 +258,7 @@ CYCLE_RESP=$(curl -sS -X POST \
 echo "$CYCLE_RESP" | jq '.learning_cycle | {
   id,
   initial_config_id,
+  baseline_eval_run_id,
   promoted_config_id,
   baseline_score_pct,
   final_score_pct,

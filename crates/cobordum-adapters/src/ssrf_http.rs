@@ -127,13 +127,26 @@ pub fn build_ssrf_safe_client(
     timeout: Duration,
     user_agent: &str,
 ) -> DomainResult<reqwest::Client> {
-    reqwest::Client::builder()
+    build_client_with_read_timeout(policy, timeout, None, user_agent)
+}
+
+pub(crate) fn build_client_with_read_timeout(
+    policy: SsrfPolicy,
+    timeout: Duration,
+    read_timeout: Option<Duration>,
+    user_agent: &str,
+) -> DomainResult<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
         .no_proxy()
         .dns_resolver(Arc::new(SsrfValidatingResolver::new(policy)))
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(timeout)
-        .user_agent(user_agent)
+        .user_agent(user_agent);
+    if let Some(duration) = read_timeout {
+        builder = builder.read_timeout(duration);
+    }
+    builder
         .build()
         .map_err(|e| DomainError::internal(format!("SSRF-safe HTTP client init failed: {e}")))
 }
@@ -155,6 +168,18 @@ pub fn build_ssrf_safe_client_for_url_with_ua(
     timeout: Duration,
     user_agent: &str,
 ) -> DomainResult<reqwest::Client> {
+    build_scoped_client(policy, url, timeout, None, user_agent)
+}
+
+/// A model stream has a separate inactivity deadline. Reuse all egress
+/// checks of the port-scoped client when overriding the read deadline.
+pub(crate) fn build_scoped_client(
+    policy: &SsrfPolicy,
+    url: &url::Url,
+    timeout: Duration,
+    read_timeout: Option<Duration>,
+    user_agent: &str,
+) -> DomainResult<reqwest::Client> {
     let target_port = url.port_or_known_default().unwrap_or(0);
     if target_port == 0 {
         return Err(DomainError::validation(format!(
@@ -172,7 +197,7 @@ pub fn build_ssrf_safe_client_for_url_with_ua(
             "target IP {ip}:{target_port} is blocked by SSRF policy"
         )));
     }
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .no_proxy()
         .dns_resolver(Arc::new(PortScopedSsrfResolver::new(
             policy.clone(),
@@ -181,11 +206,13 @@ pub fn build_ssrf_safe_client_for_url_with_ua(
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(timeout)
-        .user_agent(user_agent)
-        .build()
-        .map_err(|e| {
-            DomainError::internal(format!("port-scoped SSRF HTTP client init failed: {e}"))
-        })
+        .user_agent(user_agent);
+    if let Some(duration) = read_timeout {
+        builder = builder.read_timeout(duration);
+    }
+    builder.build().map_err(|e| {
+        DomainError::internal(format!("port-scoped SSRF HTTP client init failed: {e}"))
+    })
 }
 
 /// Reads an HTTP response body incrementally up to `max_bytes`, aborting early if exceeded.

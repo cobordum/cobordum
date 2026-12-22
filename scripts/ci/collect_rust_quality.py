@@ -131,7 +131,7 @@ def main() -> int:
     test_t0 = time.perf_counter()
 
     for crate in EXPECTED_WORKSPACE_CRATES:
-        rc, out, err, dur = run_cmd(
+        rc, out, _, dur = run_cmd(
             [
                 "cargo",
                 "test",
@@ -144,8 +144,13 @@ def main() -> int:
                 "e2e_ollama_",
             ],
             cwd=root,
+            # Cargo writes target headers to stderr and test summaries to stdout.
+            combine_output=True,
         )
-        parsed = parse_cargo_test_output(out + "\n" + err)
+        parsed = parse_cargo_test_output(out)
+        if not parsed["targets"] or any(t["name"] == "default" for t in parsed["targets"]):
+            tests_ok = False
+            errors.append(f"Could not attribute cargo test results to targets for {crate}")
         by_crate[crate] = {
             "exit_code": rc,
             "passed": parsed["passed"],

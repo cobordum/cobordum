@@ -6,14 +6,15 @@ use cobordum_domain::error::{DomainError, DomainResult, ErrorCode};
 use cobordum_domain::machine::SandboxProviderKind;
 use cobordum_domain::ssrf::SsrfPolicy;
 use cobordum_ports::machine_provider::{
-    LocalExecPort, MachinePoolProviderPort, ProviderRuntimeState, ProvisionOutcome,
+    LocalExecPort, MachinePoolProviderPort, ProviderRuntimeState, ProvisionError, ProvisionOutcome,
     ProvisionRequest,
 };
 use reqwest::{Method, RequestBuilder, StatusCode};
 use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt};
+mod child;
+pub use child::{SupervisedChild, read_bounded_pipe};
 
 /// Hard output ceiling (1 MiB) for local isolated command execution so a noisy child can never OOM the host.
 pub const MAX_LOCAL_EXEC_OUTPUT_BYTES: usize = 1_048_576;
@@ -316,20 +317,15 @@ impl UnifiedMachinePoolProvider {
             .collect()
     }
 
-    async fn read_json_or_empty(resp: reqwest::Response) -> DomainResult<serde_json::Value> {
+    async fn read_provider_json(resp: reqwest::Response) -> DomainResult<serde_json::Value> {
         let bytes =
             crate::ssrf_http::read_bounded_response(resp, MAX_PROVIDER_RESPONSE_BYTES).await?;
-        if bytes.is_empty() {
-            return Ok(serde_json::json!({}));
-        }
-        Ok(serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::json!({})))
-    }
-
-    async fn read_error_snippet(resp: reqwest::Response) -> String {
-        match crate::ssrf_http::read_bounded_response(resp, 16 * 1024).await {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            Err(e) => e.message,
-        }
+        serde_json::from_slice(&bytes).map_err(|_| {
+            DomainError::new(
+                ErrorCode::UpstreamUnavailable,
+                "provider returned invalid JSON",
+            )
+        })
     }
 
     fn client_for_url(&self, url: &url::Url) -> DomainResult<reqwest::Client> {
@@ -348,6 +344,7 @@ impl UnifiedMachinePoolProvider {
     fn validate_resource_id(id: &str) -> DomainResult<()> {
         if id.is_empty()
             || id.len() > 256
+            || id == "."
             || id.contains("..")
             || !id
                 .bytes()
@@ -367,22 +364,37 @@ impl UnifiedMachinePoolProvider {
         if provider == SandboxProviderKind::Docker
             && let Some(state_obj) = body.get("State")
         {
-            if let Some(st) = state_obj.get("Status").and_then(serde_json::Value::as_str) {
-                return map_runtime_state_str(st);
-            }
-            if state_obj
-                .get("Running")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-            {
-                return ProviderRuntimeState::Running;
+            // A paused Docker container can still report Running=true.
+            // Ambiguous observations must never trigger protective cleanup.
+            if state_obj.get("Dead").and_then(serde_json::Value::as_bool) == Some(true) {
+                return ProviderRuntimeState::Terminated;
             }
             if state_obj.get("Paused").and_then(serde_json::Value::as_bool) == Some(true) {
                 return ProviderRuntimeState::Inactive;
             }
-            if state_obj.get("Dead").and_then(serde_json::Value::as_bool) == Some(true) {
-                return ProviderRuntimeState::Terminated;
+            if state_obj
+                .get("Restarting")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                return ProviderRuntimeState::Transitional;
             }
+            let running = state_obj
+                .get("Running")
+                .and_then(serde_json::Value::as_bool);
+            if let Some(st) = state_obj.get("Status").and_then(serde_json::Value::as_str) {
+                let state = map_runtime_state_str(st);
+                return if state == ProviderRuntimeState::Running && running == Some(false) {
+                    ProviderRuntimeState::Unknown
+                } else {
+                    state
+                };
+            }
+            return if running == Some(true) {
+                ProviderRuntimeState::Running
+            } else {
+                ProviderRuntimeState::Unknown
+            };
         }
 
         let candidate = body
@@ -400,22 +412,9 @@ impl UnifiedMachinePoolProvider {
             .or_else(|| body.get("status"))
             .and_then(serde_json::Value::as_str);
 
-        match candidate {
-            Some(s) => map_runtime_state_str(s),
-            None => {
-                // E2B `GET /sandboxes/{id}` returns active sandbox metadata without always including a `state` key.
-                if provider == SandboxProviderKind::E2b
-                    && body
-                        .get("sandboxID")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some()
-                {
-                    ProviderRuntimeState::Running
-                } else {
-                    ProviderRuntimeState::Unknown
-                }
-            }
-        }
+        // A sandbox ID establishes identity only. Runtime protection
+        // requires a positive observation before requesting deletion.
+        candidate.map_or(ProviderRuntimeState::Unknown, map_runtime_state_str)
     }
 
     fn build_provision_payload(req: &ProvisionRequest) -> serde_json::Value {
@@ -501,7 +500,6 @@ impl UnifiedMachinePoolProvider {
                         "runtime": {
                             "image": image,
                             "memory": req.memory_mb,
-                            "cpu": req.cpu,
                             "envs": envs,
                         }
                     }
@@ -551,8 +549,7 @@ impl UnifiedMachinePoolProvider {
     fn extract_provision_outcome(
         provider: SandboxProviderKind,
         body: &serde_json::Value,
-        fallback_name: String,
-    ) -> ProvisionOutcome {
+    ) -> DomainResult<ProvisionOutcome> {
         let id = match provider {
             SandboxProviderKind::Docker => body
                 .get("Id")
@@ -585,8 +582,18 @@ impl UnifiedMachinePoolProvider {
                 .or_else(|| body.pointer("/data/id"))
                 .and_then(serde_json::Value::as_str),
         }
-        .map(str::to_owned)
-        .unwrap_or(fallback_name);
+        .ok_or_else(|| {
+            DomainError::new(
+                ErrorCode::UpstreamUnavailable,
+                "provider did not return a resource ID",
+            )
+        })?;
+        Self::validate_resource_id(id).map_err(|_| {
+            DomainError::new(
+                ErrorCode::UpstreamUnavailable,
+                "provider returned an invalid resource ID",
+            )
+        })?;
 
         let sandbox_url = body
             .get("url")
@@ -597,10 +604,10 @@ impl UnifiedMachinePoolProvider {
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
 
-        ProvisionOutcome {
-            provider_resource_id: id,
+        Ok(ProvisionOutcome {
+            provider_resource_id: id.to_owned(),
             sandbox_url,
-        }
+        })
     }
 }
 
@@ -648,17 +655,20 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
         })?;
         let status = resp.status();
         if !status.is_success() {
-            let snippet = Self::read_error_snippet(resp).await;
             return Err(DomainError::new(
-                ErrorCode::UpstreamUnavailable,
-                format!("provider {provider:?} check_connection HTTP {status}: {snippet}"),
+                if status.is_client_error() && !matches!(status.as_u16(), 408 | 429) {
+                    ErrorCode::Unprocessable
+                } else {
+                    ErrorCode::UpstreamUnavailable
+                },
+                format!("provider {provider:?} check_connection HTTP {status}"),
             ));
         }
         let _ = crate::ssrf_http::read_bounded_response(resp, 64 * 1024).await;
         Ok(())
     }
 
-    async fn provision(&self, req: ProvisionRequest) -> DomainResult<ProvisionOutcome> {
+    async fn provision(&self, req: ProvisionRequest) -> Result<ProvisionOutcome, ProvisionError> {
         if self.check_simulated_mode(&req.provider_config)? {
             return Ok(ProvisionOutcome {
                 provider_resource_id: req.allocation_name,
@@ -688,45 +698,50 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
         })?;
         let status = resp.status();
         if !status.is_success() {
-            let snippet = Self::read_error_snippet(resp).await;
             return Err(DomainError::new(
                 ErrorCode::UpstreamUnavailable,
                 format!(
-                    "provider {:?} provision failed with HTTP {status}: {snippet}",
+                    "provider {:?} provision failed with HTTP {status}",
                     req.provider
                 ),
-            ));
+            )
+            .into());
         }
-        let body = Self::read_json_or_empty(resp).await?;
-        let outcome = Self::extract_provision_outcome(req.provider, &body, req.allocation_name);
+        let body = Self::read_provider_json(resp).await?;
+        let outcome = Self::extract_provision_outcome(req.provider, &body)?;
 
-        // Docker containers are created in stopped state and MUST be started explicitly.
-        if req.provider == SandboxProviderKind::Docker {
-            Self::validate_resource_id(&outcome.provider_resource_id)?;
-            let start_url = format!("{base}/containers/{}/start", outcome.provider_resource_id);
-            let parsed_start = self
-                .ssrf
-                .validate_endpoint_url(&start_url, "machine_pool_provider")?;
-            let start_req = Self::apply_auth(
-                client.post(parsed_start.as_str()),
-                spec.auth,
-                req.credentials.as_ref(),
-            );
-            let start_resp = start_req.send().await.map_err(|e| {
-                DomainError::new(
-                    ErrorCode::UpstreamUnavailable,
-                    format!("docker container start failed: {e}"),
+        // A Docker create acknowledgement identifies a stopped resource.
+        // On failed start, compensate only for the ID actually returned.
+        if req.provider == SandboxProviderKind::Docker
+            && let Err(start) = self
+                .wake(
+                    req.provider,
+                    &req.provider_config,
+                    req.credentials.as_ref(),
+                    &outcome.provider_resource_id,
+                    None,
                 )
-            })?;
-            let st = start_resp.status();
-            if !(st.is_success() || st == StatusCode::NOT_MODIFIED) {
-                let snippet = Self::read_error_snippet(start_resp).await;
-                return Err(DomainError::new(
-                    ErrorCode::UpstreamUnavailable,
-                    format!("docker container start HTTP {st}: {snippet}"),
-                ));
+                .await
+        {
+            if let Err(cleanup) = self
+                .delete(
+                    req.provider,
+                    &req.provider_config,
+                    req.credentials.as_ref(),
+                    &outcome.provider_resource_id,
+                )
+                .await
+            {
+                tracing::warn!(id = %outcome.provider_resource_id, code = ?cleanup.code, "docker rollback failed");
+                return Err(ProvisionError {
+                    error: DomainError::new(
+                        ErrorCode::UpstreamUnavailable,
+                        "docker start and initial cleanup failed",
+                    ),
+                    pending_cleanup: Some(outcome.provider_resource_id),
+                });
             }
-            let _ = crate::ssrf_http::read_bounded_response(start_resp, 64 * 1024).await;
+            return Err(start.into());
         }
 
         Ok(outcome)
@@ -768,10 +783,9 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
             let _ = crate::ssrf_http::read_bounded_response(resp, 64 * 1024).await;
             return Ok(());
         }
-        let snippet = Self::read_error_snippet(resp).await;
         Err(DomainError::new(
             ErrorCode::UpstreamUnavailable,
-            format!("provider {provider:?} delete HTTP {status}: {snippet}"),
+            format!("provider {provider:?} delete HTTP {status}"),
         ))
     }
 
@@ -821,10 +835,9 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
             let _ = crate::ssrf_http::read_bounded_response(resp, 64 * 1024).await;
             return Ok(());
         }
-        let snippet = Self::read_error_snippet(resp).await;
         Err(DomainError::new(
             ErrorCode::UpstreamUnavailable,
-            format!("provider {provider:?} wake HTTP {status}: {snippet}"),
+            format!("provider {provider:?} wake HTTP {status}"),
         ))
     }
 
@@ -864,44 +877,14 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
             return Ok(ProviderRuntimeState::Terminated);
         }
         if !status.is_success() {
-            let snippet = Self::read_error_snippet(resp).await;
             return Err(DomainError::new(
                 ErrorCode::UpstreamUnavailable,
-                format!("provider {provider:?} observe_runtime HTTP {status}: {snippet}"),
+                format!("provider {provider:?} observe_runtime HTTP {status}"),
             ));
         }
-        let body = Self::read_json_or_empty(resp).await?;
+        let body = Self::read_provider_json(resp).await?;
         Ok(Self::parse_runtime_state(provider, &body))
     }
-}
-
-/// Reads from an async pipe up to `max_bytes`, then continues draining to EOF (discarding
-/// excess bytes) so noisy children never OOM the host AND never get killed spuriously by `SIGPIPE`.
-async fn read_bounded_pipe<R: AsyncRead + Unpin>(
-    mut reader: R,
-    max_bytes: usize,
-) -> std::io::Result<(Vec<u8>, bool)> {
-    let mut out = Vec::new();
-    let mut truncated = false;
-    let mut chunk = [0u8; 8192];
-    loop {
-        let n = reader.read(&mut chunk).await?;
-        if n == 0 {
-            break;
-        }
-        if !truncated {
-            let remaining = max_bytes.saturating_sub(out.len());
-            if remaining == 0 {
-                truncated = true;
-            } else if n > remaining {
-                out.extend_from_slice(&chunk[..remaining]);
-                truncated = true;
-            } else {
-                out.extend_from_slice(&chunk[..n]);
-            }
-        }
-    }
-    Ok((out, truncated))
 }
 
 /// Isolated local-process execution adapter implementing `LocalExecPort` (strictly gated by config).
@@ -1011,19 +994,15 @@ impl TokioLocalExecAdapter {
         cmd.current_dir(&effective_cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
 
-        let mut child = cmd
-            .spawn()
+        let mut child = SupervisedChild::spawn(&mut cmd)
             .map_err(|e| DomainError::internal(format!("command spawn failed: {e}")))?;
         let stdout_pipe = child
-            .stdout
-            .take()
+            .take_stdout()
             .ok_or_else(|| DomainError::internal("failed to capture child stdout"))?;
         let stderr_pipe = child
-            .stderr
-            .take()
+            .take_stderr()
             .ok_or_else(|| DomainError::internal("failed to capture child stderr"))?;
 
         let timeout = Duration::from_secs(timeout_secs.clamp(1, 300));
@@ -1042,13 +1021,11 @@ impl TokioLocalExecAdapter {
             match tokio::time::timeout(timeout, exec_fut).await {
                 Ok(Ok(res)) => res,
                 Ok(Err(e)) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    let _ = child.terminate().await;
                     return Err(DomainError::internal(format!("command exec failed: {e}")));
                 }
                 Err(_) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    let _ = child.terminate().await;
                     return Err(DomainError::internal(format!(
                         "command timed out after {timeout_secs}s"
                     )));
@@ -1131,6 +1108,29 @@ mod tests {
             daemon_token: "cbdm_test_token_123".to_owned(),
             control_plane_url: "https://cp.cobordum.dev/api/v1".to_owned(),
             env: vec![("CUSTOM_VAR".to_owned(), "hello".to_owned())],
+        }
+    }
+
+    #[test]
+    fn ambiguous_runtime_observations_do_not_imply_running() {
+        use ProviderRuntimeState::{Inactive, Running, Terminated, Transitional, Unknown};
+        use serde_json::json;
+        let parse = UnifiedMachinePoolProvider::parse_runtime_state;
+        assert_eq!(
+            parse(SandboxProviderKind::E2b, &json!({"sandboxID":"example"})),
+            Unknown
+        );
+        for (fields, expected) in [
+            (json!({"Running":true,"Paused":true}), Inactive),
+            (json!({"Running":true,"Restarting":true}), Transitional),
+            (json!({"Running":true,"Dead":true}), Terminated),
+            (json!({"Running":false,"Status":"running"}), Unknown),
+            (json!({"Running":true,"Status":"running"}), Running),
+        ] {
+            assert_eq!(
+                parse(SandboxProviderKind::Docker, &json!({"State":fields})),
+                expected
+            );
         }
     }
 
@@ -1353,10 +1353,63 @@ mod tests {
         assert!(out2.contains(&expected_name));
     }
 
+    #[tokio::test]
+    async fn failed_docker_start_rolls_back_only_the_returned_resource() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/containers/create"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"Id":"fixture_23"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/containers/fixture_23/start"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("private-provider-response"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/containers/fixture_23"))
+            .and(query_param("force", "true"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let provider = UnifiedMachinePoolProvider::new(loopback_ssrf()).unwrap();
+        let err = provider
+            .provision(sample_req(SandboxProviderKind::Docker, &server.uri()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.error.code, ErrorCode::UpstreamUnavailable);
+        assert!(!err.error.message.contains("private-provider-response"));
+    }
+
+    #[tokio::test]
+    async fn malformed_success_never_starts_an_assumed_resource() {
+        for body in ["not-json", "{}", r#"{"Id":"."}"#, r#"{"Id":"bad/id"}"#] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/containers/create"))
+                .respond_with(ResponseTemplate::new(201).set_body_string(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let provider = UnifiedMachinePoolProvider::new(loopback_ssrf()).unwrap();
+            let err = provider
+                .provision(sample_req(SandboxProviderKind::Docker, &server.uri()))
+                .await
+                .unwrap_err();
+            assert_eq!(err.error.code, ErrorCode::UpstreamUnavailable);
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+    }
+
     #[test]
     fn resource_id_validation_and_endpoint_config_aliases() {
         assert!(UnifiedMachinePoolProvider::validate_resource_id("ctr_123-abc:v1.0").is_ok());
-        for bad in ["", "a/b", "a..b", "id#frag", "id%20x", "id\\x", "a b"] {
+        for bad in ["", ".", "a/b", "a..b", "id#frag", "id%20x", "id\\x", "a b"] {
             assert!(
                 UnifiedMachinePoolProvider::validate_resource_id(bad).is_err(),
                 "expected '{bad}' to be rejected"

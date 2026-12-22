@@ -1,4 +1,6 @@
 use crate::error::{DomainError, DomainResult};
+use crate::events::{AgentEvent, AgentEventPayload};
+use crate::execution::AgentInputKind;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_IMAGE_TOKEN_ESTIMATE: u64 = 4_784;
@@ -21,6 +23,27 @@ pub fn usable_input_tokens(context_tokens: u64, output_reserve_tokens: u64) -> u
 
 pub fn recent_tail_target_tokens(usable_input: u64) -> u64 {
     (usable_input / 4).min(MAX_RECENT_TAIL_TOKENS)
+}
+
+/// Return the opening user request for the current lease and its continuations.
+/// Events belong to one agent and are ordered by increasing sequence. A steering
+/// message or a response marker must not release the original tool results.
+pub fn protected_opening_sequence(events: &[AgentEvent], opening_seq: i64) -> i64 {
+    events
+        .iter()
+        .rev()
+        .find(|ev| {
+            ev.sequence <= opening_seq
+                && ev.is_opening_event
+                && matches!(
+                    ev.payload,
+                    AgentEventPayload::AgentInput {
+                        input_kind: AgentInputKind::Content,
+                        ..
+                    }
+                )
+        })
+        .map_or(opening_seq, |ev| ev.sequence)
 }
 
 /// CJK-aware Cobordum token estimator: `(len(bytes) - cjkBytes + 3) / 4 + cjkRunes`.
@@ -56,6 +79,28 @@ pub struct AtomicGroup {
     pub end_seq: i64,
 }
 
+impl AtomicGroup {
+    fn split_after(self, seq: i64) -> bool {
+        self.start_seq <= seq && seq < self.end_seq
+    }
+}
+
+fn compaction_start(prior: i64, groups: &[AtomicGroup]) -> DomainResult<i64> {
+    if prior < 0 || groups.iter().any(|g| g.start_seq > g.end_seq) {
+        return Err(DomainError::validation(
+            "invalid compaction watermark or reversed atomic group",
+        ));
+    }
+    if groups.iter().any(|g| g.split_after(prior)) {
+        return Err(DomainError::conflict(
+            "prior compaction boundary splits an atomic tool group",
+        ));
+    }
+    prior.checked_add(1).ok_or_else(|| {
+        DomainError::conflict("no representable event sequence after compaction watermark")
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionCandidateEvent {
     pub sequence: i64,
@@ -79,21 +124,22 @@ pub fn plan_compaction(
     atomic_groups: &[AtomicGroup],
     desired_retain_tokens: u64,
 ) -> DomainResult<CompactionPlan> {
-    let start = prior_summarized_through + 1;
-    let total_tokens: u64 = events
+    let start = compaction_start(prior_summarized_through, atomic_groups)?;
+    let total_tokens = events
         .iter()
         .filter(|e| e.sequence >= start)
-        .map(|e| e.estimated_tokens)
-        .sum();
+        .try_fold(0_u64, |sum, e| sum.checked_add(e.estimated_tokens))
+        .ok_or_else(|| DomainError::validation("compaction token total exceeds u64"))?;
     let target_summarize_tokens = total_tokens.saturating_sub(desired_retain_tokens);
 
-    // Collect all valid safe end boundaries >= start that respect verbatim opening & atomic groups.
-    let mut safe_ends = Vec::new();
+    // Keep the first safe boundary closest to the target, including on ties.
+    let mut best = None;
     let mut cumulative = 0u64;
     for ev in events {
         if ev.sequence < start {
             continue;
         }
+        // This is a prefix of the same nonnegative, checked total.
         cumulative += ev.estimated_tokens;
         if !ev.is_safe_boundary {
             continue;
@@ -101,43 +147,32 @@ pub fn plan_compaction(
         if opening_requires_verbatim && ev.sequence >= opening_event_sequence {
             continue;
         }
-        let splits_atomic = atomic_groups
-            .iter()
-            .any(|g| g.start_seq <= ev.sequence && ev.sequence < g.end_seq);
-        if splits_atomic {
+        if atomic_groups.iter().any(|g| g.split_after(ev.sequence)) {
             continue;
         }
-        safe_ends.push((ev.sequence, cumulative));
+        let distance = cumulative.abs_diff(target_summarize_tokens);
+        if best.is_none_or(|(_, previous)| distance < previous) {
+            best = Some((ev.sequence, distance));
+        }
     }
 
-    if safe_ends.is_empty() {
-        return Err(DomainError::conflict(
+    let (end, _) = best.ok_or_else(|| {
+        DomainError::conflict(
             "no safe compaction boundary exists without violating verbatim opening or atomic groups",
-        ));
-    }
-
-    // Pick safe end closest to target_summarize_tokens
-    let best = safe_ends
-        .into_iter()
-        .min_by_key(|&(_, cum)| cum.abs_diff(target_summarize_tokens))
-        .map(|(seq, _)| seq)
-        .ok_or_else(|| DomainError::internal("missing compaction boundary"))?;
-
+        )
+    })?;
+    let plan = CompactionPlan {
+        event_sequence_start: start,
+        event_sequence_end: end,
+    };
     validate_compaction_plan(
         prior_summarized_through,
         opening_event_sequence,
         opening_requires_verbatim,
         atomic_groups,
-        &CompactionPlan {
-            event_sequence_start: start,
-            event_sequence_end: best,
-        },
+        &plan,
     )?;
-
-    Ok(CompactionPlan {
-        event_sequence_start: start,
-        event_sequence_end: best,
-    })
+    Ok(plan)
 }
 
 pub fn validate_compaction_plan(
@@ -147,7 +182,7 @@ pub fn validate_compaction_plan(
     atomic_groups: &[AtomicGroup],
     plan: &CompactionPlan,
 ) -> DomainResult<()> {
-    if plan.event_sequence_start != prior_summarized_through + 1 {
+    if plan.event_sequence_start != compaction_start(prior_summarized_through, atomic_groups)? {
         return Err(DomainError::internal(
             "compaction start must equal prior_summarized_through + 1",
         ));
@@ -163,7 +198,7 @@ pub fn validate_compaction_plan(
         ));
     }
     for g in atomic_groups {
-        if g.start_seq <= plan.event_sequence_end && plan.event_sequence_end < g.end_seq {
+        if g.split_after(plan.event_sequence_end) {
             return Err(DomainError::internal(
                 "compaction boundary cannot split an atomic tool group",
             ));
@@ -175,6 +210,56 @@ pub fn validate_compaction_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn event(sequence: i64, estimated_tokens: u64) -> CompactionCandidateEvent {
+        CompactionCandidateEvent {
+            sequence,
+            estimated_tokens,
+            is_safe_boundary: true,
+        }
+    }
+
+    #[test]
+    fn invalid_prior_or_overflow_never_produces_a_window() {
+        let plan = CompactionPlan {
+            event_sequence_start: 3,
+            event_sequence_end: 4,
+        };
+        let groups = [AtomicGroup {
+            start_seq: 2,
+            end_seq: 4,
+        }];
+        // The end looks safe in isolation, but the prior boundary already
+        // separates the tool call from its result.
+        assert!(validate_compaction_plan(2, 0, false, &groups, &plan).is_err());
+        assert!(plan_compaction(2, 0, false, &[event(4, 1)], &groups, 0).is_err());
+        assert!(validate_compaction_plan(i64::MAX, 0, false, &[], &plan).is_err());
+        assert!(plan_compaction(i64::MAX, 0, false, &[], &[], 0).is_err());
+        let events = [event(1, u64::MAX), event(2, 1)];
+        assert!(plan_compaction(0, 0, false, &events, &[], 0).is_err());
+        // Tokens in a previously summarized prefix don't count towards overflow.
+        assert!(plan_compaction(1, 0, false, &events, &[], 0).is_ok());
+    }
+
+    #[test]
+    fn overlapping_groups_protect_the_whole_batch_and_ties_keep_the_first() {
+        let events: Vec<_> = (1..=5).map(|seq| event(seq, 1)).collect();
+        let groups = [
+            AtomicGroup {
+                start_seq: 2,
+                end_seq: 4,
+            },
+            AtomicGroup {
+                start_seq: 3,
+                end_seq: 5,
+            },
+        ];
+        // Prefixes of length 1 and 5 tie at distance 2, intermediate cuts split a group.
+        let best = plan_compaction(0, 0, false, &events, &groups, 2);
+        assert_eq!(best.map(|p| p.event_sequence_end).ok(), Some(1));
+        let best = plan_compaction(0, 0, false, &events, &groups, 1);
+        assert_eq!(best.map(|p| p.event_sequence_end).ok(), Some(5));
+    }
 
     #[test]
     fn respects_verbatim_opening_and_atomic_groups() {

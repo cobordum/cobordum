@@ -112,11 +112,12 @@ agents:
 - **`version`**: Optional; if present, must be `"v1"`.
 - **`name`**: Required, non-empty.
 - **`providers`**:
+  - Provider keys keep their exact spelling. Use 1–64 characters with no control characters or surrounding whitespace.
   - `api_format`: `ollama-native`, `openai-chat-completions`, `openai-responses`, or `anthropic-messages`.
-  - `base_url`: Must be `http://` or `https://` with a valid host, no embedded userinfo, and no `#fragment`. Validated against `SsrfPolicy`.
+  - `base_url` requires `http://` or `https://` and a valid host. Omit user information, the query string and the fragment. The endpoint must pass `SsrfPolicy`.
   - `auth_kind`: `none` (default), `bearer`, or `api_key`. (When creating org providers, `bearer` maps to `bearer_token` and `api_key` maps to `api_key_header`.)
   - `api_key_env`: Forbidden when `auth_kind: none`; cannot contain whitespace or use the reserved `COBORDUM_` prefix.
-  - **Local CLI vs HTTP API secret resolution**: In local CLI mode (`cobordum swarm run`), the CLI reads `api_key_env` from your shell environment and encrypts it as an org secret if the provider does not yet exist. In **HTTP API / remote mode**, the server **never reads arbitrary host environment variables** from user-supplied manifests — pre-register authenticated providers via `POST /api/v1/orgs/{orgID}/model-provider-configs` (or reuse an existing provider of the same name).
+  - Local `cobordum swarm run` reads `api_key_env` from the process environment. For a new provider, the encrypted organization secret and provider configuration commit together. Existing providers keep their saved settings. For remote runs, register authenticated providers through `POST /api/v1/orgs/{orgID}/model-provider-configs` first. The server does not read host environment variables named in a manifest.
 
 Example `providers:` block for OpenAI and Anthropic in local CLI mode (export `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` before running `cobordum swarm run`; in remote mode, pre-register these providers in the org instead):
 
@@ -138,7 +139,7 @@ providers:
 - **`limits`**:
   - `max_total_agents`: `1..=64` (default `16`); must be `>=` the number of declared manifest agents.
   - `max_depth`: `1..=8` (default `2`); acts as a ceiling on every swarm agent's `max_depth` for subagents.
-  - `max_messages_per_agent`: `1..=256` (default `64`).
+  - `max_messages_per_agent` accepts `1..=256` (default `64`). Each recipient counts its pending and delivered peer messages, including its initial task from `spawn_agent`. Human prompts and canceled inputs consume no slot. The database checks the quota and inserts the message together across workers.
   - `timeout_seconds`: `1..=3600` (default `300`).
 - **`agents.<key>`**: Must specify **exactly one** of inline `config` OR external `config_file`. Self-dependencies and self-peer entries are rejected.
 
@@ -146,13 +147,13 @@ providers:
 
 ## 3. DAG Execution, Context Passing & Settlement
 
-Cobordum executes swarms in two deterministic passes:
+Cobordum validates the graph before registration and execution.
 
-1. **Topological validation**: Uses deterministic Kahn's algorithm with lexicographical tie-breaking on ready agent keys. Unknown references, self-dependencies, and cycles are rejected before launch.
-2. **Pass 1 — Pre-allocation & Registration**: Before running any agent turn, Cobordum pre-allocates an `AgentProfile` ID (namespaced per run as `swarm:<name>:<key>:<run8>`) and registers all `N` root agents in the swarm. This guarantees:
+1. **Topological validation** uses Kahn's algorithm with lexicographical tie-breaking on ready agent keys. Unknown references, self-dependencies, and cycles are rejected before launch.
+2. **Registration** assigns each root agent its own `AgentProfile` ID before the first turn. Display names use `swarm:<name>:<key>:<profile-uuid>` with a shortened prefix or a profile ID when needed. The report retains the original agent keys even when they have identical normalized spelling.
    - All `N` root agents count against `limits.max_total_agents` from the very first `spawn_agent` call.
    - Forward and bidirectional `peers` / `all_peers` resolve immediately to sibling profile IDs.
-3. **Pass 2 — Sequential Topological Execution & Fixed-Point Settlement**:
+3. **Execution** proceeds in topological order.
    - For each agent in `execution_order`, Cobordum composes its prompt from:
      1. `[Upstream Swarm Context]` containing the latest outputs of every agent listed in `depends_on`
      2. The agent's `initial_message` (if set)
@@ -160,6 +161,18 @@ Cobordum executes swarms in two deterministic passes:
    - After each stage, Cobordum waits for fixed-point settlement across all root agents and spawned subagents within the remaining `limits.timeout_seconds` budget and refreshes post-settlement outputs so downstream stages always see the latest responses.
    - If the timeout expires, Cobordum actively cancels all running agents in the swarm run and returns an error.
 4. **Exact Token Aggregation**: The final `SwarmRunReport` sums exact input/output tokens across all root agents, peer exchanges, and spawned subagents.
+
+### Reading the outcome
+
+Check `report.outcome` across the whole swarm, including spawned children. Each participant contributes its latest turn to the result. Swarm audit entries use the same classification.
+
+| Outcome | Meaning |
+|---|---|
+| `completed` | Each participant finished its latest turn normally or stayed idle without input. |
+| `paused` | At least one agent is waiting for an interaction or an external tool result. |
+| `incomplete` | At least one participant's latest turn failed, was refused, was interrupted or has no confirmed final answer. This outcome takes precedence over a pause. |
+
+Inspect `activity_state` and `stop_reason` on both `agents[]` and `spawned_subagents[]`. An agent can remain active while waiting for approval. A pause has no final stop reason. Use a persistent workspace to keep its interaction available. Resolving an individual agent's interaction continues that agent. It does not rerun the swarm graph. If a direct dependency is paused or incomplete, the request returns a conflict before dispatching the dependent stage.
 
 ---
 
@@ -281,10 +294,10 @@ curl -sS -X POST \
       source_format: "yaml",
       message: "Keep the executive summary under 150 words.",
       sandbox_mode: "dual_sandbox"
-    }')" | jq '.report | {swarm_name, entrypoint, execution_order, total_input_tokens, total_output_tokens, total_latency_ms}'
+    }')" | jq '.report | {outcome, swarm_name, entrypoint, execution_order, total_input_tokens, total_output_tokens, total_latency_ms}'
 ```
 
-The HTTP endpoint returns `201 Created` with `{"report": <SwarmRunReport>}` containing `swarm_name`, `effective_hash`, `entrypoint`, `execution_order`, `agents[]` (per-agent ID, profile ID, role, state, `final_response`, `invoked_tools`, `triggered_guardrails`, tokens, latency), `spawned_subagents[]`, `entrypoint_response`, `total_input_tokens`, `total_output_tokens`, and `total_latency_ms`.
+The HTTP endpoint returns `201 Created` with `{"report": <SwarmRunReport>}` containing `outcome`, `swarm_name`, `effective_hash`, `entrypoint`, `execution_order`, `agents[]` (per-agent ID, profile ID, role, state, `final_response`, `invoked_tools`, `triggered_guardrails`, tokens, latency), `spawned_subagents[]`, `entrypoint_response`, `total_input_tokens`, `total_output_tokens`, and `total_latency_ms`.
 
 ---
 

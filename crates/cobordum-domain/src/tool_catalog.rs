@@ -45,13 +45,13 @@ pub fn builtin_tool_catalog() -> Vec<ToolCatalogEntry> {
                     "shell": {"type": "string", "enum": ["default","sh","bash","zsh","pwsh","powershell","cmd"]},
                     "cwd": {"type": "string"},
                     "wait_ms": {"type": "integer", "minimum": 0, "maximum": 30000},
-                    "io_mode": {"type": "string", "enum": ["pipe","pty"]}
+                    "io_mode": {"type": "string", "enum": ["pipe"]}
                 }
             }),
         ),
         entry(
             "write_process",
-            "Write input data to a running PTY process.",
+            "Write UTF-8 data to the standard input of a running daemon process.",
             true,
             false,
             Capability::ProcessControl,
@@ -68,7 +68,7 @@ pub fn builtin_tool_catalog() -> Vec<ToolCatalogEntry> {
             Capability::ProcessControl,
             serde_json::json!({
                 "type": "object", "required": ["process_id"],
-                "properties": {"process_id": {"type": "string"}, "offset_byte": {"type": "integer", "minimum": 0}, "wait_ms": {"type": "integer", "minimum": 1, "maximum": 30000}}
+                "properties": {"process_id": {"type": "string"}, "offset_byte": {"type": "integer", "minimum": 0}, "wait_ms": {"type": "integer", "minimum": 0, "maximum": 30000}}
             }),
         ),
         entry(
@@ -226,7 +226,7 @@ pub fn builtin_tool_catalog() -> Vec<ToolCatalogEntry> {
         ),
         entry(
             "storage_upload",
-            "Upload a file from a machine into /artifacts or /memory.",
+            "Unavailable until the daemon implements scoped file uploads.",
             true,
             false,
             Capability::FileTransfer,
@@ -236,7 +236,7 @@ pub fn builtin_tool_catalog() -> Vec<ToolCatalogEntry> {
         ),
         entry(
             "storage_download",
-            "Download a file from /artifacts or /memory onto a machine.",
+            "Unavailable until the daemon implements scoped file downloads.",
             true,
             false,
             Capability::FileTransfer,
@@ -326,32 +326,40 @@ pub fn builtin_tool_catalog() -> Vec<ToolCatalogEntry> {
         ),
         entry(
             "list_scheduled_messages",
-            "List this agent's scheduled messages and cron schedules.",
+            "List reminders and recurring schedules this agent created.",
             false,
             false,
             Capability::ScheduleManage,
             serde_json::json!({
-                "type": "object", "properties": {}
+                "type": "object", "properties": {}, "additionalProperties": false
             }),
         ),
         entry(
             "create_scheduled_message",
-            "Schedule a one-time or recurring cron message for this agent.",
+            "Choose timestamp (RFC3339), delay_seconds or cron for this agent. Only cron accepts a timezone.",
             false,
             false,
             Capability::ScheduleManage,
             serde_json::json!({
-                "type": "object", "required": ["message"], "properties": {"message": {"type": "string"}, "timestamp": {"type": "string"}, "delay_seconds": {"type": "integer"}, "cron": {"type": "string"}, "timezone": {"type": "string"}}
+                "type": "object", "required": ["message"], "additionalProperties": false,
+                "properties": {
+                    "message": {"type": "string", "minLength":1},
+                    "timestamp": {"type": "string","format":"date-time"},
+                    "delay_seconds": {"type": "integer","minimum":1,"maximum":crate::cron::MAX_SELF_DELAY_SECONDS},
+                    "cron": {"type": "string","maxLength":256}, "timezone": {"type": "string","maxLength":64}
+                },
+                "oneOf":[{"required":["timestamp"]},{"required":["delay_seconds"]},{"required":["cron"]}],
+                "dependentRequired":{"timezone":["cron"]}
             }),
         ),
         entry(
             "delete_scheduled_message",
-            "Delete a scheduled message or cron schedule.",
+            "Cancel a pending reminder or recurring schedule this agent created.",
             false,
             false,
             Capability::ScheduleManage,
             serde_json::json!({
-                "type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}
+                "type": "object", "required": ["id"], "additionalProperties": false, "properties": {"id": {"type": "string"}}
             }),
         ),
         entry(
@@ -390,10 +398,21 @@ fn entry(
         description,
         implicit,
         code_mode,
-        default_permission: ToolPermissionMode::AlwaysAllow,
+        default_permission: ToolPermissionMode::DEFAULT,
         capability,
         input_schema,
     }
+}
+
+/// Reuse immutable schemas across turns, lookups and catalog requests.
+pub fn builtin_tools() -> &'static [ToolCatalogEntry] {
+    static BUILTINS: std::sync::LazyLock<Vec<ToolCatalogEntry>> =
+        std::sync::LazyLock::new(builtin_tool_catalog);
+    &BUILTINS
+}
+
+pub fn builtin_tool(name: &str) -> Option<&'static ToolCatalogEntry> {
+    builtin_tools().iter().find(|t| t.name == name)
 }
 
 /// Maps any tool name (built-in, MCP, integration, or custom) to its Dual-Sandbox Capability.
@@ -407,10 +426,7 @@ pub fn capability_for_tool(name: &str) -> Capability {
         }
         return Capability::IntegrationWrite;
     }
-    builtin_tool_catalog()
-        .into_iter()
-        .find(|t| t.name == name)
-        .map_or(Capability::CustomToolCall, |t| t.capability)
+    builtin_tool(name).map_or(Capability::CustomToolCall, |t| t.capability)
 }
 
 #[cfg(test)]
