@@ -305,6 +305,90 @@ impl UnifiedMachinePoolProvider {
         }
     }
 
+    /// The address of the process API inside an E2B sandbox. A self-hosted
+    /// installation names its own domain in the response.
+    fn e2b_process_url(base: &str, sandbox: &serde_json::Value, id: &str) -> DomainResult<String> {
+        let api = url::Url::parse(base).map_err(|e| DomainError::validation(e.to_string()))?;
+        let domain = sandbox["domain"]
+            .as_str()
+            .filter(|domain| !domain.is_empty())
+            .or_else(|| api.host_str().and_then(|host| host.strip_prefix("api.")))
+            .ok_or_else(|| {
+                DomainError::new(
+                    ErrorCode::UpstreamUnavailable,
+                    "E2B did not return the domain of the sandbox",
+                )
+            })?;
+        Ok(format!("https://49983-{id}.{domain}/process.Process/Start"))
+    }
+
+    async fn start_e2b_daemon(
+        &self,
+        base: &str,
+        sandbox: &serde_json::Value,
+        id: &str,
+        token: &str,
+    ) -> DomainResult<()> {
+        let url = Self::e2b_process_url(base, sandbox, id)?;
+        self.run_in_e2b(&url, token, START_DAEMON).await
+    }
+
+    /// E2B gives the variables of a sandbox only to commands started through
+    /// this API, not to a process that the template started. The API uses the
+    /// streaming Connect protocol: each message has a flag byte and a length.
+    async fn run_in_e2b(&self, url: &str, token: &str, script: &str) -> DomainResult<()> {
+        let failed = |message: String| {
+            DomainError::new(
+                ErrorCode::UpstreamUnavailable,
+                format!("could not start cobordum-daemon in the E2B sandbox: {message}"),
+            )
+        };
+        let parsed = self
+            .ssrf
+            .validate_endpoint_url(url, "machine_pool_provider")?;
+        let message = serde_json::json!({"process": {"cmd": "/bin/sh", "args": ["-c", script]}});
+        let message = message.to_string();
+        let mut body = vec![0];
+        body.extend((message.len() as u32).to_be_bytes());
+        body.extend(message.as_bytes());
+        let response = self
+            .client_for_url(&parsed)?
+            .post(parsed.as_str())
+            .header("Content-Type", "application/connect+json")
+            .header("Connect-Protocol-Version", "1")
+            .header("X-Access-Token", token)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| failed(e.without_url().to_string()))?;
+        if !response.status().is_success() {
+            return Err(failed(format!("HTTP {}", response.status())));
+        }
+        let stream = crate::ssrf_http::read_bounded_response(response, 64 * 1024).await?;
+        let mut rest = &stream[..];
+        while let Some((head, tail)) = rest.split_first_chunk::<5>() {
+            let length = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+            let Some((message, next)) = tail.split_at_checked(length) else {
+                break;
+            };
+            rest = next;
+            let Ok(message) = serde_json::from_slice::<serde_json::Value>(message) else {
+                break;
+            };
+            let end = &message["event"]["end"];
+            if end.is_object() {
+                // The protocol omits a zero.
+                return match end["exitCode"].as_i64().unwrap_or(0) {
+                    0 if end["exited"] == true => Ok(()),
+                    127 => Err(failed("the template does not contain it".to_owned())),
+                    0 => Err(failed("the command was stopped".to_owned())),
+                    code => Err(failed(format!("exit code {code}"))),
+                };
+            }
+        }
+        Err(failed("the response ended early".to_owned()))
+    }
+
     fn build_env_map(req: &ProvisionRequest) -> BTreeMap<String, String> {
         let mut map = BTreeMap::new();
         for (k, v) in &req.env {
@@ -462,6 +546,8 @@ impl UnifiedMachinePoolProvider {
                         .and_then(serde_json::Value::as_u64)
                         .unwrap_or(SANDBOX_LIFETIME_SECONDS),
                     "envVars": env_map,
+                    // Without a token, anyone who knows the ID could run commands.
+                    "secure": true,
                     "metadata": {
                         "machine_id": req.machine_id.to_string(),
                         "installation_id": req.installation_id.to_string(),
@@ -652,6 +738,10 @@ fn agent37_shape(cpu: u32, memory_mb: u32) -> DomainResult<(u32, u32)> {
         .ok_or_else(|| DomainError::validation("Agent37 offers at most 4 CPUs and 32 GB of memory"))
 }
 
+/// Outlives the request that starts it. The daemon reconnects by itself.
+const START_DAEMON: &str = "command -v cobordum-daemon >/dev/null || exit 127
+nohup cobordum-daemon </dev/null >/tmp/cobordum-daemon.log 2>&1 &";
+
 /// The longest lifetime that every E2B plan accepts.
 const SANDBOX_LIFETIME_SECONDS: u64 = 3600;
 
@@ -805,6 +895,27 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
                 });
             }
             return Err(start.into());
+        }
+
+        if req.provider == SandboxProviderKind::E2b
+            && let Some(token) = body["envdAccessToken"].as_str()
+            && let Err(error) = self
+                .start_e2b_daemon(&base, &body, &outcome.provider_resource_id, token)
+                .await
+        {
+            // Nothing can use a sandbox without a daemon.
+            let removed = self
+                .delete(
+                    req.provider,
+                    &req.provider_config,
+                    req.credentials.as_ref(),
+                    &outcome.provider_resource_id,
+                )
+                .await;
+            return Err(ProvisionError {
+                error,
+                pending_cleanup: removed.is_err().then_some(outcome.provider_resource_id),
+            });
         }
 
         Ok(outcome)
@@ -1452,6 +1563,121 @@ mod tests {
             };
             assert!(size, "{sent}");
             assert_eq!(env["COBORDUM_MACHINE_TOKEN"], "cbdm_test_token_123");
+        }
+    }
+
+    #[test]
+    fn e2b_process_address_uses_the_domain_of_the_sandbox() {
+        let url = |base: &str, sandbox: serde_json::Value| {
+            UnifiedMachinePoolProvider::e2b_process_url(base, &sandbox, "box").ok()
+        };
+        let at = |domain: &str| Some(format!("https://49983-box.{domain}/process.Process/Start"));
+        let api = "https://api.e2b.app";
+        assert_eq!(url(api, serde_json::json!({"domain": null})), at("e2b.app"));
+        assert_eq!(
+            url(api, serde_json::json!({"domain": "e2b.example"})),
+            at("e2b.example")
+        );
+        assert_eq!(url("https://gateway.example", serde_json::json!({})), None);
+    }
+
+    /// The answers were recorded from E2B's process API.
+    #[tokio::test]
+    async fn e2b_daemon_start_needs_a_successful_end_event() {
+        let frame = |flag: u8, message: &str| {
+            let mut frame = vec![flag];
+            frame.extend((message.len() as u32).to_be_bytes());
+            frame.extend(message.as_bytes());
+            frame
+        };
+        let start = frame(0, r#"{"event":{"start":{"pid":1544}}}"#);
+        let end = |fields: &str| {
+            let end = format!(r#"{{"event":{{"end":{{{fields}}}}}}}"#);
+            [start.clone(), frame(0, &end), frame(2, "{}")].concat()
+        };
+        let ok = end(r#""exited":true,"status":"exit status 0""#);
+        let cut = ok[..start.len() + 20].to_vec();
+        let failed = |code: u8| end(&format!(r#""exitCode":{code},"exited":true"#));
+        let provider = UnifiedMachinePoolProvider::new(SsrfPolicy {
+            allow_loopback: true,
+            ..Default::default()
+        })
+        .unwrap();
+        for (status, answer, expected) in [
+            (200, ok, None),
+            (200, failed(127), Some("template does not contain it")),
+            (200, failed(1), Some("exit code 1")),
+            (
+                200,
+                end(r#""exited":false,"status":"signal: killed""#),
+                Some("was stopped"),
+            ),
+            (200, cut, Some("ended early")),
+            (
+                200,
+                frame(2, r#"{"error":{"code":"internal"}}"#),
+                Some("ended early"),
+            ),
+            (401, Vec::new(), Some("HTTP 401")),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/process.Process/Start"))
+                .and(header("X-Access-Token", "sandbox-token"))
+                .and(header("Content-Type", "application/connect+json"))
+                .respond_with(ResponseTemplate::new(status).set_body_bytes(answer))
+                .mount(&server)
+                .await;
+            let url = format!("{}/process.Process/Start", server.uri());
+            let result = provider
+                .run_in_e2b(&url, "sandbox-token", START_DAEMON)
+                .await;
+            match expected {
+                None => result.unwrap(),
+                Some(text) => {
+                    let message = result.unwrap_err().message;
+                    assert!(message.contains(text), "{message}");
+                }
+            }
+            let sent = server.received_requests().await.unwrap();
+            let (head, message) = sent[0].body.split_at(5);
+            assert_eq!(head[0], 0);
+            assert_eq!(head[1..], (message.len() as u32).to_be_bytes());
+            let message: serde_json::Value = serde_json::from_slice(message).unwrap();
+            assert_eq!(message["process"]["args"][1], START_DAEMON);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_e2b_sandbox_without_a_daemon_is_removed_or_kept_for_cleanup() {
+        let provider = UnifiedMachinePoolProvider::new(SsrfPolicy {
+            allow_loopback: true,
+            ..Default::default()
+        })
+        .unwrap();
+        for (status, left) in [(204, None), (500, Some("box"))] {
+            let server = MockServer::start().await;
+            // The process API of this sandbox cannot be found.
+            let created = serde_json::json!({"sandboxID": "box", "envdAccessToken": "token"});
+            Mock::given(method("POST"))
+                .and(path("/sandboxes"))
+                .respond_with(ResponseTemplate::new(201).set_body_json(created))
+                .mount(&server)
+                .await;
+            Mock::given(method("DELETE"))
+                .and(path("/sandboxes/box"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let failure = provider
+                .provision(sample_req(SandboxProviderKind::E2b, &server.uri()))
+                .await
+                .unwrap_err();
+            assert_eq!(failure.pending_cleanup.as_deref(), left);
+            let sent = server.received_requests().await.unwrap();
+            let sent: serde_json::Value = sent[0].body_json().unwrap();
+            assert_eq!(sent["secure"], true);
         }
     }
 
