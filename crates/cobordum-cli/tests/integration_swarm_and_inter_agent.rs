@@ -3057,6 +3057,7 @@ model:
         cancel_start.elapsed()
     );
     assert_eq!(settled.len(), 1);
+    assert!(settled[0].last_turn_failure.is_none());
     assert_eq!(
         app.agent_runtime
             .get_agent_latest_response(agent.id)

@@ -352,6 +352,7 @@ async fn profile_agent(
         swarm_run_id: None,
         swarm_max_total_agents: None,
         swarm_max_messages_per_agent: None,
+        last_turn_failure: None,
         created_at: now,
         updated_at: now,
         archived_at: None,

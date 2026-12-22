@@ -1375,6 +1375,16 @@ async fn launch_provider_failure_is_recorded_and_never_automatically_replayed() 
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].state.as_deref(), Some("failed"));
     assert_eq!(jobs[0].payload["completed"], 0);
+    let failed = f
+        .app
+        .agent_runtime
+        .failed_machine_requests(&f.ctx, &agent)
+        .await
+        .unwrap();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["machine_pool_id"], json!(pool));
+    assert_eq!(failed[0]["code"], "upstream_unavailable");
+    assert!(failed[0]["message"].as_str().unwrap().contains("503"));
     for _ in 0..2 {
         assert_eq!(
             f.app.platform.run_maintenance_cycle().await.unwrap()["jobs"]["provision_pool_machines"],

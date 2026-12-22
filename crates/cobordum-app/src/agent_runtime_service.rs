@@ -170,10 +170,41 @@ pub struct AgentRecord {
     pub swarm_max_total_agents: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm_max_messages_per_agent: Option<u32>,
+    /// Why the latest turn failed, until another one starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_failure: Option<TurnFailure>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnFailure {
+    pub turn_sequence: i64,
+    pub code: ErrorCode,
+    pub message: String,
+    pub failed_at: DateTime<Utc>,
+}
+
+impl TurnFailure {
+    fn new(turn_sequence: i64, error: &DomainError, failed_at: DateTime<Utc>) -> Self {
+        Self {
+            turn_sequence,
+            code: error.code,
+            message: Self::message(error).to_owned(),
+            failed_at,
+        }
+    }
+
+    /// An internal error can name tables or files. The log has the details.
+    fn message(error: &DomainError) -> &str {
+        const MAX_BYTES: usize = 500;
+        if error.code == ErrorCode::InternalError {
+            return "internal error";
+        }
+        &error.message[..error.message.floor_char_boundary(MAX_BYTES)]
+    }
 }
 
 /// Optional swarm-wide runtime limits attached to root swarm agents and inherited by all descendants.
@@ -422,6 +453,7 @@ impl AgentRuntimeService {
             swarm_run_id: parent.swarm_run_id,
             swarm_max_total_agents: parent.swarm_max_total_agents,
             swarm_max_messages_per_agent: parent.swarm_max_messages_per_agent,
+            last_turn_failure: None,
             created_at: now,
             updated_at: now,
             archived_at: None,
@@ -2567,6 +2599,7 @@ impl AgentRuntimeService {
                         swarm_run_id: agent.swarm_run_id,
                         swarm_max_total_agents: agent.swarm_max_total_agents,
                         swarm_max_messages_per_agent: agent.swarm_max_messages_per_agent,
+                        last_turn_failure: None,
                         created_at: now,
                         updated_at: now,
                         archived_at: None,

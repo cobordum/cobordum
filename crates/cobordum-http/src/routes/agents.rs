@@ -309,6 +309,7 @@ pub(super) async fn get_agent(
     Ok(Json(json!({
         "agent":agent_value(&app,&ctx,&agent,&cfg).await?,
         "managed":managed,"machine_ids":machines.iter().map(|m|m.id).collect::<Vec<_>>(),
+        "failed_machine_requests":app.agent_runtime.failed_machine_requests(&ctx,&agent).await?,
         "mcp_connections":[]
     })))
 }

@@ -17928,6 +17928,22 @@ components:
         subagent_key:
           description: The `subagents` key this agent was spawned from.
           type: string
+        last_turn_failure:
+          description: >-
+            Why the latest turn failed. Absent if it succeeded or was canceled, and once
+            another turn starts.
+          type: object
+          additionalProperties: false
+          required: [turn_sequence, code, message, failed_at]
+          properties:
+            turn_sequence:
+              $ref: '#/components/schemas/AgentSequence'
+            code:
+              $ref: '#/components/schemas/ErrorCode'
+            message:
+              type: string
+            failed_at:
+              $ref: '#/components/schemas/Timestamp'
         activity:
           description: Current activity, present on list and get responses.
           $ref: '#/components/schemas/AgentActivity'
@@ -18079,6 +18095,24 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/MachineID'
+        failed_machine_requests:
+          description: >-
+            Machines requested at launch that the provider or the pool did not deliver.
+            Cobordum does not repeat such a request.
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [machine_pool_id, code, message, failed_at]
+            properties:
+              machine_pool_id:
+                $ref: '#/components/schemas/MachinePoolID'
+              code:
+                $ref: '#/components/schemas/ErrorCode'
+              message:
+                type: string
+              failed_at:
+                $ref: '#/components/schemas/Timestamp'
         mcp_connections:
           description: The agent's MCP server connections, ordered by server key.
           type: array

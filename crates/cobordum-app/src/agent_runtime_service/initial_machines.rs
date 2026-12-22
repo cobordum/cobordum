@@ -294,11 +294,45 @@ impl AgentRuntimeService {
         Ok(())
     }
 
+    /// Requests that ended without a machine, so that a caller need not wait.
+    pub async fn failed_machine_requests(
+        &self,
+        ctx: &AuthContext,
+        agent: &AgentRecord,
+    ) -> DomainResult<Vec<serde_json::Value>> {
+        ctx.require_project(agent.org_id, agent.project_id, Action::AgentRead)?;
+        let jobs = self
+            .deps
+            .resources
+            .list(
+                KIND_INITIAL_MACHINES,
+                Some(&agent.org_id.encode()),
+                Some(&agent.project_id.encode()),
+                Some(&agent.id.encode()),
+                false,
+            )
+            .await?;
+        Ok(jobs
+            .into_iter()
+            .filter(|job| job.state.as_deref() == Some("failed"))
+            .map(|job| {
+                json!({
+                    "machine_pool_id": job.payload["pool_id"],
+                    "code": job.payload["error_code"],
+                    // Older rows have only the code.
+                    "message": job.payload["error_message"].as_str().unwrap_or("machine request failed"),
+                    "failed_at": job.updated_at,
+                })
+            })
+            .collect())
+    }
+
     pub(super) async fn record_initial_failure(&self, prior: &StoredResource, error: &DomainError) {
         let mut failed = prior.clone();
         failed.state = Some("failed".into());
         failed.updated_at = self.deps.clock.now();
         failed.payload["error_code"] = json!(error.code);
+        failed.payload["error_message"] = json!(TurnFailure::message(error));
         // An older request cannot cancel an owner's reservation or progress.
         match self
             .deps

@@ -556,6 +556,10 @@ Every agent turn automatically runs through Cobordum's built-in runtime guardrai
 | Dangerous Commands | `require_approval` | Flags `rm -rf /`, fork bombs, `curl|sh`, `dd of=/dev/...`, cloud IMDS `169.254.169.254`, `/etc/shadow`. |
 | Loop Breakers | `block` | Hard cap of `64` tool calls per turn and `8` consecutive failed tool calls. |
 
+### Failed Turns
+
+An agent whose turn fails returns to `idle`. Its `last_turn_failure` then has the `turn_sequence`, a `code` such as `upstream_unavailable` or `budget_reached`, a `message` and `failed_at`. A canceled turn does not set it, and the next turn clears it. Check it when `activity_state` returns to `idle` without a new model output.
+
 ### Cost Budgets
 
 Enforce USD spending caps evaluated broadest-scope-first (`org` > `project` > `profile` > `agent`) over `day`, `week`, `month`, or `lifetime` intervals:
