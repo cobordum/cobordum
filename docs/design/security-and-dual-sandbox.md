@@ -203,7 +203,7 @@ All outbound HTTP clients (model providers, webhooks, OTel exporters, MCP server
 2. **3-Class IP Classification (`IpClass::{Public, Private, Never}`)**:
    - **`IpClass::Never`** (unconditionally blocked — even rejected at parse time in `SsrfPolicy::parse_allowlist` and blocked when `allow_loopback = true`):
      - IPv4: `169.254.0.0/16` (link-local & AWS/GCP/Azure IMDS `169.254.169.254`), `100.100.100.200` (Alibaba IMDS), `168.63.129.16` (Azure WireServer).
-     - IPv6: `fe80::/10` (link-local), `fd00:ec2::254` & `fd00:ec2::23` (AWS IMDSv6 / DNS), `fd20:ce::254`, `fd00:c1::a9fe:a9fe`, `64:ff9b:1::/48` (local NAT64), `2001::/32` (Teredo), `2002::/16` (6to4), and unspecified/embedded `0:0:0:0:0:0::/96`.
+     - IPv6: `fe80::/10` (link-local), `fd00:ec2::254` & `fd00:ec2::23` (AWS IMDSv6 / DNS), `fd20:ce::254`, `fd00:c1::a9fe:a9fe`, `64:ff9b:1::/48` (local NAT64), `2001::/32` (Teredo), `2002::/16` (6to4), and unspecified/embedded `0:0:0:0:0:0::/96` except `::1`, which is loopback.
    - **`IpClass::Private`**: RFC 1918, loopback, CGNAT `100.64.0.0/10`, documentation/benchmark/multicast/reserved IPv4 & non-global-unicast IPv6. Blocked unless explicitly permitted by `allow_loopback` or CIDR/port allowlist.
    - **`IpClass::Public`**: Allowed.
 3. **Eliminating DNS Rebinding TOCTOU**:

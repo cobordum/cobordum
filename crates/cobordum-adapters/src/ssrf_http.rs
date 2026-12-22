@@ -252,6 +252,18 @@ mod tests {
     use std::str::FromStr;
 
     #[tokio::test]
+    async fn localhost_follows_the_loopback_setting_with_both_address_families() {
+        for allowed in [true, false] {
+            let policy = SsrfPolicy::parse_allowlist("", allowed).unwrap();
+            let name = || Name::from_str("localhost").unwrap();
+            let scoped = PortScopedSsrfResolver::new(policy.clone(), 11434);
+            assert_eq!(scoped.resolve(name()).await.is_ok(), allowed);
+            let any = SsrfValidatingResolver::new(policy);
+            assert_eq!(any.resolve(name()).await.is_ok(), allowed);
+        }
+    }
+
+    #[tokio::test]
     async fn port_agnostic_resolver_only_allows_unscoped_entries_and_blocks_port_scoped_bypass() {
         // Unscoped allowlist entry (port == 0) is allowed by SsrfValidatingResolver
         let unscoped = SsrfPolicy::parse_allowlist("127.0.0.1", false).unwrap();

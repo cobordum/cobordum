@@ -118,6 +118,10 @@ fn classify_v4(ip: Ipv4Addr) -> IpClass {
 }
 
 fn classify_v6(ip: Ipv6Addr) -> IpClass {
+    // Like 127.0.0.1. `localhost` usually resolves to both.
+    if ip == Ipv6Addr::LOCALHOST {
+        return IpClass::Private;
+    }
     let seg = ip.segments();
     // Never-allow IPv6 ranges (link-local fe80::/10, AWS/GCP/Oracle IMDS v6, Teredo, 6to4, NAT64 local)
     if (seg[0] & 0xffc0) == 0xfe80
@@ -369,6 +373,12 @@ mod tests {
         assert!(policy.is_ip_allowed_any_port(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
         // Loopback allowed when allow_loopback=true
         assert!(policy.is_ip_allowed(IpAddr::V4(Ipv4Addr::LOCALHOST), 11434));
+        for (ip, allowed) in [("::1", true), ("::", false), ("::2", false)] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert_eq!(policy.is_ip_allowed(ip, 11434), allowed, "{ip}");
+            let strict = SsrfPolicy::parse_allowlist("", false).unwrap();
+            assert!(!strict.is_ip_allowed(ip, 11434), "{ip}");
+        }
         assert!(policy.is_ip_allowed_any_port(IpAddr::V4(Ipv4Addr::LOCALHOST)));
     }
 
