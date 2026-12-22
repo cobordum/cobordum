@@ -1687,6 +1687,16 @@ fn repo_matches_with_forge(
     eff_repo_forge == Some(ref_forge)
 }
 
+/// Returns `None` for a pattern that does not compile within the budget.
+fn hook_pattern_matches(pattern: &str, texts: &[&str]) -> Option<bool> {
+    let re = RegexBuilder::new(pattern)
+        .size_limit(HOOK_REGEX_SIZE_LIMIT)
+        .dfa_size_limit(HOOK_REGEX_SIZE_LIMIT)
+        .build()
+        .ok()?;
+    Some(texts.iter().any(|text| re.is_match(text)))
+}
+
 fn evaluate_single_hook_policy(
     hook: &HookSource,
     compiled: &CompiledOpenFactory,
@@ -1715,6 +1725,7 @@ fn evaluate_single_hook_policy(
 
     let mut saw_ask = false;
     let mut unsupported = false;
+    let mut invalid_pattern = false;
     for rule in &rules {
         if !rule.match_workers.is_empty()
             && !rule
@@ -1736,38 +1747,27 @@ fn evaluate_single_hook_policy(
             }
         }
         for pat in &rule.deny_patterns {
-            match RegexBuilder::new(pat)
-                .size_limit(HOOK_REGEX_SIZE_LIMIT)
-                .dfa_size_limit(HOOK_REGEX_SIZE_LIMIT)
-                .build()
-            {
-                Ok(re) => {
-                    if candidate_texts.iter().any(|txt| re.is_match(txt)) {
-                        return HookRuntimeOutcome::Deny;
-                    }
-                }
-                Err(_) => return HookRuntimeOutcome::ExecError,
+            match hook_pattern_matches(pat, candidate_texts) {
+                Some(true) => return HookRuntimeOutcome::Deny,
+                Some(false) => {}
+                None => invalid_pattern = true,
             }
         }
         for pat in &rule.ask_patterns {
-            match RegexBuilder::new(pat)
-                .size_limit(HOOK_REGEX_SIZE_LIMIT)
-                .dfa_size_limit(HOOK_REGEX_SIZE_LIMIT)
-                .build()
-            {
-                Ok(re) => {
-                    if candidate_texts.iter().any(|txt| re.is_match(txt)) {
-                        saw_ask = true;
-                    }
-                }
-                Err(_) => return HookRuntimeOutcome::ExecError,
+            match hook_pattern_matches(pat, candidate_texts) {
+                Some(matched) => saw_ask |= matched,
+                None => invalid_pattern = true,
             }
         }
     }
 
-    if saw_ask {
+    // A broken pattern never hides the rules around it. It fails a strict
+    // hook before an ask that `onAsk` could let the run continue past.
+    if invalid_pattern && hook.strict {
+        HookRuntimeOutcome::ExecError
+    } else if saw_ask {
         HookRuntimeOutcome::AskUnanswered
-    } else if unsupported {
+    } else if unsupported || invalid_pattern {
         HookRuntimeOutcome::ExecError
     } else {
         HookRuntimeOutcome::Allow
@@ -2020,4 +2020,66 @@ fn verify_hmac_sha256_signature(
         return false;
     }
     bool::from(computed.as_slice().ct_eq(expected_bytes.as_slice()))
+}
+
+#[cfg(test)]
+mod hook_tests {
+    use super::*;
+    use cobordum_domain::open_factory::compile_open_factory;
+
+    fn outcome(rule: &str, strict: bool) -> DomainResult<HookRuntimeOutcome> {
+        let bundle = OpenFactoryBundle::new()
+            .with_file(
+                "factory.yaml",
+                format!(
+                    r#"schemaVersion: "0.2.0"
+name: sample
+repositories: [{{owner: acme, name: demo}}]
+workerDefaults: {{model: sample}}
+hooks:
+  - format: cobordum
+    path: policy.json
+    repository: {{owner: acme, name: demo}}
+    strict: {strict}
+"#
+                ),
+            )
+            .with_file(
+                "workers/foreman/worker.md",
+                "---\nworkerRole: foreman\n---\nLead.",
+            )
+            .with_file("policy.json", format!(r#"{{"hooks":[{{{rule}}}]}}"#));
+        let compiled = compile_open_factory(&bundle)?;
+        Ok(evaluate_single_hook_policy(
+            &compiled.effective_factory_hooks[0],
+            &compiled,
+            "foreman",
+            &["please rm -rf /"],
+        ))
+    }
+
+    #[test]
+    fn an_invalid_pattern_never_hides_another_rule() -> DomainResult<()> {
+        use HookRuntimeOutcome::{Allow, AskUnanswered, Deny, ExecError};
+        // A command is unsupported too, but has always yielded to a matching ask.
+        for (rule, lenient, strict) in [
+            (r#""deny_patterns":["(","rm -rf"]"#, Deny, Deny),
+            (r#""deny_patterns":["rm -rf","("]"#, Deny, Deny),
+            (r#""ask_patterns":["("]},{"decision":"deny""#, Deny, Deny),
+            (r#""ask_patterns":["rm -rf","("]"#, AskUnanswered, ExecError),
+            (r#""ask_patterns":["(","rm -rf"]"#, AskUnanswered, ExecError),
+            (
+                r#""command":"check","ask_patterns":["rm -rf"]"#,
+                AskUnanswered,
+                AskUnanswered,
+            ),
+            (r#""deny_patterns":["("]"#, ExecError, ExecError),
+            (r#""deny_patterns":["a{9999}{9999}"]"#, ExecError, ExecError),
+            (r#""deny_patterns":["harmless"]"#, Allow, Allow),
+        ] {
+            assert_eq!(outcome(rule, false)?, lenient, "{rule}");
+            assert_eq!(outcome(rule, true)?, strict, "{rule}");
+        }
+        Ok(())
+    }
 }
