@@ -498,14 +498,13 @@ impl OpenFactoryService {
         //    rubric prose earlier in the message never causes false branch matches!).
         let mut matches: Vec<&CompiledBlueprintEdge> = Vec::new();
         let verdict = last_verdict(stage_output);
-        if let Some(verdict_token) = verdict {
-            let lower_verdict = verdict_token.to_ascii_lowercase();
+        if let Some(lower_verdict) = &verdict {
             matches = eligible_edges
                 .iter()
                 .copied()
                 .filter(|edge| {
                     edge.when.as_deref().is_some_and(|expr| {
-                        deterministic_verdict_matches(expr, &edge.target_stage, &lower_verdict)
+                        deterministic_verdict_matches(expr, &edge.target_stage, lower_verdict)
                     })
                 })
                 .collect();
@@ -691,11 +690,11 @@ mod routing_tests {
     fn verdicts_still_use_one_token_and_accept_emphasis() {
         assert_eq!(
             last_verdict("VERDICT: retry **VERDICT**: `pass`. Details."),
-            Some("pass")
+            Some("pass".to_owned())
         );
         assert_eq!(
             last_verdict("__VERDICT:__ **changes_requested**"),
-            Some("changes_requested")
+            Some("changes_requested".to_owned())
         );
         assert_eq!(last_verdict("NONVERDICT: pass"), None);
     }

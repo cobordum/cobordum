@@ -609,10 +609,14 @@ blueprint:
     let (stages, routers) = route(FAILED, &format!("{pass}, {changes}")).await;
     assert_eq!(stages, ["review", "revise"]);
     assert_eq!(routers.len(), 1);
-    let hyphen = "The tests pass.\nVERDICT: changes-requested";
-    let (stages, routers) = route(hyphen, &format!("{changes}, {pass}")).await;
-    assert_eq!(stages, ["review", "revise"]);
-    assert!(routers.is_empty());
+    for spelling in [
+        "The tests pass.\nVERDICT: changes-requested",
+        "The tests pass.\n**VERDICT: CHANGES REQUESTED.** See above.",
+    ] {
+        let (stages, routers) = route(spelling, &format!("{changes}, {pass}")).await;
+        assert_eq!(stages, ["review", "revise"], "{spelling}");
+        assert!(routers.is_empty(), "{spelling}");
+    }
 }
 
 fn triggered(prompts: &[(&str, &str)]) -> OpenFactoryBundle {

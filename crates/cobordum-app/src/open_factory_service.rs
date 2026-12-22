@@ -1886,10 +1886,29 @@ fn directive_label(value: &str) -> &str {
     label
 }
 
-fn last_verdict(text: &str) -> Option<&str> {
-    let token = last_directive(text, "verdict")?.split_whitespace().next()?;
-    let token = directive_label(token).trim_end_matches(['.', ',', ';', ':']);
-    (!token.is_empty()).then_some(token)
+/// One lowercase word. Models also write the known verdicts of several words
+/// with spaces or hyphens.
+fn last_verdict(text: &str) -> Option<String> {
+    let value = last_directive(text, "verdict")?;
+    let words: Vec<_> = value
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let phrase = words.join("_");
+    for known in [
+        "changes_requested",
+        "needs_spec",
+        "direct_fix",
+        "out_of_scope",
+    ] {
+        if phrase.starts_with(known) {
+            return Some(known.to_owned());
+        }
+    }
+    let token = directive_label(value.split_whitespace().next()?);
+    let token = token.trim_end_matches(['.', ',', ';', ':']);
+    (!token.is_empty()).then(|| token.to_ascii_lowercase())
 }
 
 /// Match the entire stage name before tolerating Markdown and case changes.
@@ -1927,9 +1946,7 @@ fn next_stage_directive<'a>(
 
 fn deterministic_verdict_matches(when_expr: &str, target_stage: &str, lower_verdict: &str) -> bool {
     let lower_when = when_expr.to_ascii_lowercase();
-    // Models also write these words with hyphens.
-    let known = lower_verdict.replace('-', "_");
-    if known == "changes_requested" {
+    if lower_verdict == "changes_requested" {
         return lower_when.contains("changes_requested")
             || lower_when.contains("changes requested");
     }
@@ -1937,15 +1954,15 @@ fn deterministic_verdict_matches(when_expr: &str, target_stage: &str, lower_verd
         return !lower_when.contains("changes_requested")
             && (lower_when.contains("verdict is pass") || contains_word(&lower_when, "pass"));
     }
-    if known == "needs_spec" {
+    if lower_verdict == "needs_spec" {
         return lower_when.contains("needs_spec")
             || lower_when.contains("specification")
             || target_stage.eq_ignore_ascii_case("spec");
     }
-    if known == "direct_fix" {
+    if lower_verdict == "direct_fix" {
         return lower_when.contains("direct_fix") || lower_when.contains("direct fix");
     }
-    if known == "out_of_scope" {
+    if lower_verdict == "out_of_scope" {
         return lower_when.contains("out_of_scope") || lower_when.contains("out of scope");
     }
     contains_word(&lower_when, lower_verdict)
