@@ -213,7 +213,7 @@ impl AuthOrgService {
             .await?
             .name
             .ok_or_else(|| DomainError::internal("missing organization name"))?;
-        let inv = OrgInvitation {
+        let mut inv = OrgInvitation {
             org_name,
             id: PublicId::new(IdKind::OrgInvitation),
             org_id,
@@ -223,6 +223,7 @@ impl AuthOrgService {
             status: "pending".to_owned(),
             created_at: now,
             expires_at: now + Duration::days(7),
+            email_failed: false,
         };
         tx.insert(&StoredResource {
             id: inv.id.encode(),
@@ -253,14 +254,21 @@ impl AuthOrgService {
             self.deps.config.public_url,
             inv.id.encode()
         );
-        self.deps
+        // The invitation exists now. An error here would hide its ID, and a
+        // retry would only report a conflict.
+        let sent = self
+            .deps
             .email
             .send_email(
                 &norm,
                 "You have been invited to a Cobordum organization",
                 &invite_link,
             )
-            .await?;
+            .await;
+        if let Err(error) = sent {
+            tracing::warn!(invitation_id = %inv.id, code = ?error.code, "invitation email failed");
+            inv.email_failed = true;
+        }
         Ok(inv)
     }
 }

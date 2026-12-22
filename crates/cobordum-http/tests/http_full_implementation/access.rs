@@ -1186,3 +1186,48 @@ async fn login_and_password_reset_do_not_reveal_which_accounts_exist() {
     .await
     .unwrap();
 }
+
+/// A mail provider that is down.
+struct FailingEmail;
+
+#[async_trait::async_trait]
+impl cobordum_ports::observability::EmailPort for FailingEmail {
+    async fn send_email(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> cobordum_domain::error::DomainResult<()> {
+        Err(cobordum_domain::error::DomainError::new(
+            ErrorCode::UpstreamUnavailable,
+            "down",
+        ))
+    }
+}
+
+#[tokio::test]
+async fn an_invitation_whose_email_fails_is_returned_and_can_be_used() {
+    let store = Arc::new(UnifiedSqlStore::connect("sqlite::memory:").await.unwrap());
+    let (_, app) = spawn_server_with(true, store, |deps| deps.email = Arc::new(FailingEmail)).await;
+    let (admin, org, _) = owner(&app).await;
+    let (guest, _) = user(&app, "guest@example.org").await;
+    let invited = app
+        .auth_org
+        .create_invitation(&admin, org, "guest@example.org", OrgRole::Member)
+        .await
+        .unwrap();
+    assert!(invited.email_failed);
+    assert_eq!(json!(invited)["email_failed"], true);
+    let row = app
+        .deps
+        .resources
+        .get(KIND_INVITATION, &invited.id.encode())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.payload.get("email_failed").is_none());
+    app.auth_org
+        .respond_invitation(&guest, invited.id, true)
+        .await
+        .unwrap();
+}

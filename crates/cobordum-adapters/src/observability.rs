@@ -448,20 +448,21 @@ impl EmailPort for HttpEmailAdapter {
         if let Some(tok) = &self.api_token {
             req = req.header("Authorization", format!("Bearer {tok}"));
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| DomainError::new(ErrorCode::UpstreamUnavailable, e.to_string()))?;
+        // Anonymous callers of signup see this error. The endpoint and the
+        // provider's answer are only for the operator.
+        let failed = || DomainError::new(ErrorCode::UpstreamUnavailable, "email delivery failed");
+        let resp = req.send().await.map_err(|error| {
+            tracing::warn!(error = %error.without_url(), "email provider request failed");
+            failed()
+        })?;
         let status = resp.status();
         let bytes = crate::ssrf_http::read_bounded_response(resp, 64 * 1024)
             .await
             .unwrap_or_default();
         if !status.is_success() {
             let snippet = redact_secrets_for_log(&String::from_utf8_lossy(&bytes));
-            return Err(DomainError::new(
-                ErrorCode::UpstreamUnavailable,
-                format!("email provider HTTP {status}: {snippet}"),
-            ));
+            tracing::warn!(%status, %snippet, "email provider rejected a message");
+            return Err(failed());
         }
         Ok(())
     }
@@ -779,6 +780,16 @@ mod tests {
             .send_email("user@example.com", "Verify", "Click link")
             .await
             .unwrap();
+        Mock::given(path("/hooks"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("relay-detail"))
+            .mount(&server)
+            .await;
+        for base in [server.uri(), "http://127.0.0.1:9".to_owned()] {
+            let url = format!("{base}/hooks?key=relay-key");
+            let mailer = HttpEmailAdapter::new(ssrf.clone(), url, "a@b.dev".to_owned(), None);
+            let sent = mailer.unwrap().send_email("user@example.com", "", "").await;
+            assert_eq!(sent.unwrap_err().message, "email delivery failed");
+        }
 
         let outbound = HttpOutboundDeliveryAdapter::new(ssrf).unwrap();
         let mut bad_headers = BTreeMap::new();

@@ -309,6 +309,10 @@ pub struct OrgInvitation {
     pub status: String, // pending | accepted | declined | canceled
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+    /// Only in the response that creates the invitation: its email was not
+    /// accepted for delivery. The invitation is valid anyway.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub email_failed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -20526,6 +20526,9 @@ components:
           type: string
         expires_at:
           $ref: '#/components/schemas/Timestamp'
+        email_failed:
+          type: boolean
+          description: Present and true in the response that creates the invitation if its email could not be sent. The invitation is valid. Send the link yourself, or delete the invitation and create it again.
     OrgInvitation:
       allOf:
         - $ref: '#/components/schemas/OrgInvitationFields'
