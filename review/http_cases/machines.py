@@ -1,11 +1,15 @@
 """Loopback machine contracts. No daemon subprocess, shell or sandbox is started."""
 import base64
+import hashlib
+import hmac
 import json
 import secrets
+import time
 import uuid
 from datetime import datetime, timedelta
 
 from . import Upload, check
+from .storage import _archive, _skill_upload
 
 
 def _pools(api, project, mock):
@@ -122,13 +126,34 @@ def _daemon(api, target, token):
                "Sec-WebSocket-Key": base64.b64encode(secrets.token_bytes(16)).decode()}
     api.call("socketMachineDaemonRuntime", headers=upgrade, runtimeID=socket["id"])
 
-    # No live process or revision capability is created by enrollment. The in-process
-    # Rust tests supply those fixtures for successful file and skill transfers.
+    # No live process is created by enrollment. The in-process Rust tests supply
+    # that fixture for successful file transfers.
     process = {"processID": claim["process_id"], "headers": auth}
     api.expect(404, "getDaemonGitCredentials", **process)
     api.expect(404, "uploadDaemonFile", Upload(b"fixture"), query={"filename": "file.bin"}, **process)
     api.expect(404, "downloadDaemonFile", **process)
-    api.expect(401, "getDaemonSkillArchive", headers=auth, skillID=mid.replace("mch_", "skl_"))
+    _skill_archive(api, target, auth)
+
+
+def _skill_archive(api, target, auth):
+    """No server path issues this capability yet, so sign it with the test server's key."""
+    org = {"orgID": target["orgID"]}
+    content = _archive("---\nname: review-helper\ndescription: Fixture\n---\nGuide\n", bytes(range(256)))
+    skill = api.call("createSkill", _skill_upload(owner={"kind": "org"}, archive=content), **org)
+    expires = int(time.time()) + 60
+
+    def signed(machine):
+        message = f"v1\n{skill['id']}\n{skill['revision_id']}\n{machine}\n{expires}".encode()
+        return {**auth, "X-Skill-Download-Token": hmac.new(api.skill_key, message, hashlib.sha256).hexdigest()}
+
+    request = {"skillID": skill["id"], "query": {"revision_id": skill["revision_id"], "expires_at": expires}}
+    raw = api.call("getDaemonSkillArchive", headers=signed(target["machineID"]), **request)
+    digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+    check(raw == content and api.response_headers["X-Cobordum-Archive-Digest"] == digest,
+          "skill archive bytes or digest changed")
+    api.expect(401, "getDaemonSkillArchive", headers=auth, **request)
+    api.expect(401, "getDaemonSkillArchive", headers=signed("mch_" + "a" * 26), **request)
+    api.call("deleteSkill", **org, skillID=skill["id"])
 
 
 def check_machines(api, project, mock):
