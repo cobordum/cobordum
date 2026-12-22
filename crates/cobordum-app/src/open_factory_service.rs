@@ -1887,28 +1887,30 @@ fn directive_label(value: &str) -> &str {
 }
 
 /// One lowercase word. Models also write the known verdicts of several words
-/// with spaces or hyphens.
+/// with spaces or hyphens. With spaces, nothing but punctuation may follow,
+/// unlike in "changes requested earlier are resolved".
 fn last_verdict(text: &str) -> Option<String> {
     let value = last_directive(text, "verdict")?;
-    let words: Vec<_> = value
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect();
-    let phrase = words.join("_");
+    let token = directive_label(value.split_whitespace().next()?);
+    let token = token
+        .trim_end_matches(['.', ',', ';', ':'])
+        .to_ascii_lowercase();
+    let line = value.to_ascii_lowercase();
+    let line = line.trim_start_matches(|c: char| !c.is_alphanumeric());
     for known in [
         "changes_requested",
         "needs_spec",
         "direct_fix",
         "out_of_scope",
     ] {
-        if phrase.starts_with(known) {
+        let spoken = line
+            .strip_prefix(&known.replace('_', " "))
+            .is_some_and(|rest| !rest.trim_start().starts_with(char::is_alphanumeric));
+        if spoken || token.replace('-', "_") == known {
             return Some(known.to_owned());
         }
     }
-    let token = directive_label(value.split_whitespace().next()?);
-    let token = token.trim_end_matches(['.', ',', ';', ':']);
-    (!token.is_empty()).then(|| token.to_ascii_lowercase())
+    (!token.is_empty()).then_some(token)
 }
 
 /// Match the entire stage name before tolerating Markdown and case changes.

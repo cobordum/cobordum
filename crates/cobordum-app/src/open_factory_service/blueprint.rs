@@ -697,5 +697,23 @@ mod routing_tests {
             Some("changes_requested".to_owned())
         );
         assert_eq!(last_verdict("NONVERDICT: pass"), None);
+        for (text, verdict) in [
+            (
+                "VERDICT: **Changes Requested** - see above",
+                "changes_requested",
+            ),
+            ("VERDICT: needs-spec.", "needs_spec"),
+            ("VERDICT: out of scope", "out_of_scope"),
+            (
+                "VERDICT: Changes requested earlier are resolved. PASS",
+                "changes",
+            ),
+            (
+                "VERDICT: changes_requested_minor",
+                "changes_requested_minor",
+            ),
+        ] {
+            assert_eq!(last_verdict(text).as_deref(), Some(verdict), "{text}");
+        }
     }
 }
