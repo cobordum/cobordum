@@ -601,6 +601,143 @@ blueprint:
     }
 }
 
+fn triggered(prompts: &[(&str, &str)]) -> OpenFactoryBundle {
+    let policy = factory(
+        "hooks: [{format: cobordum, path: policy.json, repository: {owner: acme, name: demo}}]",
+    )
+    .with_file(
+        "policy.json",
+        r#"{"hooks":[{"deny_patterns":["blocked_operation"]}]}"#,
+    );
+    prompts.iter().fold(policy, |bundle, (name, prompt)| {
+        bundle.with_file(
+            format!("automations/{name}/automation.md"),
+            format!("---\ntriggers: [{{provider: github, event: push}}]\n---\n{prompt}\n"),
+        )
+    })
+}
+
+#[tokio::test]
+async fn a_failed_automation_keeps_the_other_reports_and_the_audit_record() {
+    let fixture = Fixture::new().await;
+    let trigger = async |bundle: &OpenFactoryBundle| {
+        fixture
+            .app
+            .open_factory
+            .trigger_automations(
+                &fixture.ctx,
+                fixture.org,
+                fixture.project,
+                &compile_open_factory(bundle).unwrap(),
+                bundle,
+                AutomationTriggerRequest {
+                    provider: "github".into(),
+                    event: "push".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+    };
+    let audits = async || {
+        let mut entries = fixture
+            .app
+            .audit
+            .list(Some(fixture.org), 0, 200)
+            .await
+            .unwrap();
+        entries.retain(|entry| entry.action == "open_factory.automations_triggered");
+        entries
+    };
+
+    let report = trigger(&triggered(&[
+        ("a", "Work."),
+        ("b", "blocked_operation"),
+        ("c", "Work."),
+    ]))
+    .await
+    .unwrap();
+    assert_eq!(report.matched_automations, ["a", "b", "c"]);
+    let completed: Vec<_> = report.runs.iter().map(|r| &r.automation_name).collect();
+    assert_eq!(completed, ["a", "c"]);
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(report.failures[0].automation_name, "b");
+    assert_eq!(report.failures[0].error_code, ErrorCode::ContractViolation);
+    assert_eq!(fixture.calls().await.len(), 2);
+    let records = audits().await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].outcome,
+        cobordum_domain::audit::AuditOutcome::Failed
+    );
+    assert_eq!(
+        records[0].details["failed_automations"],
+        serde_json::json!([{"automation_name": "b", "error_code": "contract_violation"}])
+    );
+
+    // Nothing ran, so the sender gets an error. A single match keeps its original message.
+    let blocked = [("a", "blocked_operation"), ("b", "blocked_operation")];
+    let error = trigger(&triggered(&blocked)).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::ContractViolation);
+    assert!(
+        error.message.starts_with(
+            "none of the 2 matched automations completed, starting with 'a': OFS hook"
+        ),
+        "{error}"
+    );
+    let error = trigger(&triggered(&blocked[..1])).await.unwrap_err();
+    assert!(error.message.starts_with("OFS hook"), "{error}");
+    assert_eq!(audits().await.len(), 3);
+
+    // A report without failures looks the same as before.
+    let report = trigger(&triggered(&[("a", "Work.")])).await.unwrap();
+    let json = serde_json::to_value(&report).unwrap();
+    assert!(json.get("failures").is_none());
+}
+
+#[tokio::test]
+async fn trigger_cli_prints_every_result_and_exits_with_the_failure() {
+    let fixture = Fixture::new().await;
+    let root = tempfile::tempdir().unwrap();
+    for (name, contents) in &triggered(&[("a", "Work."), ("b", "blocked_operation")]).files {
+        let path = root.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+    let dir = root.path().to_str().unwrap();
+    let provider = fixture.server.uri();
+    let args = [
+        "factory",
+        "trigger",
+        dir,
+        "--provider",
+        "github",
+        "--event",
+        "push",
+        "--provider-url",
+        &provider,
+        "--ephemeral",
+    ];
+    let out = resume_cli::invoke_cli(&args).await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        stderr.contains("1 of 2 matched automations failed"),
+        "{stderr}"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["runs"][0]["automation_name"], "a");
+    assert_eq!(report["failures"][0]["automation_name"], "b");
+
+    let out = resume_cli::invoke_cli_text(&args).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success());
+    assert!(stdout.contains("automation 'a':"), "{stdout}");
+    assert!(
+        stdout.contains("automation 'b' failed: OFS hook policy denied"),
+        "{stdout}"
+    );
+}
+
 #[tokio::test]
 async fn failed_judges_and_invalid_labels_never_become_passes() {
     let fixture = Fixture::new().await;

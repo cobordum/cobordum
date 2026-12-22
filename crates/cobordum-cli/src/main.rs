@@ -3578,24 +3578,18 @@ async fn cmd_factory_trigger(
             .map_err(|e| DomainError::internal(format!("remote factory trigger failed: {e}")))?;
         let body = parse_remote_json_response(resp, "remote factory trigger").await?;
         let report_val = body.get("report").unwrap_or(&body);
-        if json_out {
-            println!(
+        let report = serde_json::from_value::<AutomationTriggerReport>(report_val.clone()).ok();
+        match &report {
+            Some(report) if !json_out => print_factory_trigger_report(report, true),
+            _ => println!(
                 "{}",
                 serde_json::to_string_pretty(report_val)
                     .map_err(|e| DomainError::internal(e.to_string()))?
-            );
-        } else if let Ok(report) =
-            serde_json::from_value::<AutomationTriggerReport>(report_val.clone())
-        {
-            print_factory_trigger_report(&report, true);
-        } else {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(report_val)
-                    .map_err(|e| DomainError::internal(e.to_string()))?
-            );
+            ),
         }
-        return Ok(());
+        return report
+            .as_ref()
+            .map_or(Ok(()), check_factory_trigger_failures);
     }
 
     let webhook_secret_override = if let Some(env_var) = webhook_secret_env {
@@ -3668,7 +3662,7 @@ async fn cmd_factory_trigger(
     } else {
         print_factory_trigger_report(&report, !ephemeral);
     }
-    Ok(())
+    check_factory_trigger_failures(&report)
 }
 
 fn print_factory_trigger_report(report: &AutomationTriggerReport, persistent: bool) {
@@ -3684,6 +3678,25 @@ fn print_factory_trigger_report(report: &AutomationTriggerReport, persistent: bo
         println!("  automation '{}':", r.automation_name);
         print_factory_run_report(&r.report, persistent);
     }
+    for f in &report.failures {
+        println!("  automation '{}' failed: {}", f.automation_name, f.message);
+    }
+}
+
+/// The report is printed either way. The exit code still has to tell a script
+/// that part of the event was not handled.
+fn check_factory_trigger_failures(report: &AutomationTriggerReport) -> DomainResult<()> {
+    let Some(first) = report.failures.first() else {
+        return Ok(());
+    };
+    Err(DomainError::new(
+        first.error_code,
+        format!(
+            "{} of {} matched automations failed",
+            report.failures.len(),
+            report.matched_automations.len()
+        ),
+    ))
 }
 
 #[cfg(test)]

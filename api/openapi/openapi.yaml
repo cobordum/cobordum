@@ -10550,7 +10550,8 @@ paths:
       operationId: triggerOpenFactory
       tags: [Open Factory]
       summary: Run matching event automations
-      description: Requires AgentOperate and ProjectManage.
+      description: Requires AgentOperate and ProjectManage. One failing automation does not stop the others. The request
+        returns an error only if every matched automation failed.
       security:
         - bearerAuth: []
         - browserSessionCookie: []
@@ -12129,9 +12130,25 @@ components:
         webhook_verified:
           type: boolean
         matched_automations:
+          description: Every match. One that is in neither runs nor failures was not started.
           type: array
           items:
             type: string
+        failures:
+          description: Matched automations that ended without a report. Omitted when there are none.
+          type: array
+          minItems: 1
+          items:
+            type: object
+            additionalProperties: false
+            required: [automation_name, error_code, message]
+            properties:
+              automation_name:
+                type: string
+              error_code:
+                $ref: '#/components/schemas/ErrorCode'
+              message:
+                type: string
         runs:
           type: array
           items:

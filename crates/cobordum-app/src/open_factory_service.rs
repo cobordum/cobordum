@@ -336,6 +336,14 @@ pub struct MatchedAutomationRun {
     pub report: OpenFactoryRunReport,
 }
 
+/// A matched automation that ended without a report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FailedAutomationRun {
+    pub automation_name: String,
+    pub error_code: ErrorCode,
+    pub message: String,
+}
+
 /// Complete report for an automation trigger evaluation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutomationTriggerReport {
@@ -343,8 +351,11 @@ pub struct AutomationTriggerReport {
     pub provider: String,
     pub event: String,
     pub webhook_verified: bool,
+    /// Every match. One that is in neither `runs` nor `failures` was not started.
     pub matched_automations: Vec<String>,
     pub runs: Vec<MatchedAutomationRun>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<FailedAutomationRun>,
 }
 
 // =============================================================================
@@ -747,6 +758,8 @@ impl OpenFactoryService {
 
     /// Evaluates webhook authentication (if specified), matches enabled automations,
     /// and executes each matched automation via `run_factory` with `TaintLevel::Untrusted`.
+    /// A failure leaves the other automations running and their reports intact. The call
+    /// returns an error only if none of them produced a report.
     pub async fn trigger_automations(
         &self,
         ctx: &AuthContext,
@@ -773,31 +786,31 @@ impl OpenFactoryService {
             webhook_verified = true;
         }
 
-        let matched_list: Vec<&String> = compiled
+        let matched_names: Vec<String> = compiled
             .automations
             .iter()
             .filter(|(_, automation)| {
                 match_automation_triggers(automation, &req.provider, &req.event, &effective_payload)
             })
-            .map(|(name, _)| name)
+            .map(|(name, _)| name.clone())
             .collect();
 
-        if matched_list.len() > MAX_TRIGGERED_AUTOMATIONS_PER_EVENT {
+        if matched_names.len() > MAX_TRIGGERED_AUTOMATIONS_PER_EVENT {
             return Err(DomainError::validation(format!(
                 "event {}/{} matched {} automations, exceeding MAX_TRIGGERED_AUTOMATIONS_PER_EVENT ({MAX_TRIGGERED_AUTOMATIONS_PER_EVENT})",
                 req.provider,
                 req.event,
-                matched_list.len()
+                matched_names.len()
             )));
         }
 
-        let mut matched_names = Vec::with_capacity(matched_list.len());
-        let mut runs = Vec::with_capacity(matched_list.len());
+        let mut runs = Vec::with_capacity(matched_names.len());
+        let mut failures = Vec::new();
+        let mut first_error = None;
         let payload_str =
             serde_json::to_string_pretty(&effective_payload).unwrap_or_else(|_| "{}".to_owned());
 
-        for name in matched_list {
-            matched_names.push(name.clone());
+        for name in &matched_names {
             let run_req = OpenFactoryRunRequest {
                 message: Some(format!(
                     "Event {}/{}\nPayload:\n{}",
@@ -815,13 +828,28 @@ impl OpenFactoryService {
                 // External webhook/trigger inputs are ALWAYS untrusted to prevent Dual-Sandbox taint bypass!
                 initial_taint: Some(TaintLevel::Untrusted),
             };
-            let report = self
+            match self
                 .run_factory(ctx, org_id, project_id, compiled, bundle, run_req)
-                .await?;
-            runs.push(MatchedAutomationRun {
-                automation_name: name.clone(),
-                report,
-            });
+                .await
+            {
+                Ok(report) => runs.push(MatchedAutomationRun {
+                    automation_name: name.clone(),
+                    report,
+                }),
+                Err(error) => {
+                    failures.push(FailedAutomationRun {
+                        automation_name: name.clone(),
+                        error_code: error.code,
+                        message: error.message.clone(),
+                    });
+                    // The runtime is going away. Do not start more work on it.
+                    let stopping = error.code == ErrorCode::ServiceUnavailable;
+                    first_error.get_or_insert(error);
+                    if stopping {
+                        break;
+                    }
+                }
+            }
         }
 
         let _ = self
@@ -833,7 +861,11 @@ impl OpenFactoryService {
                 AuditCategory::Agent,
                 "open_factory.automations_triggered",
                 Some(compiled.effective_hash.clone()),
-                AuditOutcome::Succeeded,
+                if failures.is_empty() {
+                    AuditOutcome::Succeeded
+                } else {
+                    AuditOutcome::Failed
+                },
                 Some("open_factory_service"),
                 serde_json::json!({
                     "factory_name": compiled.manifest.name,
@@ -841,9 +873,31 @@ impl OpenFactoryService {
                     "event": req.event,
                     "webhook_verified": webhook_verified,
                     "matched_automations": matched_names,
+                    "failed_automations": failures
+                        .iter()
+                        .map(|f| serde_json::json!({
+                            "automation_name": f.automation_name,
+                            "error_code": f.error_code,
+                        }))
+                        .collect::<Vec<_>>(),
                 }),
             )
             .await;
+
+        // A sender must not read an event that did no work as delivered.
+        if runs.is_empty()
+            && let Some(mut error) = first_error
+        {
+            if matched_names.len() > 1 {
+                error.message = format!(
+                    "none of the {} matched automations completed, starting with '{}': {}",
+                    matched_names.len(),
+                    failures[0].automation_name,
+                    error.message
+                );
+            }
+            return Err(error);
+        }
 
         Ok(AutomationTriggerReport {
             factory_name: compiled.manifest.name.clone(),
@@ -852,6 +906,7 @@ impl OpenFactoryService {
             webhook_verified,
             matched_automations: matched_names,
             runs,
+            failures,
         })
     }
 
