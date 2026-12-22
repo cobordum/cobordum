@@ -24,6 +24,46 @@ pub(super) struct ReceiptRecord {
     spill: Option<tool_outputs::PendingArtifact>,
 }
 
+/// How long Zone A waits for a receipt.
+struct ReceiptWait {
+    deadline: Instant,
+    claimed: bool,
+}
+
+impl ReceiptWait {
+    /// Bounds the time a grant can stay pending when no worker serves Zone B.
+    const CLAIM: Duration = Duration::from_secs(60);
+
+    fn new(now: Instant) -> Self {
+        Self {
+            deadline: now + Self::CLAIM,
+            claimed: false,
+        }
+    }
+
+    /// Time in the queue must not count against the tool. A tool that takes
+    /// its own time limit gets that long, plus a margin to publish. This is
+    /// also the longest a turn waits for a worker that died after claiming.
+    fn claimed(&mut self, now: Instant, intent: &ExecutionIntent) {
+        if std::mem::replace(&mut self.claimed, true) {
+            return;
+        }
+        let seconds = |default| {
+            intent
+                .arguments
+                .get("timeout_seconds")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(default)
+        };
+        let declared = match intent.tool_name.as_str() {
+            "web_fetch" => seconds(30).min(120),
+            "watch_process" => seconds(0).min(3_600),
+            _ => 30,
+        };
+        self.deadline = now + Duration::from_secs(declared + 30);
+    }
+}
+
 impl QueuedGrant {
     fn decode(row: &StoredResource) -> DomainResult<Self> {
         let request = Self::deserialize(&row.payload)
@@ -105,7 +145,7 @@ impl AgentRuntimeService {
             .publish_control(WorkerControlSignal::WakeAgent { agent_id: agent.id })
             .await;
 
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut wait = ReceiptWait::new(Instant::now());
         let mut next_state_check = Instant::now();
         loop {
             let receipt = store.get(KIND_EXEC_RECEIPT, &grant_id_s).await?;
@@ -148,7 +188,8 @@ impl AgentRuntimeService {
                             "Zone B rejected the execution grant",
                         ));
                     }
-                    Some("pending" | "running") => {}
+                    Some("pending") => {}
+                    Some("running") => wait.claimed(Instant::now(), intent),
                     _ => {
                         return Err(DomainError::new(
                             ErrorCode::StateTransitionConflict,
@@ -158,7 +199,7 @@ impl AgentRuntimeService {
                 }
             }
 
-            let failure = if Instant::now() >= deadline {
+            let failure = if Instant::now() >= wait.deadline {
                 DomainError::new(
                     ErrorCode::ServiceUnavailable,
                     "timed out waiting for Zone B execution receipt",
@@ -515,5 +556,63 @@ impl AgentRuntimeService {
         tx.insert(&published).await?;
         tx.commit().await?;
         Ok(result.receipt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn intent(tool: &str, arguments: serde_json::Value) -> ExecutionIntent {
+        ExecutionIntent {
+            intent_id: Uuid::nil(),
+            tool_call_id: PublicId::new(IdKind::ToolCall),
+            agent_id: PublicId::new(IdKind::Agent),
+            turn_id: PublicId::new(IdKind::AgentTurn),
+            tool_name: tool.to_owned(),
+            capability: capability_for_tool(tool),
+            arguments,
+            target_machine_id: None,
+            target_memory_store: None,
+            taint: TaintLevel::Trusted,
+            idempotency_key: String::new(),
+            issued_at: DateTime::UNIX_EPOCH,
+        }
+    }
+
+    #[test]
+    fn a_claimed_grant_gets_the_time_its_tool_declares() {
+        let queued = Instant::now();
+        // A grant can be claimed at the very end of its time in the queue.
+        let claimed = queued + Duration::from_secs(59);
+        for (tool, arguments, allowed) in [
+            ("web_fetch", serde_json::json!({"timeout_seconds":120}), 150),
+            ("web_fetch", serde_json::json!({}), 60),
+            (
+                "watch_process",
+                serde_json::json!({"timeout_seconds":3600}),
+                3_630,
+            ),
+            (
+                "watch_process",
+                serde_json::json!({"timeout_seconds":u64::MAX}),
+                3_630,
+            ),
+            (
+                "run_command",
+                serde_json::json!({"timeout_seconds":900}),
+                60,
+            ),
+        ] {
+            let intent = intent(tool, arguments);
+            let mut wait = ReceiptWait::new(queued);
+            assert_eq!(wait.deadline, queued + Duration::from_secs(60));
+            wait.claimed(claimed, &intent);
+            let deadline = claimed + Duration::from_secs(allowed);
+            assert_eq!(wait.deadline, deadline, "{tool}");
+            // Later polls see the same claim and must not extend it again.
+            wait.claimed(claimed + Duration::from_secs(30), &intent);
+            assert_eq!(wait.deadline, deadline, "{tool}");
+        }
     }
 }

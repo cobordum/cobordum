@@ -495,7 +495,7 @@ All Kubernetes pods run the exact same `cobordum` binary with different subcomma
 
 > [!WARNING]
 > **Split-Process Completeness:** Running `cobordum api` alone will **not** execute asynchronous agent turns or fire cron triggers. In split-workload deployments, you **must** also run:
-> - `cobordum worker` (in `direct` mode), **or both** `cobordum llm-worker` **and** `cobordum exec-worker` together (in `dual` mode — running Zone A without Zone B causes Zone A to time out after 60 seconds waiting for Zone B execution receipts), **AND**
+> - `cobordum worker` (in `direct` mode), **or both** `cobordum llm-worker` **and** `cobordum exec-worker` together (in `dual` mode — running Zone A without Zone B causes Zone A to time out after 60 seconds waiting for Zone B to claim an execution grant), **AND**
 > - `cobordum maintenance` (for cron triggers, lock reaping, webhook/OTel delivery, and cleanup jobs).
 
 ### Queue handoff and shutdown
