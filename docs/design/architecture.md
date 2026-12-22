@@ -115,6 +115,8 @@ All UTC timestamps are serialized with fixed-width RFC 3339 nanoseconds (`YYYY-M
 
 ### Leader Election (`maintenance_leases`, 30-Second TTL)
 
+A cycle first serves work with a deadline: expired leases, crons, scheduled inputs and delivery retries. While it then contacts machine providers, it repeats that work every 5 seconds, so a provider that hangs cannot delay other organizations. After one slow failed status request, the other machines of that pool wait for the next cycle.
+
 `ClusterHealthPort::try_advisory_leader_lock("cobordum_maintenance_leader")` uses identical atomic lease semantics in **both SQLite and PostgreSQL** via the `maintenance_leases` table (rather than session-scoped Postgres advisory locks that are fragile across pooled connections):
 
 ```sql

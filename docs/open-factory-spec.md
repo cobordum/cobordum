@@ -251,7 +251,7 @@ This extension also permits the four workspace storage tools and `skill` when sk
 - The suite pins the provider destination before the first task. A change to that destination stops the comparison. Credential rotation and live grants still apply.
 - If a task exhausts its transition limit, the benchmark first saves a failed run. Its task result has `run_status: failed`, `error_code: contract_violation`, zero credit, no verdicts and the actual stage and router usage. The task counts toward the denominator and the suite proceeds. Other execution or storage errors stop the suite. A direct run or resume still returns an error on exhaustion. Resuming a paused task does not recompute the aggregate benchmark.
 - Incomplete, paused or hook-denied tasks cannot pass. A configured correctness judge must return a JSON object with a boolean `passed` and a numeric `score` in `[0, 1]`. An unavailable judge or malformed verdict returns an error. Without a judge, only whole-task scorer verdicts can establish success. Missing evidence yields a failed task with score zero.
-- Worker, router, scorer and judge calls use the agent runtime's model grants, budget checks and usage accounting. A successful provider call incurs usage even if the returned classification is invalid.
+- Worker, router, scorer and judge calls use the agent runtime's model grants, budget checks and usage accounting. A completed provider call incurs the usage it reports even if its answer or classification is invalid.
 
 ## Runtime limits
 
