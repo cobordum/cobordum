@@ -461,31 +461,48 @@ impl ExecutionResultReceipt {
 }
 
 /// Redacts all `exec_only` secrets from execution output before crossing back into the LLM Sandbox.
-pub fn redact_exec_secrets(text: &str, secrets: &[String]) -> (String, usize) {
-    // Tool results are JSON, and a text in them can be JSON again.
-    let escaped = |text: &String| {
-        let quoted = serde_json::Value::from(text.as_str()).to_string();
-        quoted[1..quoted.len() - 1].to_owned()
-    };
-    let mut forms = BTreeSet::new();
-    for secret in secrets.iter().filter(|secret| secret.len() >= 4) {
-        let once = escaped(secret);
-        forms.extend([escaped(&once), once, secret.clone()]);
-    }
-    // One secret can contain another. Removing the short one first would leave
-    // the rest of the long one readable.
-    let mut forms: Vec<_> = forms.into_iter().collect();
-    forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
-    let mut output = text.to_owned();
-    let mut count = 0usize;
-    for form in forms {
-        let matches = output.matches(&form).count();
-        if matches > 0 {
-            count += matches;
-            output = output.replace(&form, "[REDACTED_EXEC_SECRET]");
+/// Build it once per result: a structured result can hold a million strings.
+#[allow(missing_debug_implementations)] // It holds the secrets.
+pub struct ExecSecretRedactor {
+    /// Every readable form of the secrets, the longest first.
+    forms: Vec<String>,
+}
+
+impl ExecSecretRedactor {
+    pub fn new(secrets: &[String]) -> Self {
+        // Tool results are JSON, and a text in them can be JSON again.
+        let escaped = |text: &String| {
+            let quoted = serde_json::Value::from(text.as_str()).to_string();
+            quoted[1..quoted.len() - 1].to_owned()
+        };
+        let mut forms = BTreeSet::new();
+        for secret in secrets.iter().filter(|secret| secret.len() >= 4) {
+            let once = escaped(secret);
+            forms.extend([escaped(&once), once, secret.clone()]);
         }
+        // One secret can contain another. Removing the short one first would leave
+        // the rest of the long one readable.
+        let mut forms: Vec<_> = forms.into_iter().collect();
+        forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
+        Self { forms }
     }
-    (output, count)
+
+    pub fn redact(&self, text: &str) -> (String, usize) {
+        let mut output = text.to_owned();
+        let mut count = 0usize;
+        for form in &self.forms {
+            // A search prepares the whole form first, however short the text.
+            if form.len() > output.len() {
+                continue;
+            }
+            let matches = output.matches(form).count();
+            if matches > 0 {
+                count += matches;
+                output = output.replace(form, "[REDACTED_EXEC_SECRET]");
+            }
+        }
+        (output, count)
+    }
 }
 
 #[cfg(test)]
@@ -498,13 +515,13 @@ mod tests {
         let odd = "p4ss\"wo\\rd\nend";
         let inner = serde_json::json!({ "key": odd }).to_string();
         let result = serde_json::json!([{ "text": odd }, { "text": inner }]).to_string();
-        let (text, count) = redact_exec_secrets(&result, &[odd.to_owned()]);
+        let (text, count) = ExecSecretRedactor::new(&[odd.to_owned()]).redact(&result);
         assert_eq!(count, 2);
         assert!(!text.contains("p4ss") && !text.contains("end"), "{text}");
         assert!(serde_json::from_str::<serde_json::Value>(&text).is_ok());
 
         let secrets = ["admin".to_owned(), "admin-S3cret!".to_owned()];
-        let (text, _) = redact_exec_secrets("pw=admin-S3cret! user=admin", &secrets);
+        let (text, _) = ExecSecretRedactor::new(&secrets).redact("pw=admin-S3cret! user=admin");
         assert_eq!(
             text,
             "pw=[REDACTED_EXEC_SECRET] user=[REDACTED_EXEC_SECRET]"
@@ -681,10 +698,8 @@ mod tests {
 
     #[test]
     fn redacts_exec_only_secrets_completely() {
-        let (clean, count) = redact_exec_secrets(
-            "token is super-secret-db-token and again super-secret-db-token",
-            &["super-secret-db-token".to_owned()],
-        );
+        let (clean, count) = ExecSecretRedactor::new(&["super-secret-db-token".to_owned()])
+            .redact("token is super-secret-db-token and again super-secret-db-token");
         assert_eq!(count, 2);
         assert!(!clean.contains("super-secret-db-token"));
         assert!(clean.contains("[REDACTED_EXEC_SECRET]"));
