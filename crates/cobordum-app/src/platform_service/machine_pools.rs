@@ -145,8 +145,10 @@ pub(crate) fn provision_config(
             }
             "mode" if value == "local_simulated" => {}
             "timeout_seconds"
-                if provider == SandboxProviderKind::E2b
-                    && value.as_u64().is_some_and(|n| (60..=86_400).contains(&n)) => {}
+                if matches!(
+                    provider,
+                    SandboxProviderKind::E2b | SandboxProviderKind::Novita
+                ) && value.as_u64().is_some_and(|n| (60..=86_400).contains(&n)) => {}
             key if option_name(provider, key).is_some()
                 && value.as_str().is_some_and(|s| !s.trim().is_empty()) => {}
             _ => {
@@ -513,10 +515,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_an_e2b_pool_sets_a_sandbox_lifetime() {
+    fn only_pools_with_a_sandbox_lifetime_can_set_it() {
         let config = |provider, base: Value| provision_config(provider, &base, &[]);
         let day = json!({"timeout_seconds": 86_400});
         assert!(config(SandboxProviderKind::E2b, day.clone()).is_ok());
+        assert!(config(SandboxProviderKind::Novita, day.clone()).is_ok());
         assert!(config(SandboxProviderKind::Daytona, day).is_err());
         for bad in [json!(0), json!(86_401), json!("60")] {
             assert!(config(SandboxProviderKind::E2b, json!({"timeout_seconds": bad})).is_err());

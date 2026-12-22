@@ -279,7 +279,7 @@ cobordum run examples/agent-multi-instance-triage.yaml \
 Cobordum supports two machine topologies at the organization level, shared selectively into projects via `machine-grants` and `machine-pool-grants`:
 
 1. **BYO (Bring-Your-Own) Machines** running the standalone outbound `cobordum-daemon` binary (zero inbound firewall ports or SSH keys required).
-2. **Managed Cloud/Container Sandbox Pools** across 14 real HTTP REST providers.
+2. **Managed Cloud/Container Sandbox Pools** through the REST APIs of the providers below.
 
 ### Connecting BYO Machines (`cobordum-daemon`)
 
@@ -376,26 +376,24 @@ An agent with `machine_sources` runs commands over the selected machine's outbou
 
 The daemon also accepts skill offers. Its current process interface supports pipes only. Machine file-transfer tools and daemon-initiated programmatic execution return explicit errors. See [System Architecture](./design/architecture.md#command-execution-and-process-outcomes) for the transport and ownership checks.
 
-### Managed Machine Pool Providers (14 Real HTTP REST Providers)
+### Managed Machine Pool Providers
 
-Cobordum includes a unified SSRF-hardened REST adapter for **all 14** sandbox providers. The end-to-end suite runs only Docker. The others are tested against mock servers, never against a live account, so try a pool before you depend on it:
+Cobordum creates machines through the REST APIs of these sandbox providers. The end-to-end suite runs only Docker. The others follow the published API documentation and are tested against mock servers, never against a live account, so try a pool before you depend on it:
 
 | Provider (`provider`) | Default API Endpoint | Auth Scheme | Sleep / Wake Supported |
 |---|---|---|---|
-| `agent37` | `https://api.agent37.ai` | Bearer | No |
-| `arker` | `https://us-east.arker.ai/api` | Bearer | Yes |
+| `agent37` | `https://api.agent37.com` | Bearer | No |
 | `blaxel` | `https://api.blaxel.ai` | Dual Bearer headers (`Authorization: Bearer <token>` and `X-Blaxel-Authorization: Bearer <token>`) using the single primary token | Yes |
-| `boxd` | `https://api.boxd.dev` | Bearer | Yes |
-| `createos` | `https://api.sb.createos.sh` | Bearer | Yes |
 | `daytona` | `https://app.daytona.io/api` | Bearer | No |
 | `docker` | `https://127.0.0.1:2376` | Bearer (**requires `COBORDUM_DOCKER_POOLS_ENABLED=1`**) | No |
 | `e2b` | `https://api.e2b.app` | `X-API-Key` | No |
-| `freestyle` | `https://api.freestyle.sh/v5` | Bearer | Yes |
-| `modal` | `https://api.modal.com` | Modal Key + Secret | No |
-| `novita` | `https://us-phx-1.sandbox.novita.ai` | Bearer | No |
-| `superserve` | `https://api.superserve.dev` | Bearer | No |
-| `tenki` | `https://api.tenki.cloud` | Bearer | No |
-| `unikraft` | `https://api.fra0.unikraft.cloud` | Bearer | Yes |
+| `novita` | `https://api.us-phx-1.sandbox.novita.ai` | `X-API-Key` | No |
+| `superserve` | `https://api.superserve.ai` | `X-API-Key` | No |
+| `unikraft` | `https://api.fra.unikraft.cloud` | Bearer | Yes |
+
+`arker`, `boxd`, `createos`, `freestyle`, `modal` and `tenki` have no default endpoint. Their public APIs are gRPC only, or cannot give a new sandbox the variables of its daemon. Creating such a pool fails unless `api_base_url` in `provider_config` names your own gateway that accepts the adapter's requests.
+
+The image or template must start `cobordum-daemon` itself. The adapter passes `COBORDUM_API_URL` and `COBORDUM_MACHINE_TOKEN` as variables. Superserve documents that it sets them for commands and terminal sessions, so check there, and with E2B and Novita, that a process of the template can read them.
 
 **Creating, testing, and granting a machine pool:**
 
@@ -440,7 +438,7 @@ curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/projects/${COBORDU
   -d '{"machine_pool_id":"mpo_...","max_total_machines":10}'
 ```
 
-An HTTP 204 from `check-connection` confirms a successful provider health request. It does not create a sandbox. E2B and Novita accept `template_id`. Other adapters accept `image`. A project or agent can override these options. Only the pool can set the provider endpoint. An E2B sandbox ends after one hour, whatever it is doing. Set `timeout_seconds` in the pool's `provider_config` to change this (60 to 86400; the E2B plan sets the real maximum). Daytona builds the sandbox from `image` and rounds memory up to whole GB. Unsupported options, including startup scripts, fail validation.
+An HTTP 204 from `check-connection` confirms a successful provider health request. It does not create a sandbox. E2B and Novita accept `template_id`. Other adapters accept `image`. For Agent37 and Superserve it is the name of a template. A project or agent can override these options. Only the pool can set the provider endpoint. An E2B or Novita sandbox ends after one hour, whatever it is doing. Set `timeout_seconds` in the pool's `provider_config` to change this (60 to 86400; your plan sets the real maximum). Daytona builds the sandbox from `image`. Daytona and Agent37 round memory up to whole GB. Unsupported options, including startup scripts, fail validation.
 
 The control plane reserves the requested CPU, memory and machine count before it contacts the provider. A request must fit both the pool and its project grant. A zero total blocks new reservations for that resource. Usage includes provisioning and pending deletion until cleanup succeeds. Resizing defaults leaves earlier charges unchanged. For older machines with unknown sizes, bounded CPU or memory admission stays closed until those machines are removed. Check the provider's actual machine size separately. For example, the E2B adapter records CPU and memory in metadata. Blaxel rejects CPU settings.
 
