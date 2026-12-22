@@ -223,7 +223,7 @@ curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/projects/${COBORDU
   }'
 ```
 
-2. **Spend budgets** apply to the organization, project, profile or agent. Before dispatch, Cobordum compares committed spend with each applicable limit, starting with the broadest scope. Windows use UTC days, weeks starting Monday, calendar months or the entire lifetime. In-flight requests can complete after the limit is reached, so final spend can exceed it. An explicit zero price permits free calls. Missing prices block calls under a budget.
+2. **Spend budgets** apply to the organization, project, profile or agent. Before dispatch, Cobordum compares committed spend with each applicable limit, starting with the broadest scope. Windows use UTC days, weeks starting Monday, calendar months or the entire lifetime. In-flight requests can complete after the limit is reached, so final spend can exceed it, unless the budget sets [`reserve_estimated_cost`](./agents.md#cost-budgets). An explicit zero price permits free calls. Missing prices block calls under a budget.
 
 ```bash
 # Organization monthly budget

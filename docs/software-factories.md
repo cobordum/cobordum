@@ -460,7 +460,7 @@ Cobordum evaluates text and tool guardrails on every turn — blocking or requir
 
 ### 4. Hard USD Spend Ceilings (`budgets`)
 
-Attach `org`, `project`, `profile`, and per-`agent` USD budgets (`day` / `week` / `month` / `lifetime`) via `POST /api/v1/orgs/{orgID}/budgets` so a runaway PR loop or nightly audit stops cleanly with a `budget_reached` error instead of burning unbounded LLM spend.
+Attach `org`, `project`, `profile`, and per-`agent` USD budgets (`day` / `week` / `month` / `lifetime`) via `POST /api/v1/orgs/{orgID}/budgets` so a runaway PR loop or nightly audit stops cleanly with a `budget_reached` error instead of burning unbounded LLM spend. Agents that work in parallel can finish above the limit unless the budget sets [`reserve_estimated_cost`](./agents.md#cost-budgets).
 
 ### 5. Tamper-Evident PQC Audit Verification (`cobordum audit-verify`)
 

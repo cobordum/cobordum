@@ -74,6 +74,22 @@ impl ResourceWritePort for WriteTx {
         })
     }
 
+    async fn usage_since(
+        &mut self,
+        org: PublicId,
+        since: Option<DateTime<Utc>>,
+    ) -> DomainResult<Vec<StoredResource>> {
+        super::transactions::on_connection!(self, |conn| sqlx::query(super::USAGE_SINCE)
+            .bind(org.encode())
+            .bind(since.map(super::fmt_ts).unwrap_or_default())
+            .fetch_all(conn)
+            .await
+            .map_err(db_error)?
+            .iter()
+            .map(row_to_resource)
+            .collect())
+    }
+
     async fn actors_by_external_id(
         &mut self,
         org: PublicId,

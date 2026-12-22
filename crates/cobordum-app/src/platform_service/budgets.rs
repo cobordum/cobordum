@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 pub struct BudgetAttachment {
     pub interval: BudgetInterval,
     pub amount_usd: String,
+    #[serde(default)]
+    pub reserve_estimated_cost: bool,
 }
 
 /// Attach to a new agent or profile. The caller locks the organization
@@ -83,6 +85,7 @@ async fn attach(
             agent_profile_id: target.filter(|id| id.kind() == IdKind::AgentProfile),
             interval: spec.interval,
             amount_usd: parse_positive_usd(&spec.amount_usd)?,
+            reserve_estimated_cost: spec.reserve_estimated_cost,
             created_at: now,
             updated_at: now,
         };
@@ -216,6 +219,7 @@ impl PlatformService {
         agent_id: Option<PublicId>,
         interval: BudgetInterval,
         amount_usd_str: &str,
+        reserve_estimated_cost: bool,
     ) -> DomainResult<Budget> {
         let amount_usd = parse_positive_usd(amount_usd_str)?;
         // Flat clients used to omit the project on individual targets. Use
@@ -253,6 +257,7 @@ impl PlatformService {
             agent_id,
             interval,
             amount_usd,
+            reserve_estimated_cost,
             created_at: now,
             updated_at: now,
         };
@@ -266,9 +271,15 @@ impl PlatformService {
         ctx: &AuthContext,
         org: PublicId,
         id: PublicId,
-        amount: &str,
+        amount: Option<&str>,
+        reserve_estimated_cost: Option<bool>,
     ) -> DomainResult<Budget> {
-        let amount = parse_positive_usd(amount)?;
+        if amount.is_none() && reserve_estimated_cost.is_none() {
+            return Err(DomainError::validation(
+                "set amount_usd or reserve_estimated_cost",
+            ));
+        }
+        let amount = amount.map(parse_positive_usd).transpose()?;
         let mut tx = self.budget_write(ctx, org).await?;
         let current = tx
             .lock(KIND_BUDGET, &id.encode())
@@ -276,7 +287,9 @@ impl PlatformService {
             .filter(|r| r.org_id.as_deref() == Some(&org.encode()))
             .ok_or_else(missing)?;
         let mut budget = decode_budget(&current)?;
-        budget.amount_usd = amount;
+        budget.amount_usd = amount.unwrap_or(budget.amount_usd);
+        budget.reserve_estimated_cost =
+            reserve_estimated_cost.unwrap_or(budget.reserve_estimated_cost);
         budget.updated_at = self.deps.clock.now().max(budget.updated_at);
         save(&mut *tx, Some(&current), &budget).await?;
         tx.commit().await?;

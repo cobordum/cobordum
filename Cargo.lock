@@ -550,6 +550,7 @@ dependencies = [
  "hmac",
  "regex",
  "reqwest",
+ "rust_decimal",
  "serde",
  "serde_json",
  "serde_yaml",

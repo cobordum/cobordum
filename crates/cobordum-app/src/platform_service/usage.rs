@@ -15,6 +15,7 @@ use cobordum_domain::public_id::{IdKind, PublicId};
 use cobordum_domain::rbac::{Action, AuthContext};
 use cobordum_domain::swarm::collect_descendant_ids;
 use cobordum_domain::usage::validate_window;
+use cobordum_ports::storage::{ResourceFilter, ResourceWritePort, StoredResource};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -162,9 +163,40 @@ fn decimal(value: &Value) -> DomainResult<Option<Decimal>> {
     Ok(Some(usd))
 }
 
+/// State of a usage record while its call is in progress. Its cost is an
+/// estimate, so it takes part only in budget reservations.
+pub(crate) const USAGE_RESERVED: &str = "reserved";
+
+/// A process that dies cannot settle its reservation, so each one expires.
+pub(crate) fn is_held(row: &StoredResource, now: DateTime<Utc>) -> bool {
+    row.payload["reserved_until"]
+        .as_str()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .is_some_and(|until| until > now)
+}
+
+/// Without a window start (None, which sorts first) every call counts.
+pub(crate) fn earliest_window<'a>(
+    budgets: impl IntoIterator<Item = &'a Budget>,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    budgets
+        .into_iter()
+        .map(|b| b.interval.window_start_utc(now))
+        .min()
+        .flatten()
+}
+
+fn lacks_root(rows: &[StoredResource]) -> bool {
+    rows.iter()
+        .any(|r| r.payload.get("root_agent_id").is_none())
+}
+
 #[derive(Debug)]
 pub(crate) struct Ledger {
     calls: Vec<Call>,
+    /// Calls in progress at their highest possible cost.
+    reserved: Vec<Call>,
 }
 impl Ledger {
     /// Reads calls that started at or after `since`, or all of them. Usage
@@ -179,24 +211,53 @@ impl Ledger {
         let rows = deps.resources.usage_since(org, since).await?;
         // Legacy records contain only the immediate agent. Load the historical
         // tree once, and only if a relevant row predates root attribution.
-        let mut legacy = BTreeMap::new();
-        if rows
-            .iter()
-            .any(|r| r.payload.get("root_agent_id").is_none())
-        {
-            for row in deps
-                .resources
+        let agents = if lacks_root(&rows) {
+            deps.resources
                 .list(KIND_AGENT, Some(&org_id), None, None, true)
                 .await?
-            {
-                legacy.insert(row.id, row.payload);
-            }
-        }
+        } else {
+            Vec::new()
+        };
+        Self::from_rows(rows, agents, projects, deps.clock.now())
+    }
+
+    /// Read committed and reserved spend after the locks held by `tx`. An
+    /// old record of a deleted child counts for that child alone.
+    pub(crate) async fn load_locked(
+        tx: &mut dyn ResourceWritePort,
+        org: PublicId,
+        since: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> DomainResult<Self> {
+        let org_id = org.encode();
+        let rows = tx.usage_since(org, since).await?;
+        let agents = if lacks_root(&rows) {
+            let filter = ResourceFilter {
+                org_id: Some(&org_id),
+                ..Default::default()
+            };
+            tx.list(KIND_AGENT, filter).await?
+        } else {
+            Vec::new()
+        };
+        Self::from_rows(rows, agents, None, now)
+    }
+
+    fn from_rows(
+        rows: Vec<StoredResource>,
+        agents: Vec<StoredResource>,
+        projects: Option<&BTreeMap<PublicId, String>>,
+        now: DateTime<Utc>,
+    ) -> DomainResult<Self> {
+        let legacy: BTreeMap<_, _> = agents.into_iter().map(|r| (r.id, r.payload)).collect();
         let mut calls = Vec::new();
+        let mut reserved = Vec::new();
         for row in rows {
-            if row.state.as_deref() != Some("committed") {
-                continue;
-            }
+            let calls = match row.state.as_deref() {
+                Some("committed") => &mut calls,
+                Some(USAGE_RESERVED) if is_held(&row, now) => &mut reserved,
+                _ => continue,
+            };
             let project = PublicId::parse(
                 IdKind::Project,
                 row.project_id.as_deref().ok_or_else(invalid)?,
@@ -265,7 +326,7 @@ impl Ledger {
                 reported,
             });
         }
-        Ok(Self { calls })
+        Ok(Self { calls, reserved })
     }
 
     /// Load what `spend` needs for these budgets at this same `now`. A lifetime
@@ -277,12 +338,22 @@ impl Ledger {
         budgets: impl IntoIterator<Item = &Budget>,
         now: DateTime<Utc>,
     ) -> DomainResult<Self> {
-        let since = budgets
-            .into_iter()
-            .map(|b| b.interval.window_start_utc(now))
-            .min()
-            .flatten();
-        Self::load(deps, org, None, since).await
+        Self::load(deps, org, None, earliest_window(budgets, now)).await
+    }
+
+    /// What is spent or may still be spent. Another replica's clock can be
+    /// ahead, so a call that seems to start later counts as well.
+    pub(crate) fn held(&self, budget: &Budget, now: DateTime<Utc>) -> Decimal {
+        let start = budget.interval.window_start_utc(now);
+        self.calls
+            .iter()
+            .chain(&self.reserved)
+            .filter(|c| {
+                start.is_none_or(|s| c.started >= s)
+                    && budget.covers_turn(c.project, c.root, c.profile, c.agent)
+            })
+            .filter_map(|c| c.effective)
+            .fold(Decimal::ZERO, |total, price| total.saturating_add(price))
     }
 
     pub(crate) fn spend(&self, budget: &Budget, now: DateTime<Utc>) -> Decimal {

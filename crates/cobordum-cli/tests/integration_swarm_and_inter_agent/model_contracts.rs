@@ -292,6 +292,7 @@ async fn child_and_root_share_agent_and_profile_spend_in_both_directions() {
                     agent,
                     BudgetInterval::Lifetime,
                     "0.000025",
+                    false,
                 )
                 .await
                 .unwrap();

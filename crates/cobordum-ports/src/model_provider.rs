@@ -58,6 +58,9 @@ pub struct ModelToolCallRequest {
     pub arguments: serde_json::Value,
 }
 
+/// Applies to one request when the provider sets no other limit.
+pub const DEFAULT_REQUEST_TIMEOUT_MS: u32 = 3_600_000;
+
 /// Transport-only material. A fallback is another org-managed credential
 /// for the same provider. Do not copy resolved credentials into events or logs.
 #[derive(Clone, Default, PartialEq, Eq)]

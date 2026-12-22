@@ -939,6 +939,7 @@ async fn worker_grant_is_checked_before_provisioning_and_budget_before_judging()
             None,
             BudgetInterval::Lifetime,
             "1.00",
+            false,
         )
         .await
         .unwrap();

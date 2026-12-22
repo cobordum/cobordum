@@ -2,20 +2,23 @@
 use super::{
     AgentRecord, AgentRuntimeService, KIND_CONFIGURED_MODEL, KIND_MODEL_PROVIDER, KIND_USAGE_RECORD,
 };
-use crate::platform_service::usage::Ledger;
+use crate::platform_service::usage::{Ledger, USAGE_RESERVED, earliest_window};
 use crate::platform_service::{
     ConfiguredModel, KIND_BUDGET, KIND_MODEL_GRANT, ModelProviderConfig, validate_model_grant,
 };
 use chrono::{DateTime, Utc};
 use cobordum_domain::agent_config::{CacheRetention, CompiledAgentConfig};
-use cobordum_domain::budget::{Budget, ModelPricing, check_budget_enforcement};
+use cobordum_domain::budget::{
+    Budget, ModelPricing, check_budget_enforcement, check_budget_reservation,
+};
 use cobordum_domain::compaction::estimate_text_tokens;
 use cobordum_domain::error::{DomainError, DomainResult};
 use cobordum_domain::events::ModelUsage;
 use cobordum_domain::model_limits::{ModelLimits, RequestBudget};
 use cobordum_domain::public_id::PublicId;
 use cobordum_ports::model_provider::{
-    ModelApiFormat, ModelChatMessage, ModelInvokeRequest, ModelInvokeResponse,
+    DEFAULT_REQUEST_TIMEOUT_MS, ModelApiFormat, ModelChatMessage, ModelInvokeRequest,
+    ModelInvokeResponse,
 };
 use cobordum_ports::storage::StoredResource;
 use rust_decimal::Decimal;
@@ -31,6 +34,15 @@ pub(super) struct SelectedModel {
     pub(super) limits: ModelLimits,
     max_tokens_per_turn: Option<u32>,
     pricing: Option<ModelPricing>,
+}
+
+/// One admitted attempt. Its usage belongs to the budget windows in which it
+/// started, and settling it replaces what it reserved.
+#[derive(Debug)]
+pub(super) struct Dispatch {
+    root_profile: Option<PublicId>,
+    started_at: DateTime<Utc>,
+    reservation: Option<String>,
 }
 
 pub(super) fn check_config_limits(
@@ -317,7 +329,7 @@ impl AgentRuntimeService {
         let scope = self
             .authorize_model_dispatch(&agent, &selected, provider_config, name, binding, &mut req)
             .await?;
-        let started_at = self.deps.clock.now();
+        let dispatch = self.begin_dispatch(&agent, &selected, scope, &req).await?;
         let start = std::time::Instant::now();
         let result = self.deps.model_provider.invoke(req).await;
         // A completed call is charged even if its answer is invalid.
@@ -336,16 +348,10 @@ impl AgentRuntimeService {
             result.is_ok(),
         );
         if let Some(usage) = billed {
-            self.record_usage(
-                &agent,
-                provider_config,
-                name,
-                usage,
-                &selected,
-                scope,
-                started_at,
-            )
-            .await?;
+            self.record_usage(&agent, provider_config, name, usage, &selected, dispatch)
+                .await?;
+        } else {
+            self.release_dispatch(dispatch).await;
         }
         result
     }
@@ -379,7 +385,119 @@ impl AgentRuntimeService {
         self.admit_model(agent, &live).await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// The last step before the provider call. If a budget asks for it, hold
+    /// the highest cost of the call. The decision and the reservation share a
+    /// transaction that locks those budgets, so overlapping calls cannot
+    /// spend the same remainder.
+    pub(super) async fn begin_dispatch(
+        &self,
+        agent: &AgentRecord,
+        selected: &SelectedModel,
+        root_profile: Option<PublicId>,
+        req: &ModelInvokeRequest,
+    ) -> DomainResult<Dispatch> {
+        let mut dispatch = Dispatch {
+            root_profile,
+            started_at: self.deps.clock.now(),
+            reservation: None,
+        };
+        let Some(pricing) = selected.pricing.as_ref().filter(|p| !p.is_zero()) else {
+            return Ok(dispatch);
+        };
+        let mut ids: Vec<_> = self
+            .applicable_budgets(agent, root_profile)
+            .await?
+            .into_iter()
+            .filter(|b| b.reserve_estimated_cost)
+            .map(|b| b.id.encode())
+            .collect();
+        if ids.is_empty() {
+            return Ok(dispatch);
+        }
+        let output = req.max_output_tokens.ok_or_else(|| {
+            DomainError::validation(
+                "a budget with reserve_estimated_cost needs an output limit; set max_output_tokens on the model or default_max_output_tokens on the agent",
+            )
+        })?;
+        let estimate = pricing.highest_usd(estimate_request_tokens(req)?, u64::from(output));
+        // Every call locks in the same order.
+        ids.sort();
+        let mut tx = self.deps.resources.begin_resource_write().await?;
+        let mut budgets = Vec::new();
+        for id in ids {
+            if let Some(row) = tx.lock(KIND_BUDGET, &id).await? {
+                let budget = crate::platform_service::decode_budget(&row)?;
+                if budget.reserve_estimated_cost {
+                    budgets.push(budget);
+                }
+            }
+        }
+        if budgets.is_empty() {
+            return Ok(dispatch);
+        }
+        // Waiting for the locks can cross into another budget window.
+        let now = self.deps.clock.now();
+        dispatch.started_at = now;
+        let since = earliest_window(&budgets, now);
+        let ledger = Ledger::load_locked(&mut *tx, agent.org_id, since, now).await?;
+        let held: Vec<_> = budgets
+            .into_iter()
+            .map(|b| {
+                let held = ledger.held(&b, now);
+                (b, held)
+            })
+            .collect();
+        check_budget_reservation(&held, estimate)?;
+        let timeout = req
+            .options
+            .transport
+            .request_timeout_ms
+            .unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS);
+        // Each fallback credential can start another request.
+        let attempts = 1 + req.options.transport.fallback_auth_header_values.len() as i64;
+        let until = now
+            + chrono::Duration::milliseconds(i64::from(timeout) * attempts)
+            + chrono::Duration::minutes(1);
+        let id = self.deps.ids.next_uuid().to_string();
+        tx.insert(&StoredResource {
+            id: id.clone(),
+            org_id: Some(agent.org_id.encode()),
+            project_id: Some(agent.project_id.encode()),
+            parent_id: Some(agent.id.encode()),
+            kind: KIND_USAGE_RECORD.to_owned(),
+            name: None,
+            state: Some(USAGE_RESERVED.to_owned()),
+            payload: serde_json::json!({
+                "agent_id": agent.id,
+                "root_agent_id": agent.root_agent_id,
+                "root_agent_profile_id": root_profile,
+                "effective_usd": estimate.to_string(),
+                "reserved_until": until.to_rfc3339(),
+            }),
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+        })
+        .await?;
+        tx.commit().await?;
+        dispatch.reservation = Some(id);
+        Ok(dispatch)
+    }
+
+    /// The call reported no usage. A reservation that cannot be deleted now
+    /// expires on its own, so never replace the outcome of the call.
+    pub(super) async fn release_dispatch(&self, dispatch: Dispatch) {
+        if let Some(id) = dispatch.reservation
+            && let Err(error) = self
+                .deps
+                .resources
+                .hard_delete(KIND_USAGE_RECORD, &id)
+                .await
+        {
+            tracing::warn!(%error, "could not release a budget reservation");
+        }
+    }
+
     pub(super) async fn record_usage(
         &self,
         agent: &AgentRecord,
@@ -387,16 +505,20 @@ impl AgentRuntimeService {
         model_name: &str,
         usage: &ModelUsage,
         selected: &SelectedModel,
-        root_profile: Option<PublicId>,
-        started_at: DateTime<Utc>,
+        dispatch: Dispatch,
     ) -> DomainResult<()> {
+        let Dispatch {
+            root_profile,
+            started_at,
+            reservation,
+        } = dispatch;
         let now = self.deps.clock.now();
         let norm = usage.clone().normalize();
         let effective_usd = selected.pricing.as_ref().map(|p| p.calculate_usd(&norm));
         self.deps
             .resources
             .upsert(StoredResource {
-                id: self.deps.ids.next_uuid().to_string(),
+                id: reservation.unwrap_or_else(|| self.deps.ids.next_uuid().to_string()),
                 org_id: Some(agent.org_id.encode()),
                 project_id: Some(agent.project_id.encode()),
                 parent_id: Some(agent.id.encode()),
@@ -431,7 +553,8 @@ impl AgentRuntimeService {
     }
 
     /// Check existing spend, including descendants. Calls already in flight
-    /// are permitted to finish under the public API budget contract.
+    /// are permitted to finish under the public API budget contract. Budgets
+    /// that reserve estimated costs also count them, in `begin_dispatch`.
     pub(super) async fn admit_model(
         &self,
         agent: &AgentRecord,

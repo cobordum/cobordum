@@ -19,6 +19,7 @@ REQUIRED = frozenset({
     "event_bus::tests::oversized_tool_update_crosses_independent_pools",
     "postgres_transactions_across_independent_pools",
     "resume_cli::postgres_resume_across_independent_cli_pools",
+    "model_contracts::usage::reservations::budget_reservations_across_independent_pools",
     "process_contract::machine_api::reservation_across_independent_database_pools",
     "access::access_transactions_across_independent_pools",
     "agent_api::compare_and_swap_across_database_pools",
