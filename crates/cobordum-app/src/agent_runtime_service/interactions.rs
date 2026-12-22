@@ -1653,64 +1653,9 @@ impl AgentRuntimeService {
         &self,
         agent: &AgentRecord,
         tc: &mut ToolCallRecord,
+        form: InteractionForm,
         lock_id: Uuid,
     ) -> DomainResult<AgentInteraction> {
-        let mut questions = Vec::new();
-        if let Some(arr) = tc
-            .input
-            .get("questions")
-            .and_then(serde_json::Value::as_array)
-        {
-            for q in arr {
-                let prompt = q
-                    .get("prompt")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("Please respond")
-                    .to_owned();
-                let multiple = q
-                    .get("multiple")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                let mut options: Vec<InteractionOption> = q
-                    .get("options")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|opts| {
-                        opts.iter()
-                            .filter_map(|o| o.get("label").and_then(serde_json::Value::as_str))
-                            .map(|l| InteractionOption {
-                                label: l.to_owned(),
-                                allows_text: false,
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                // Cobordum automatically appends free-text Other option
-                options.push(InteractionOption {
-                    label: "Other".to_owned(),
-                    allows_text: true,
-                });
-                questions.push(InteractionQuestion {
-                    prompt,
-                    multiple,
-                    options,
-                });
-            }
-        }
-        if questions.is_empty() {
-            questions.push(InteractionQuestion {
-                prompt: "Agent requires input".to_owned(),
-                multiple: false,
-                options: vec![InteractionOption {
-                    label: "Other".to_owned(),
-                    allows_text: true,
-                }],
-            });
-        }
-        let form = InteractionForm {
-            title: "Agent question".to_owned(),
-            context: Vec::new(),
-            questions,
-        };
         let interaction = AgentInteraction {
             id: PublicId::new(IdKind::AgentInteraction),
             project_id: agent.project_id,

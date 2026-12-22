@@ -70,8 +70,7 @@ use cobordum_domain::guardrails::{evaluate_text_guardrails, evaluate_tool_execut
 use cobordum_domain::integration::{Integration, IntegrationKind};
 use cobordum_domain::interaction::{
     AgentInteraction, AgentInteractionKind, AgentInteractionState, InteractionContextItem,
-    InteractionForm, InteractionOption, InteractionQuestion, InteractionResolution,
-    is_permission_approved,
+    InteractionForm, InteractionQuestion, InteractionResolution, is_permission_approved,
 };
 use cobordum_domain::machine::{
     DaemonWsMessage, Machine, MachineKind, MachinePool, MachineStatus, ProcessRecord, ProcessState,
@@ -1426,10 +1425,29 @@ impl AgentRuntimeService {
                         )
                         .await?;
                     } else if tc.tool_type != ToolCallType::Custom {
-                        let interaction = self
-                            .open_question_interaction(agent, &mut tc, lock_id)
-                            .await?;
-                        first_paused_interaction.get_or_insert(interaction.id);
+                        match InteractionForm::question_form(&tc.input) {
+                            Ok(form) => {
+                                let interaction = self
+                                    .open_question_interaction(agent, &mut tc, form, lock_id)
+                                    .await?;
+                                first_paused_interaction.get_or_insert(interaction.id);
+                            }
+                            Err(error) => {
+                                consecutive_tool_errors += 1;
+                                self.finish_tool(
+                                    agent,
+                                    &mut tc,
+                                    None,
+                                    ToolCallOutcome::Failed,
+                                    vec![ContentBlock::Text {
+                                        text: error.message,
+                                        metadata: None,
+                                    }],
+                                    None,
+                                )
+                                .await?;
+                            }
+                        }
                     } else if authorization == ToolCallState::AwaitingPermission {
                         let interaction = self
                             .open_permission_interaction(agent, &mut tc, approval_reason, lock_id)
@@ -2200,21 +2218,9 @@ impl AgentRuntimeService {
                     {
                         for mut m in self
                             .secret_skill_memory
-                            .search_memory_store(
-                                store.id,
-                                pattern,
-                                case_i,
-                                limit.saturating_add(offset_line),
-                            )
+                            .search_memory_store(store.id, pattern, case_i, offset_line, limit)
                             .await?
                         {
-                            let line_no = m
-                                .get("line")
-                                .and_then(serde_json::Value::as_u64)
-                                .unwrap_or(0) as usize;
-                            if line_no < offset_line {
-                                continue;
-                            }
                             if let Some(p) = m
                                 .get("path")
                                 .and_then(serde_json::Value::as_str)
@@ -2246,18 +2252,11 @@ impl AgentRuntimeService {
                                         store.id,
                                         pattern,
                                         case_i,
-                                        limit.saturating_add(offset_line),
+                                        offset_line,
+                                        limit,
                                     )
                                     .await?
                                 {
-                                    let line_no = m
-                                        .get("line")
-                                        .and_then(serde_json::Value::as_u64)
-                                        .unwrap_or(0)
-                                        as usize;
-                                    if line_no < offset_line {
-                                        continue;
-                                    }
                                     if let Some(p) = m
                                         .get("path")
                                         .and_then(serde_json::Value::as_str)
@@ -4356,10 +4355,14 @@ fn build_messages_from_events(events: &[AgentEvent]) -> Vec<ModelChatMessage> {
                         _ => {}
                     }
                 }
-                msgs.push(ModelChatMessage::Assistant {
-                    content: text,
-                    tool_calls: tcs,
-                });
+                // A refusal or an answer cut off while thinking has neither.
+                // Providers reject an empty message on every later turn.
+                if !text.trim().is_empty() || !tcs.is_empty() {
+                    msgs.push(ModelChatMessage::Assistant {
+                        content: text,
+                        tool_calls: tcs,
+                    });
+                }
             }
             AgentEventPayload::ToolResult {
                 tool_call_id,

@@ -1329,6 +1329,86 @@ async fn incomplete_model_outcomes_are_not_reported_as_end_turn() {
 mod owned_turn;
 
 #[tokio::test]
+async fn an_empty_answer_is_not_sent_back_to_the_provider() {
+    let app = scripted_app(|req| {
+        for message in &req.messages {
+            if let ModelChatMessage::Assistant {
+                content,
+                tool_calls,
+            } = message
+            {
+                assert!(!content.is_empty() || !tool_calls.is_empty());
+            }
+        }
+        match req.messages.len() {
+            1 => ModelInvokeResponse {
+                stop_reason: ModelOutputStopReason::Refusal,
+                ..text_resp("")
+            },
+            _ => text_resp("answered"),
+        }
+    })
+    .await;
+    let (ctx, _, oid, pid) = setup_user_org_project(&app).await;
+    let (agent, _) = launch(&app, &ctx, oid, pid, "", Some("first")).await;
+    app.agent_runtime
+        .send_input(
+            &ctx,
+            oid,
+            pid,
+            agent.id,
+            new_msg("second"),
+            AgentInputDeliveryMode::Queued,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let summary = run_next(&app, agent.id).await;
+    assert_eq!(summary.final_response, "answered");
+}
+
+#[tokio::test]
+async fn a_malformed_question_goes_back_to_the_model_instead_of_the_operator() {
+    let app = scripted_app(|req| {
+        let result = req.messages.iter().rev().find_map(|m| match m {
+            ModelChatMessage::Tool { content, .. } => Some(content.clone()),
+            _ => None,
+        });
+        let questions = match result {
+            None => json!([{"question":"Where?","options":["staging"]}]),
+            Some(error) => {
+                assert!(error.contains("prompt"), "{error}");
+                json!([{"prompt":"Where?","options":["staging"]}])
+            }
+        };
+        tool_call_resp("q", "ask_question", json!({"questions":questions}))
+    })
+    .await;
+    let (ctx, _, oid, pid) = setup_user_org_project(&app).await;
+    let (_, summary) = launch(
+        &app,
+        &ctx,
+        oid,
+        pid,
+        "tools:\n  ask_question: {}",
+        Some("ask"),
+    )
+    .await;
+    let gate = summary.unwrap().paused_on_interaction.unwrap();
+    let row = app
+        .deps
+        .resources
+        .get("agent_interaction", &gate.encode())
+        .await
+        .unwrap()
+        .unwrap();
+    let question = &row.payload["request"]["questions"][0];
+    assert_eq!(question["prompt"], "Where?");
+    assert_eq!(question["options"][0]["label"], "staging");
+}
+
+#[tokio::test]
 async fn stale_running_tool_finishes_once_after_lease_release() {
     use cobordum_domain::execution::INTERRUPTED_TOOL_MESSAGE;
     let app = scripted_app(|req| {

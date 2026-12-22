@@ -126,6 +126,74 @@ impl InteractionForm {
         }
     }
 
+    /// The form for an `ask_question` call. Every question also gets a
+    /// free-text option. The error tells the model which shape to send.
+    pub fn question_form(input: &serde_json::Value) -> DomainResult<Self> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Choice {
+            Label(String),
+            Option { label: String },
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Question {
+            Prompt(String),
+            Full {
+                prompt: String,
+                #[serde(default)]
+                multiple: bool,
+                #[serde(default)]
+                options: Vec<Choice>,
+            },
+        }
+        let invalid = || {
+            DomainError::validation(
+                "invalid questions: send {\"questions\": [{\"prompt\": \"...\", \"multiple\": false, \"options\": [{\"label\": \"...\"}]}]} with nonempty texts",
+            )
+        };
+        let questions: Vec<Question> =
+            Deserialize::deserialize(&input["questions"]).map_err(|_| invalid())?;
+        let questions = questions
+            .into_iter()
+            .map(|question| {
+                let (prompt, multiple, options) = match question {
+                    Question::Prompt(prompt) => (prompt, false, Vec::new()),
+                    Question::Full {
+                        prompt,
+                        multiple,
+                        options,
+                    } => (prompt, multiple, options),
+                };
+                let mut options: Vec<_> = options
+                    .into_iter()
+                    .map(|choice| match choice {
+                        Choice::Label(label) | Choice::Option { label } => InteractionOption {
+                            label,
+                            allows_text: false,
+                        },
+                    })
+                    .collect();
+                options.push(InteractionOption {
+                    label: "Other".to_owned(),
+                    allows_text: true,
+                });
+                InteractionQuestion {
+                    prompt,
+                    multiple,
+                    options,
+                }
+            })
+            .collect();
+        let form = Self {
+            title: "Agent question".to_owned(),
+            context: Vec::new(),
+            questions,
+        };
+        form.validate().map_err(|_| invalid())?;
+        Ok(form)
+    }
+
     /// Strict validation of interaction form structure, options, and size limits.
     pub fn validate(&self) -> DomainResult<()> {
         if self.title.trim().is_empty() {
@@ -233,6 +301,35 @@ pub fn is_permission_approved(res: &InteractionResolution) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn question_forms_keep_every_question_and_choice_or_fail() {
+        use serde_json::json;
+        let full =
+            json!({"questions":[{"prompt":"Where?","options":[{"label":"A"},{"label":"B"}]}]});
+        let form = InteractionForm::question_form(&full).unwrap();
+        let labels: Vec<_> = form.questions[0]
+            .options
+            .iter()
+            .map(|o| &*o.label)
+            .collect();
+        assert_eq!(labels, ["A", "B", "Other"]);
+        let short = json!({"questions":["Why?",{"prompt":"Where?","options":["A","B"]}]});
+        let short = InteractionForm::question_form(&short).unwrap();
+        assert_eq!(short.questions[0].prompt, "Why?");
+        assert_eq!(short.questions[1], form.questions[0]);
+        for questions in [
+            json!(null),
+            json!([]),
+            json!([""]),
+            json!([{"question":"Where?","options":["A"]}]),
+            json!([{"prompt":"Where?","options":[{"label":""}]}]),
+            json!([{"prompt":"Where?","options":[{"value":"A"}]}]),
+        ] {
+            let error = InteractionForm::question_form(&json!({"questions":questions}));
+            assert!(error.unwrap_err().message.contains("prompt"));
+        }
+    }
 
     #[test]
     fn permission_form_validation_and_normalization() {

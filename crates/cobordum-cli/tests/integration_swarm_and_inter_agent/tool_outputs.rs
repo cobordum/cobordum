@@ -276,6 +276,48 @@ async fn an_artifact_passes_its_taint_to_every_agent_that_reads_it() {
 }
 
 #[tokio::test]
+async fn a_memory_search_continues_after_a_full_page_of_matches() {
+    let app = scripted_app(|req| match req.messages.as_slice() {
+        [ModelChatMessage::User { content }] => {
+            let input = json!({"path":content,"args":["ERROR"],"offset_line":150,"limit":5});
+            tool_call_resp("search", "storage_search", input)
+        }
+        _ => text_resp("done"),
+    })
+    .await;
+    let (ctx, _, oid, pid) = setup_user_org_project(&app).await;
+    let access = cobordum_domain::agent_config::MemoryStoreAccess::ReadWrite;
+    let memory = &app.secret_skill_memory;
+    let store = memory
+        .create_memory_store(&ctx, oid, pid, "notes", "", access)
+        .await
+        .unwrap();
+    let log = "ERROR\n".repeat(300);
+    memory
+        .write_memory_file_cas(store.id, "log.md", log.into(), None, false)
+        .await
+        .unwrap();
+    for path in ["/memory/notes", "/memory"] {
+        let (agent, _) = launch(&app, &ctx, oid, pid, READ, Some(path)).await;
+        let calls = app
+            .deps
+            .resources
+            .list(KIND_TOOL_CALL, None, None, Some(&agent.id.encode()), false)
+            .await
+            .unwrap();
+        let output = calls[0].payload["output_text"].as_str().unwrap();
+        let output: serde_json::Value = serde_json::from_str(output).unwrap();
+        let lines: Vec<_> = output["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["line"].as_u64().unwrap())
+            .collect();
+        assert_eq!(lines, [150, 151, 152, 153, 154], "{path}");
+    }
+}
+
+#[tokio::test]
 async fn custom_result_two_contenders_create_one_artifact() {
     let app = scripted_app(|_| tool_call_resp("ticket", "lookup_ticket", json!({}))).await;
     let (ctx, _, oid, pid) = setup_user_org_project(&app).await;

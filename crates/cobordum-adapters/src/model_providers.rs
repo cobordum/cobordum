@@ -312,7 +312,7 @@ fn messages_body(req: &ModelInvokeRequest) -> serde_json::Value {
                 tool_calls,
             } => {
                 let mut blocks = Vec::new();
-                if !content.is_empty() {
+                if !content.trim().is_empty() {
                     blocks.push(serde_json::json!({"type": "text", "text": content}));
                 }
                 for tc in tool_calls {

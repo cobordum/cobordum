@@ -473,6 +473,7 @@ impl SecretSkillMemoryService {
         store_id: PublicId,
         pattern: &str,
         case_insensitive: bool,
+        first_line: usize,
         limit: usize,
     ) -> DomainResult<Vec<serde_json::Value>> {
         let re_str = if case_insensitive {
@@ -488,7 +489,7 @@ impl SecretSkillMemoryService {
             if let Some((bytes, _)) = self.deps.memory_files.read_file(store_id, &path).await? {
                 let text = String::from_utf8_lossy(&bytes);
                 for (line_idx, line) in text.lines().enumerate() {
-                    if re.is_match(line) {
+                    if line_idx + 1 >= first_line && re.is_match(line) {
                         matches.push(serde_json::json!({
                             "path": path,
                             "line": line_idx + 1,

@@ -159,7 +159,16 @@ pub fn builtin_tool_catalog() -> Vec<ToolCatalogEntry> {
             Capability::HumanInteraction,
             serde_json::json!({
                 "type": "object", "required": ["questions"],
-                "properties": {"questions": {"type": "array", "minItems": 1}}
+                "properties": {"questions": {"type": "array", "minItems": 1, "items": {
+                    "type": "object", "required": ["prompt"],
+                    "properties": {
+                        "prompt": {"type": "string"},
+                        "multiple": {"type": "boolean", "description": "Allow more than one choice."},
+                        "options": {"type": "array", "description": "Suggested answers. A free-text answer is always possible.", "items": {
+                            "type": "object", "required": ["label"], "properties": {"label": {"type": "string"}}
+                        }}
+                    }
+                }}}
             }),
         ),
         entry(
