@@ -1574,7 +1574,7 @@ async fn lost_mcp_callback_claim_rolls_back_both_secret_rows() {
     }
 }
 
-async fn trace_fixture(turns: u64) -> (Fixture, MockServer, MockServer, Value) {
+async fn trace_fixture(turns: u64, exports: u64) -> (Fixture, MockServer, MockServer, Value) {
     use cobordum_app::platform_service::KIND_MODEL_GRANT;
     use cobordum_ports::model_provider::{ModelApiFormat, ModelApiVariant};
     let f = Fixture::new().await;
@@ -1596,7 +1596,7 @@ async fn trace_fixture(turns: u64) -> (Fixture, MockServer, MockServer, Value) {
     Mock::given(method("POST"))
         .and(path("/sampled"))
         .respond_with(ResponseTemplate::new(200))
-        .expect(turns)
+        .expect(exports)
         .mount(&collector)
         .await;
     let ctx = f
@@ -1655,7 +1655,7 @@ async fn trace_fixture(turns: u64) -> (Fixture, MockServer, MockServer, Value) {
 
 #[tokio::test]
 async fn completed_turn_exports_the_same_trace_as_get_and_applies_sampling_once() {
-    let (f, _model, collector, exporter) = trace_fixture(1).await;
+    let (f, _model, collector, exporter) = trace_fixture(1, 1).await;
     let launched=f.post("agents",json!({
         "config_source":{"source_format":"json","source":{"instruction":"fixture","model":{"provider_config":"scripted","name":"demo"}}},
         "initial_input":{"content_blocks":[{"type":"text","text":"fixture-private-prompt"}]},

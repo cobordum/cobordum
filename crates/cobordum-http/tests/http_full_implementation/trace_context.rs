@@ -64,7 +64,7 @@ fn validate(trace: &Value, trace_id: &str, parent: Option<&str>) -> Vec<String> 
 
 #[tokio::test]
 async fn trace_context_survives_queue_replay_and_input_retirement() {
-    let (f, model, collector, exporter) = trace_fixture(3).await;
+    let (f, model, collector, exporter) = trace_fixture(3, 3).await;
     let parent = format!("00-{TRACE}-{CALLER}-01");
     let other = format!("00-{TRACE}-{OTHER}-00");
     let launch = json!({
@@ -199,4 +199,89 @@ async fn trace_context_ignores_invalid_and_duplicate_headers() {
         .await
         .unwrap();
     assert_ne!(response.headers()["traceparent"], valid);
+}
+
+/// The model first asks the user something, so the first turn pauses.
+async fn paused_turn(resumed: u64) -> (Fixture, [MockServer; 2], String, String, String) {
+    let (f, model, collector, exporter) = trace_fixture(resumed, resumed + 1).await;
+    let input =
+        json!({"questions":[{"prompt":"Continue?","options":[{"label":"Yes"}]}]}).to_string();
+    let chunk = json!({
+        "id":"call","object":"chat.completion.chunk","model":"provider-slug",
+        "choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{
+            "index":0,"id":"call_1","type":"function",
+            "function":{"name":"ask_question","arguments":input}
+        }]},"finish_reason":"tool_calls"}],
+        "usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}
+    });
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+            "text/event-stream",
+        ))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&model)
+        .await;
+    let launch = json!({
+        "config_source":{"source_format":"json","source":{
+            "instruction":"fixture","model":{"provider_config":"scripted","name":"demo"},
+            "tools":{"ask_question":{"enabled":true}}
+        }},
+        "initial_input":{"content_blocks":[{"type":"text","text":"launch"}]},
+        "sync":true
+    });
+    let parent = format!("00-{TRACE}-{CALLER}-01");
+    let launched = submit(&f, "agents", "launch", &parent, &launch, 201).await;
+    let summary = &launched["turn_summary"];
+    assert!(summary["paused_on_interaction"].is_string(), "{launched}");
+    let agent = launched["agent"]["id"].as_str().unwrap().to_owned();
+    let turn = summary["turn_id"].as_str().unwrap().to_owned();
+    let form = summary["paused_on_interaction"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let job = format!("otd_{}_{turn}", exporter["id"].as_str().unwrap());
+    let resources = &f.app.deps.resources;
+    assert!(resources.get(TRACE_JOB, &job).await.unwrap().is_none());
+    (f, [model, collector], agent, form, job)
+}
+
+/// The trace of the paused turn, with the result of its tool.
+fn exported(trace: &Value) {
+    validate(trace, TRACE, Some(CALLER));
+    let spans = trace["resourceSpans"][0]["scopeSpans"][0]["spans"].to_string();
+    assert!(spans.contains("ask_question"), "{spans}");
+}
+
+#[tokio::test]
+async fn a_paused_turn_is_exported_once_its_question_is_answered() {
+    let (f, [_model, collector], agent, form, job) = paused_turn(1).await;
+    let answer = json!({"answers":[{"option_indices":[0]}]});
+    let path = format!("agents/{agent}/interactions/{form}/resolve");
+    f.post(&path, answer, 200).await;
+    f.await_job(TRACE_JOB, &job, "delivered", 1).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while collector.received_requests().await.unwrap().len() < 2 {
+        assert!(tokio::time::Instant::now() < deadline, "the answer's turn");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let sent = collector.received_requests().await.unwrap();
+    let traces: Vec<Value> = sent.iter().map(|r| r.body_json().unwrap()).collect();
+    exported(
+        traces
+            .iter()
+            .find(|t| t.to_string().contains(TRACE))
+            .unwrap(),
+    );
+}
+
+#[tokio::test]
+async fn a_paused_turn_is_exported_when_it_is_canceled() {
+    let (f, [_model, collector], agent, _, job) = paused_turn(0).await;
+    f.post(&format!("agents/{agent}/cancel"), json!({}), 200)
+        .await;
+    f.await_job(TRACE_JOB, &job, "delivered", 1).await;
+    let sent = collector.received_requests().await.unwrap();
+    exported(&sent[0].body_json().unwrap());
 }

@@ -5,7 +5,22 @@
 use super::*;
 use cobordum_ports::storage::ResourceWritePort;
 
+/// The end of a pause: the input that resumes the agent, and the trace exports
+/// of the paused turn, which is complete now that its tools have results.
+pub(super) struct Continuation {
+    input: AgentInputRecord,
+    exports: Vec<StoredResource>,
+}
+
 impl AgentRuntimeService {
+    /// Call this once the transaction that staged the continuation commits.
+    pub(super) async fn resume(&self, continuation: Continuation) {
+        for job in continuation.exports {
+            self.try_start_delivery(job);
+        }
+        self.dispatch_async(continuation.input).await;
+    }
+
     /// A steering submission or promotion can close the final pending
     /// control. Pin the response to that exact cancellation, even if the
     /// agent finished publishing its pause after we read the queue.
@@ -13,7 +28,7 @@ impl AgentRuntimeService {
         &self,
         tx: &mut dyn ResourceWritePort,
         events: &[AgentEvent],
-    ) -> DomainResult<Option<AgentInputRecord>> {
+    ) -> DomainResult<Option<Continuation>> {
         let Some(last) = events.last() else {
             return Ok(None);
         };
@@ -44,7 +59,7 @@ impl AgentRuntimeService {
         agent: &AgentRecord,
         turn_id: PublicId,
         completing_tool: Option<PublicId>,
-    ) -> DomainResult<Option<AgentInputRecord>> {
+    ) -> DomainResult<Option<Continuation>> {
         if agent.state != AgentState::Active
             || agent.activity_state != AgentActivityState::WaitingOnInteraction
         {
@@ -117,6 +132,9 @@ impl AgentRuntimeService {
         if saved.id != input.id.encode() {
             return Ok(None);
         }
-        configuration::decode(&saved).map(Some)
+        Ok(Some(Continuation {
+            input: configuration::decode(&saved)?,
+            exports: self.stage_trace_exports(tx, agent, turn_id).await?,
+        }))
     }
 }

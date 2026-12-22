@@ -36,6 +36,7 @@ impl AgentRuntimeService {
                 "turn was no longer active at publication",
             )
         };
+        // The export of a paused turn waits for the results of its tools.
         let mut with_export = !paused;
         let (mut tx, prior, mut current, exports) = loop {
             let mut tx = self.deps.resources.begin_resource_write().await?;
@@ -127,7 +128,7 @@ impl AgentRuntimeService {
             self.try_start_delivery(job);
         }
         if let Some(response) = response {
-            self.dispatch_async(response).await;
+            self.resume(response).await;
         }
         Ok(())
     }

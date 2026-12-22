@@ -256,7 +256,7 @@ impl AgentRuntimeService {
             (agent, input, response)
         };
         if let Some(response) = response {
-            self.dispatch_async(response).await;
+            self.resume(response).await;
         } else if agent.activity_state == AgentActivityState::Idle {
             self.dispatch_async(input.clone()).await;
         }
@@ -628,7 +628,7 @@ impl AgentRuntimeService {
         let updates = self.cancellation_updates(agent, &cancellations)?;
         self.commit_tool_changes(tx, &events, &updates).await?;
         if let Some(response) = response {
-            self.dispatch_async(response).await;
+            self.resume(response).await;
         }
         Ok((saved, inserted))
     }

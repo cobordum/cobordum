@@ -308,6 +308,9 @@ impl AgentRuntimeService {
         running_commands: &BTreeSet<String>,
     ) -> DomainResult<Option<Option<AgentEvent>>> {
         changes.sort_unstable_by(|(a, _), (b, _)| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
+        let paused = changes.iter().any(|(prior, _)| {
+            prior.kind == KIND_AGENT && prior.payload["activity_state"] == "waiting_on_interaction"
+        });
         let mut tx = match scope {
             CancellationScope::Current(ctx, _) => {
                 self.project_write(ctx, agent.org_id, agent.project_id, Action::AgentOperate)
@@ -357,11 +360,22 @@ impl AgentRuntimeService {
         for event in &mut events {
             tx.append_sequenced_event(event).await?;
         }
+        // Nothing resumes a pause that is canceled here, so its turn ends now.
+        let exports = match events.first() {
+            Some(event) if paused => {
+                self.stage_trace_exports(&mut *tx, agent, event.turn_id)
+                    .await?
+            }
+            _ => Vec::new(),
+        };
         if let Some(event) = &control {
             // The control was sequenced before the cancellation results.
             events.insert(0, event.clone());
         }
         self.commit_tool_changes(tx, &events, &updates).await?;
+        for job in exports {
+            self.try_start_delivery(job);
+        }
         self.stop_processes(stops).await;
         Ok(Some(control))
     }
@@ -949,8 +963,8 @@ impl AgentRuntimeService {
                 .await?;
             let update = self.tool_call_update(agent, tc, interaction);
             self.commit_tool_changes(tx, &[event], &[update]).await?;
-            if let Some(input) = response {
-                self.dispatch_async(input).await;
+            if let Some(response) = response {
+                self.resume(response).await;
             }
         } else {
             next.payload["result_content_blocks"] = configuration::encode(&result.content_blocks)?;
@@ -1329,8 +1343,8 @@ impl AgentRuntimeService {
                 self.dispatch_claimed_tool(&agent, &interaction, &mut tc, config_id)
                     .await?;
             }
-            if let Some(input) = response {
-                self.dispatch_async(input).await;
+            if let Some(response) = response {
+                self.resume(response).await;
             }
         }
         Ok(interaction)
