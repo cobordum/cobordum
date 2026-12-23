@@ -38,7 +38,8 @@ jobs:
             runner: ubuntu-24.04
             python: python3
             ext: ""
-          # Intel, because arm64 macOS runners can be unavailable. Releases build and smoke-test arm64.
+          # Intel, because arm64 macOS runners can be unavailable. The arm64 binaries are built and
+          # checked but not run, as in releases.
           - target: x86_64-apple-darwin
             runner: macos-15-intel
             python: python3
@@ -67,12 +68,21 @@ jobs:
           cargo test --workspace --locked --no-fail-fast -- --skip e2e_ollama_
           cargo build --locked --bin cobordum --bin cobordum-daemon
 
-      - name: Cross-compile binaries (not run)
+      - name: Cross-compile binaries & check them without running them
         if: matrix.cross-target
         shell: bash
         env:
           CROSS_TARGET: ${{ matrix.cross-target }}
-        run: cargo build --locked --target "${CROSS_TARGET}" --bin cobordum --bin cobordum-daemon
+        run: |
+          cargo build --locked --target "${CROSS_TARGET}" --bin cobordum --bin cobordum-daemon
+          python3 scripts/ci/collect_binary_smoke.py --not-run \
+            --output "target/evidence/suites/binary-${CROSS_TARGET}.json" \
+            --target "${CROSS_TARGET}" \
+            --cobordum-bin "target/${CROSS_TARGET}/debug/cobordum" \
+            --daemon-bin "target/${CROSS_TARGET}/debug/cobordum-daemon" \
+            --git-sha "${GITHUB_SHA}" \
+            --git-ref "${GITHUB_REF}" \
+            --workflow-run-id "${GITHUB_RUN_ID}"
 
       - name: Run binary smoke & digest evidence suite
         shell: bash
@@ -95,7 +105,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pr-evidence-suite-binary-${{ matrix.target }}
-          path: target/evidence/suites/binary-${{ matrix.target }}.json
+          path: |
+            target/evidence/suites/binary-${{ matrix.target }}.json
+            target/evidence/suites/binary-${{ matrix.cross-target || matrix.target }}.json
           if-no-files-found: warn
           retention-days: 14
 
@@ -178,7 +190,7 @@ jobs:
   ci-gate:
     name: "CI Evidence Gate"
     env:
-      BINARY_TARGETS: x86_64-unknown-linux-gnu,x86_64-apple-darwin,x86_64-pc-windows-msvc
+      BINARY_TARGETS: x86_64-unknown-linux-gnu,x86_64-apple-darwin,aarch64-apple-darwin,x86_64-pc-windows-msvc
     runs-on: ubuntu-24.04
     needs: [verify, binary-smoke-pr, docker-smoke-pr]
     if: always()

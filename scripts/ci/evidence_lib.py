@@ -476,6 +476,56 @@ def is_static_elf_binary(binary_path: Path) -> Tuple[bool, str]:
     return True, "static ELF (no PT_INTERP, no PT_DYNAMIC)"
 
 
+# Release targets that their build machine cannot run. The gate asks for static checks instead.
+UNEXECUTED_TARGETS = ("aarch64-apple-darwin",)
+MACOS_ARM64_MINIMUM = (11, 0)
+
+
+def check_macos_arm64_binary(binary_path: Path) -> Tuple[bool, str]:
+    """Check the CPU type, oldest macOS version and libraries of a Mach-O executable that cannot run here.
+
+    The presence of a code signature is checked too, because Apple silicon kills unsigned programs. Its
+    validity needs `codesign`.
+    """
+    data = binary_path.read_bytes()
+    if len(data) < 32 or data[:4] != b"\xcf\xfa\xed\xfe":
+        return False, "not a 64-bit Mach-O binary"
+    cpu, _, file_type, command_count, commands_size = struct.unpack_from("<5I", data, 4)
+    if cpu != 0x0100000C:  # CPU_TYPE_ARM64
+        return False, f"CPU type {cpu:#x} is not arm64"
+    if file_type != 2:  # MH_EXECUTE
+        return False, f"Mach-O file type {file_type} is not an executable"
+    offset, end = 32, 32 + commands_size
+    if end > len(data):
+        return False, "truncated load commands"
+    minimum: Optional[Tuple[int, int]] = None
+    signed = False
+    for _ in range(command_count):
+        if offset + 8 > end:
+            return False, "truncated load commands"
+        command, size = struct.unpack_from("<2I", data, offset)
+        if size < 8 or offset + size > end:
+            return False, "invalid load command size"
+        if command == 0x32 and size >= 16:  # LC_BUILD_VERSION
+            platform, version = struct.unpack_from("<2I", data, offset + 8)
+            if platform != 1:  # PLATFORM_MACOS
+                return False, f"platform {platform} is not macOS"
+            minimum = (version >> 16, (version >> 8) & 0xFF)
+        elif command == 0x1D:  # LC_CODE_SIGNATURE
+            signed = True
+        elif command in (0x0C, 0x80000018, 0x8000001F, 0x80000023) and size >= 24:  # LC_*_DYLIB
+            start = struct.unpack_from("<I", data, offset + 8)[0]
+            library = data[offset + start:offset + size].split(b"\0", 1)[0].decode("utf-8", "replace")
+            if not library.startswith(("/usr/lib/", "/System/Library/")):
+                return False, f"needs a library that macOS does not have: {library!r}"
+        offset += size
+    if minimum != MACOS_ARM64_MINIMUM:
+        return False, f"oldest macOS version is {minimum}, expected {MACOS_ARM64_MINIMUM}"
+    if not signed:
+        return False, "no code signature"
+    return True, f"arm64 executable for macOS {minimum[0]}.{minimum[1]} with system libraries only"
+
+
 def strip_rust_comments_and_strings(src: str) -> str:
     """Strip Rust comments, string/raw-string/C-string literals, and char literals while preserving line count."""
     out: List[str] = []

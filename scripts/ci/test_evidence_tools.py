@@ -496,6 +496,57 @@ class TestEvidenceTools(unittest.TestCase):
                         verify_evidence.verify_suite_domain_invariants(name, partial, mode, errors)
                         self.assertTrue(any(f"missing required check id: {check['id']}" in e for e in errors), errors)
 
+    def test_only_macos_arm64_may_be_checked_without_running_it(self) -> None:
+        ran = {"cobordum_version": "", "daemon_version": "", "http_checks_passed": False,
+               "public_metrics_isolated_404": False, "audit_verify_valid": False, "daemon_lifecycle_verified": False}
+        checks = [{"id": i, "status": "PASS", "duration_ms": 1.0, "details": {}}
+                  for i in ("archive_extract", "binary_digests", "macos_arm64_static")]
+
+        def problems(target: str, executed: Any, kept: List[Dict[str, Any]]) -> List[str]:
+            name, errors = f"binary-{target}", []
+            metrics = {**sample_metrics(name, mode="release"), **ran, "executed": executed}
+            data = {**make_suite(name, metrics), "checks": kept}
+            verify_evidence.verify_suite_domain_invariants(name, data, "release", errors)
+            return errors
+
+        self.assertEqual(problems("aarch64-apple-darwin", False, checks), [])
+        for check in checks:
+            errors = problems("aarch64-apple-darwin", False, [c for c in checks if c != check])
+            self.assertTrue(any(f"missing required check id: {check['id']}" in e for e in errors), errors)
+        for executed in (True, None, 0):
+            self.assertTrue(problems("aarch64-apple-darwin", executed, checks))
+        for target in set(package_release.TARGET_META) - {"aarch64-apple-darwin"}:
+            errors = problems(target, False, checks)
+            self.assertTrue(any("missing required check id: ephemeral_serve_smoke" in e for e in errors), errors)
+        summary = render_evidence_summary.key_metrics_summary("binary-aarch64-apple-darwin", {**ran, "executed": False})
+        self.assertIn("not run", summary)
+
+    def test_macos_arm64_check_reads_the_load_commands(self) -> None:
+        def binary(cpu: int = 0x0100000C, kind: int = 2, platform: int = 1, minimum: int = 11 << 16,
+                   library: bytes = b"/usr/lib/libSystem.B.dylib", signed: bool = True) -> bytes:
+            name = library + b"\0" * (8 - len(library) % 8)
+            commands = [struct.pack("<6I", 0x32, 24, platform, minimum, 0, 0),
+                        struct.pack("<6I", 0x0C, 24 + len(name), 24, 0, 0, 0) + name]
+            if signed:
+                commands.append(struct.pack("<4I", 0x1D, 16, 0, 0))
+            body = b"".join(commands)
+            return struct.pack("<8I", 0xFEEDFACF, cpu, 0, kind, len(commands), len(body), 0, 0) + body
+
+        cases = [
+            (binary(), None), (binary(cpu=0x01000007), "not arm64"), (binary(kind=6), "not an executable"),
+            (binary(platform=2), "not macOS"), (binary(minimum=15 << 16), "oldest macOS version"),
+            (binary(library=b"/usr/local/lib/libz.dylib"), "does not have"), (binary(signed=False), "no code signature"),
+            (binary()[:60], "truncated"), (b"\x7fELF" + b"\0" * 60, "not a 64-bit Mach-O"),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "binary"
+            for data, expected in cases:
+                with self.subTest(expected=expected):
+                    path.write_bytes(data)
+                    ok, reason = evidence_lib.check_macos_arm64_binary(path)
+                    self.assertEqual(ok, expected is None, reason)
+                    self.assertIn(expected or "system libraries only", reason)
+
     def test_incomplete_or_inconsistent_crate_evidence_fails_collection_and_replay(self) -> None:
         for case in ("missing_fields", "target_missing", "target_count", "crate_count", "aggregate", "boolean"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as td:

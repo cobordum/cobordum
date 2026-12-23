@@ -49,6 +49,8 @@ def key_metrics_summary(suite: str, metrics: Dict[str, Any]) -> str:
         )
     if suite.startswith("binary-"):
         size_mb = round(int(metrics.get("cobordum_size_bytes", 0)) / (1024 * 1024), 1)
+        if metrics.get("executed") is False:
+            return f"{size_mb} MiB, not run: static checks only"
         return (
             f"{metrics.get('cobordum_version', '?')}, {size_mb} MiB, "
             f"http={metrics.get('http_checks_passed')}, audit={metrics.get('audit_verify_valid')}"
@@ -133,10 +135,12 @@ def render_markdown(manifest_path: Path, max_bytes: int = 60000) -> str:
 
         if suite_name.startswith("binary-"):
             target = metrics.get("target", suite_name.removeprefix("binary-"))
+            ran = metrics.get("executed") is not False
             binary_rows.append(
                 f"| `{target}` | `{str(metrics.get('cobordum_sha256', ''))[:16]}` | "
                 f"`{str(metrics.get('daemon_sha256', ''))[:16]}` | "
-                f"{metrics.get('http_checks_passed')} | {metrics.get('audit_verify_valid')} |"
+                f"{metrics.get('http_checks_passed') if ran else 'not run'} | "
+                f"{metrics.get('audit_verify_valid') if ran else 'not run'} |"
             )
 
         if suite_name == "container":
