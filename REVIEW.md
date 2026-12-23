@@ -6,7 +6,7 @@ The starting point was `e119e3e6845da027f3325b39d0c1843970be5d71`. The workspace
 
 | Check | Observed result |
 |---|---|
-| Workspace | 755 Rust tests passed. All 57 Python evidence tests passed on Python 3.9 and 3.14. Formatting, Clippy, the Kustomize base and three overlays, and a locked all-target check with Rust 1.94.0 passed. |
+| Workspace | 756 Rust tests passed. All 57 Python evidence tests passed on Python 3.9 and 3.14. Formatting, Clippy, the Kustomize base and three overlays, and a locked all-target check with Rust 1.94.0 passed. |
 | Database and process boundaries | All twelve opt-in PostgreSQL tests passed with separate connections or processes. The local evidence bundle records the test names alongside the PostgreSQL and native binary smoke results. |
 | Interface replay | SQLite and PostgreSQL each exercised 231 HTTP operations and 75 MCP tools. Of the HTTP operations, 225 returned at least one successful response and six exercised only errors in this replay. The scripts checked 76 distinct operation and rejection status pairs on SQLite and 73 on PostgreSQL. See the [limits of these checks](#remaining-limitations-and-deployment-considerations). |
 | Formal checks | Z3 ruled out 67 core and 350 additional bad outcomes under their respective models. All 445 expected satisfiable cases and 62 core premise checks were satisfiable. The compiled Rust probes agreed on 47,756 rows across 47 groups. |
@@ -17,12 +17,13 @@ The starting point was `e119e3e6845da027f3325b39d0c1843970be5d71`. The workspace
 
 ### Live accounts
 
-These runs used a real OpenRouter and a real E2B account on 22 December 2026. They are not part of CI.
+These runs used real services. OpenRouter and E2B ran on 22 December 2026. They are not part of CI.
 
 - **OpenRouter.** Seven models from six vendors each finished a turn with a tool call. All three wire formats worked. An invalid key and an unknown model were refused with a reason.
 - **E2B.** An agent got a sandbox, whose daemon connected through a temporary tunnel 2.6 seconds after launch. An OpenRouter model then ran a command in it. Deleting the machine removed the sandbox. A template without the daemon and an unknown template failed with a reason and left nothing behind.
+- **Docker socket.** On 23 December 2026 an agent got a container from Docker 29.5 in Colima on an arm64 Mac, through the socket of the server. An OpenRouter model ran a command in it, and deleting the machine removed the container. A missing image, a stopped Docker and a pool that named a socket itself failed with a reason. Docker Desktop and Docker on Linux were not tried this way.
 
-The runs found four defects that the scripted providers had missed.
+The first two runs found four defects that the scripted providers had missed.
 
 | Area | Defect | Change |
 |---|---|---|

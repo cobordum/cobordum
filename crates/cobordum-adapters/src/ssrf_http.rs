@@ -151,6 +151,33 @@ pub(crate) fn build_client_with_read_timeout(
         .map_err(|e| DomainError::internal(format!("SSRF-safe HTTP client init failed: {e}")))
 }
 
+/// A client whose every request goes to one Unix socket.
+#[cfg(unix)]
+pub(crate) fn build_unix_socket_client(
+    path: &str,
+    timeout: Duration,
+    user_agent: &str,
+) -> DomainResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .unix_socket(path)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .user_agent(user_agent)
+        .build()
+        .map_err(|e| DomainError::internal(format!("Unix socket client init failed: {e}")))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn build_unix_socket_client(
+    _path: &str,
+    _timeout: Duration,
+    _user_agent: &str,
+) -> DomainResult<reqwest::Client> {
+    Err(DomainError::validation(
+        "COBORDUM_DOCKER_SOCKET is not supported on this platform",
+    ))
+}
+
 /// Builds a port-aware SSRF-hardened `reqwest::Client` scoped to `url`'s target port so
 /// port-scoped allowlists (e.g. `10.0.1.5:11434`) work cleanly via hostname while strictly
 /// blocking any other port (e.g. `10.0.1.5:8080`).

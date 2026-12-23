@@ -1519,10 +1519,16 @@ async fn compose_application(
     } else {
         let allow_simulated = allow_insecure_dev
             && std::env::var("COBORDUM_ALLOW_SIMULATED_PROVIDERS").as_deref() == Ok("1");
-        Arc::new(
-            UnifiedMachinePoolProvider::new(ssrf_policy.clone())?
-                .with_simulated_providers(allow_simulated),
-        )
+        let mut provider = UnifiedMachinePoolProvider::new(ssrf_policy.clone())?
+            .with_simulated_providers(allow_simulated);
+        if docker_pools_enabled
+            && let Some(socket) = std::env::var("COBORDUM_DOCKER_SOCKET")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        {
+            provider = provider.with_docker_socket(socket.trim())?;
+        }
+        Arc::new(provider)
     };
 
     let local_exec: Arc<dyn LocalExecPort> = if strip_exec_secrets {

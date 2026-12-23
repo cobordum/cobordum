@@ -26,6 +26,14 @@ pub struct UnifiedMachinePoolProvider {
     client: reqwest::Client,
     ssrf: SsrfPolicy,
     allow_simulated_providers: bool,
+    docker_socket: Option<reqwest::Client>,
+}
+
+/// Where the requests for one pool go.
+struct Route<'a> {
+    base: String,
+    /// The operator's Docker socket. Address rules do not apply to it.
+    socket: Option<&'a reqwest::Client>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -57,7 +65,26 @@ impl UnifiedMachinePoolProvider {
             client,
             ssrf,
             allow_simulated_providers: false,
+            docker_socket: None,
         })
+    }
+
+    /// Lets Docker pools without an endpoint of their own use this socket.
+    /// Access to it is root access to the Docker host, so only the operator
+    /// may name it, never a pool.
+    pub fn with_docker_socket(mut self, socket: &str) -> DomainResult<Self> {
+        let path = socket.strip_prefix("unix://").unwrap_or(socket);
+        if !path.starts_with('/') {
+            return Err(DomainError::validation(
+                "COBORDUM_DOCKER_SOCKET must be the absolute path of a Unix socket",
+            ));
+        }
+        self.docker_socket = Some(crate::ssrf_http::build_unix_socket_client(
+            path,
+            Duration::from_secs(30),
+            "cobordum-machine-pool/1.0",
+        )?);
+        Ok(self)
     }
 
     /// Explicitly opts in to `provider_config["mode"] == "local_simulated"` for offline CI/dev.
@@ -79,14 +106,16 @@ impl UnifiedMachinePoolProvider {
         Ok(false)
     }
 
-    fn endpoint(provider: SandboxProviderKind, cfg: &serde_json::Value) -> DomainResult<String> {
-        if let Some(url) = cfg
-            .get("api_base_url")
+    fn configured_endpoint(cfg: &serde_json::Value) -> Option<&str> {
+        cfg.get("api_base_url")
             .or_else(|| cfg.get("base_url"))
             .or_else(|| cfg.get("endpoint_url"))
             .or_else(|| cfg.get("endpoint"))
             .and_then(serde_json::Value::as_str)
-        {
+    }
+
+    fn endpoint(provider: SandboxProviderKind, cfg: &serde_json::Value) -> DomainResult<String> {
+        if let Some(url) = Self::configured_endpoint(cfg) {
             return Ok(url.to_owned());
         }
         let default = match provider {
@@ -115,15 +144,56 @@ impl UnifiedMachinePoolProvider {
         Ok(default.to_owned())
     }
 
-    fn validated_base(
+    fn route(
         &self,
         provider: SandboxProviderKind,
         cfg: &serde_json::Value,
-    ) -> DomainResult<String> {
+    ) -> DomainResult<Route<'_>> {
+        if provider == SandboxProviderKind::Docker
+            && Self::configured_endpoint(cfg).is_none()
+            && let Some(socket) = &self.docker_socket
+        {
+            return Ok(Route {
+                // Only the Host header uses this name.
+                base: "http://docker".to_owned(),
+                socket: Some(socket),
+            });
+        }
         let endpoint = Self::endpoint(provider, cfg)?;
         self.ssrf
             .validate_endpoint_url(&endpoint, "machine_pool_provider")?;
-        Ok(endpoint.trim_end_matches('/').to_owned())
+        Ok(Route {
+            base: endpoint.trim_end_matches('/').to_owned(),
+            socket: None,
+        })
+    }
+
+    fn target(&self, route: &Route<'_>, url: &str) -> DomainResult<(reqwest::Client, url::Url)> {
+        if let Some(socket) = route.socket {
+            let url = url::Url::parse(url).map_err(|e| DomainError::validation(e.to_string()))?;
+            return Ok((socket.clone(), url));
+        }
+        let url = self
+            .ssrf
+            .validate_endpoint_url(url, "machine_pool_provider")?;
+        Ok((self.client_for_url(&url)?, url))
+    }
+
+    fn unreachable(
+        route: &Route<'_>,
+        provider: SandboxProviderKind,
+        action: &str,
+        error: &reqwest::Error,
+    ) -> DomainError {
+        let reason = if route.socket.is_some() && error.is_connect() {
+            "the server cannot open its Docker socket; check that Docker is running and that COBORDUM_DOCKER_SOCKET names a socket the server may use".to_owned()
+        } else {
+            error.to_string()
+        };
+        DomainError::new(
+            ErrorCode::UpstreamUnavailable,
+            format!("provider {provider:?} {action} failed: {reason}"),
+        )
     }
 
     fn provider_spec(provider: SandboxProviderKind) -> GenericProviderSpec {
@@ -772,21 +842,17 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
         if self.check_simulated_mode(provider_config)? {
             return Ok(());
         }
-        let base = self.validated_base(provider, provider_config)?;
+        let route = self.route(provider, provider_config)?;
+        let base = &route.base;
         let spec = Self::provider_spec(provider);
         let url = format!("{base}{}", spec.health_path);
-        let parsed = self
-            .ssrf
-            .validate_endpoint_url(&url, "machine_pool_provider")?;
-        let client = self.client_for_url(&parsed)?;
+        let (client, parsed) = self.target(&route, &url)?;
 
         let http_req = Self::apply_auth(client.get(parsed.as_str()), spec.auth, credentials);
-        let resp = http_req.send().await.map_err(|e| {
-            DomainError::new(
-                ErrorCode::UpstreamUnavailable,
-                format!("provider {provider:?} health check failed: {e}"),
-            )
-        })?;
+        let resp = http_req
+            .send()
+            .await
+            .map_err(|e| Self::unreachable(&route, provider, "health check", &e))?;
         let status = resp.status();
         if !status.is_success() {
             return Err(DomainError::new(
@@ -809,13 +875,11 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
                 sandbox_url: Some(format!("https://{}.local.sandbox", req.machine_id)),
             });
         }
-        let base = self.validated_base(req.provider, &req.provider_config)?;
+        let route = self.route(req.provider, &req.provider_config)?;
+        let base = &route.base;
         let spec = Self::provider_spec(req.provider);
         let create_url = format!("{base}{}", spec.create_path);
-        let parsed_create = self
-            .ssrf
-            .validate_endpoint_url(&create_url, "machine_pool_provider")?;
-        let client = self.client_for_url(&parsed_create)?;
+        let (client, parsed_create) = self.target(&route, &create_url)?;
 
         let payload = Self::build_provision_payload(&req)?;
         let mut builder = client.post(parsed_create.as_str()).json(&payload);
@@ -833,10 +897,7 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
                 .then(|| req.allocation_name.clone()),
         };
         let resp = builder.send().await.map_err(|e| {
-            let error = DomainError::new(
-                ErrorCode::UpstreamUnavailable,
-                format!("provider {:?} provision request failed: {e}", req.provider),
-            );
+            let error = Self::unreachable(&route, req.provider, "provision request", &e);
             if e.is_connect() {
                 error.into()
             } else {
@@ -845,10 +906,16 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
         })?;
         let status = resp.status();
         if !status.is_success() {
+            let reason =
+                if req.provider == SandboxProviderKind::Docker && status == StatusCode::NOT_FOUND {
+                    ": the Docker host does not have the image, so pull or build it there first"
+                } else {
+                    ""
+                };
             let error = DomainError::new(
                 ErrorCode::UpstreamUnavailable,
                 format!(
-                    "provider {:?} provision failed with HTTP {status}",
+                    "provider {:?} provision failed with HTTP {status}{reason}",
                     req.provider
                 ),
             );
@@ -900,7 +967,7 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
         if req.provider == SandboxProviderKind::E2b
             && let Some(token) = body["envdAccessToken"].as_str()
             && let Err(error) = self
-                .start_e2b_daemon(&base, &body, &outcome.provider_resource_id, token)
+                .start_e2b_daemon(base, &body, &outcome.provider_resource_id, token)
                 .await
         {
             // Nothing can use a sandbox without a daemon.
@@ -932,25 +999,21 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
             return Ok(());
         }
         Self::validate_resource_id(provider_resource_id)?;
-        let base = self.validated_base(provider, provider_config)?;
+        let route = self.route(provider, provider_config)?;
+        let base = &route.base;
         let spec = Self::provider_spec(provider);
         let url = if provider == SandboxProviderKind::Docker {
             format!("{base}/containers/{provider_resource_id}?force=true")
         } else {
             format!("{base}{}/{provider_resource_id}", spec.instance_prefix)
         };
-        let parsed = self
-            .ssrf
-            .validate_endpoint_url(&url, "machine_pool_provider")?;
-        let client = self.client_for_url(&parsed)?;
+        let (client, parsed) = self.target(&route, &url)?;
 
         let http_req = Self::apply_auth(client.delete(parsed.as_str()), spec.auth, credentials);
-        let resp = http_req.send().await.map_err(|e| {
-            DomainError::new(
-                ErrorCode::UpstreamUnavailable,
-                format!("provider {provider:?} delete failed: {e}"),
-            )
-        })?;
+        let resp = http_req
+            .send()
+            .await
+            .map_err(|e| Self::unreachable(&route, provider, "delete", &e))?;
         let status = resp.status();
         // 404 is treated as idempotent success; all other non-2xx statuses propagate errors.
         if status == StatusCode::NOT_FOUND || status.is_success() {
@@ -975,7 +1038,8 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
             return Ok(());
         }
         Self::validate_resource_id(provider_resource_id)?;
-        let base = self.validated_base(provider, provider_config)?;
+        let route = self.route(provider, provider_config)?;
+        let base = &route.base;
         let spec = Self::provider_spec(provider);
         let url = if provider == SandboxProviderKind::Blaxel {
             // Only the API of the sandbox itself can resume it.
@@ -989,13 +1053,11 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
                 spec.instance_prefix, spec.wake_suffix
             )
         };
-        let parsed = self
-            .ssrf
-            .validate_endpoint_url(&url, "machine_pool_provider")?;
+        let (client, parsed) = self.target(&route, &url)?;
         // The request carries the API key, so a stored URL must not name
         // any other host.
         if provider == SandboxProviderKind::Blaxel
-            && url::Url::parse(&base).is_ok_and(|base| base.origin() != parsed.origin())
+            && url::Url::parse(base).is_ok_and(|base| base.origin() != parsed.origin())
             && !(parsed.scheme() == "https"
                 && parsed
                     .host_str()
@@ -1005,8 +1067,6 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
                 "the machine's URL is not a Blaxel sandbox",
             ));
         }
-        let client = self.client_for_url(&parsed)?;
-
         let method = if spec.wake_method == "PUT" {
             Method::PUT
         } else {
@@ -1017,12 +1077,10 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
             spec.auth,
             credentials,
         );
-        let resp = http_req.send().await.map_err(|e| {
-            DomainError::new(
-                ErrorCode::UpstreamUnavailable,
-                format!("provider {provider:?} wake failed: {e}"),
-            )
-        })?;
+        let resp = http_req
+            .send()
+            .await
+            .map_err(|e| Self::unreachable(&route, provider, "wake", &e))?;
         let status = resp.status();
         if status.is_success()
             || (provider == SandboxProviderKind::Docker && status == StatusCode::NOT_MODIFIED)
@@ -1047,25 +1105,21 @@ impl MachinePoolProviderPort for UnifiedMachinePoolProvider {
             return Ok(ProviderRuntimeState::Running);
         }
         Self::validate_resource_id(provider_resource_id)?;
-        let base = self.validated_base(provider, provider_config)?;
+        let route = self.route(provider, provider_config)?;
+        let base = &route.base;
         let spec = Self::provider_spec(provider);
         let url = if provider == SandboxProviderKind::Docker {
             format!("{base}/containers/{provider_resource_id}/json")
         } else {
             format!("{base}{}/{provider_resource_id}", spec.instance_prefix)
         };
-        let parsed = self
-            .ssrf
-            .validate_endpoint_url(&url, "machine_pool_provider")?;
-        let client = self.client_for_url(&parsed)?;
+        let (client, parsed) = self.target(&route, &url)?;
 
         let http_req = Self::apply_auth(client.get(parsed.as_str()), spec.auth, credentials);
-        let resp = http_req.send().await.map_err(|e| {
-            DomainError::new(
-                ErrorCode::UpstreamUnavailable,
-                format!("provider {provider:?} observe_runtime failed: {e}"),
-            )
-        })?;
+        let resp = http_req
+            .send()
+            .await
+            .map_err(|e| Self::unreachable(&route, provider, "observe_runtime", &e))?;
         let status = resp.status();
         if status == StatusCode::NOT_FOUND {
             let _ = crate::ssrf_http::read_bounded_response(resp, 64 * 1024).await;
@@ -1463,6 +1517,97 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn docker_pools_without_an_endpoint_use_the_socket_of_the_operator() {
+        use wiremock::matchers::{any, path_regex};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("docker.sock");
+        let engine = MockServer::start().await;
+        let box_state = serde_json::json!({"Id": "box", "State": {"Status": "running"}});
+        Mock::given(path_regex("^/containers/create$"))
+            .and(body_partial_json(
+                serde_json::json!({"Image": "missing:latest"}),
+            ))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&engine)
+            .await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(box_state))
+            .mount(&engine)
+            .await;
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let address = *engine.address();
+        tokio::spawn(async move {
+            while let Ok((mut from, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut to = tokio::net::TcpStream::connect(address).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
+                });
+            }
+        });
+        let seen = async || {
+            let calls = engine.received_requests().await.unwrap();
+            let line = |r: &wiremock::Request| {
+                let query = r.url.query().map(|q| format!("?{q}")).unwrap_or_default();
+                format!("{} {}{query}", r.method, r.url.path())
+            };
+            calls.iter().map(line).collect::<Vec<_>>()
+        };
+
+        // The rules for network addresses block all local ones here.
+        let strict = || UnifiedMachinePoolProvider::new(SsrfPolicy::default()).unwrap();
+        let docker = SandboxProviderKind::Docker;
+        let provider = strict().with_docker_socket(path.to_str().unwrap()).unwrap();
+        let mut req = sample_req(docker, "");
+        let cfg = serde_json::json!({"image": "alpine:latest"});
+        req.provider_config = cfg.clone();
+        provider.check_connection(docker, &cfg, None).await.unwrap();
+        let id = provider
+            .provision(req.clone())
+            .await
+            .unwrap()
+            .provider_resource_id;
+        let state = provider.observe_runtime(docker, &cfg, None, &id).await;
+        assert_eq!(state.unwrap(), ProviderRuntimeState::Running);
+        provider.delete(docker, &cfg, None, &id).await.unwrap();
+        assert_eq!(
+            seen().await,
+            [
+                "GET /_ping",
+                "POST /containers/create?name=cobordum-mch-test1",
+                "POST /containers/box/start",
+                "GET /containers/box/json",
+                "DELETE /containers/box?force=true",
+            ]
+        );
+
+        req.provider_config = serde_json::json!({"image": "missing:latest"});
+        let failure = provider.provision(req).await.unwrap_err();
+        assert!(failure.error.message.contains("does not have the image"));
+        assert_eq!(failure.pending_cleanup, None);
+
+        // Another provider, or a pool with an endpoint, never gets the socket.
+        let before = seen().await;
+        for (kind, url) in [
+            (docker, "http://127.0.0.1:9".to_owned()),
+            (docker, format!("unix://{}", path.display())),
+            (SandboxProviderKind::E2b, "http://127.0.0.1:9".to_owned()),
+        ] {
+            let cfg = serde_json::json!({"api_base_url": url});
+            let refused = provider.check_connection(kind, &cfg, None).await;
+            assert_eq!(refused.unwrap_err().code, ErrorCode::ValidationFailed);
+        }
+        assert_eq!(seen().await, before);
+
+        let gone = format!("unix://{}/gone.sock", dir.path().display());
+        let provider = strict().with_docker_socket(&gone).unwrap();
+        let error = provider.check_connection(docker, &cfg, None).await;
+        assert!(error.unwrap_err().message.contains("Docker socket"));
+        assert!(strict().with_docker_socket("docker.sock").is_err());
+        assert!(strict().with_docker_socket("tcp://127.0.0.1:2375").is_err());
     }
 
     #[tokio::test]

@@ -25,7 +25,13 @@ impl Fixture {
         let url = format!("sqlite://{}", dir.path().join("audit.db").display());
         let store = Arc::new(UnifiedSqlStore::connect(&url).await.unwrap());
         let (_, app) = spawn_server_with_store(true, store).await;
-        let db = sqlx::SqlitePool::connect(&url).await.unwrap();
+        // A second connection could still know a dropped trigger and refuse to
+        // create it again.
+        let db = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
         Self { app, db, _dir: dir }
     }
 
