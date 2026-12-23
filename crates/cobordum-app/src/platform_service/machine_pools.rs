@@ -215,6 +215,11 @@ impl PlatformService {
         let config = provision_config(provider, config, &[options])?;
         for key in ["api_base_url", "base_url", "endpoint_url", "endpoint"] {
             if let Some(url) = config[key].as_str() {
+                if provider == SandboxProviderKind::Docker && url.starts_with("unix:") {
+                    return Err(DomainError::validation(
+                        "a pool cannot name a Docker socket; the operator sets COBORDUM_DOCKER_SOCKET on the server, and the pool then omits the endpoint",
+                    ));
+                }
                 let url = self
                     .deps
                     .config

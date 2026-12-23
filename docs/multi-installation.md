@@ -385,7 +385,7 @@ Cobordum creates machines through the REST APIs of these sandbox providers. The 
 | `agent37` | `https://api.agent37.com` | Bearer | No |
 | `blaxel` | `https://api.blaxel.ai` | Dual Bearer headers (`Authorization: Bearer <token>` and `X-Blaxel-Authorization: Bearer <token>`) using the single primary token | Yes |
 | `daytona` | `https://app.daytona.io/api` | Bearer | No |
-| `docker` | `https://127.0.0.1:2376` | Bearer (**requires `COBORDUM_DOCKER_POOLS_ENABLED=1`**) | No |
+| `docker` | The socket in `COBORDUM_DOCKER_SOCKET`, else `https://127.0.0.1:2376` | None for the socket, else Bearer (**requires `COBORDUM_DOCKER_POOLS_ENABLED=1`**) | No |
 | `e2b` | `https://api.e2b.app` | `X-API-Key` | No |
 | `novita` | `https://api.us-phx-1.sandbox.novita.ai` | `X-API-Key` | No |
 | `superserve` | `https://api.superserve.ai` | `X-API-Key` | No |
@@ -410,6 +410,32 @@ Template.build(
 ```
 
 The template sets the CPU and memory of the sandbox, so give the pool the same values.
+
+**Docker on this computer:** the server can use the Docker socket. The image needs `cobordum-daemon`, which must start with the container. Build one next to a file `cobordum-daemon` made from the `cobordum-daemon-linux-arm64` or `cobordum-daemon-linux-amd64` download, whichever matches the computer:
+
+```dockerfile
+FROM debian:bookworm-slim
+COPY cobordum-daemon /usr/local/bin/cobordum-daemon
+RUN chmod 755 /usr/local/bin/cobordum-daemon && useradd --create-home agent
+USER agent
+WORKDIR /home/agent
+ENTRYPOINT ["cobordum-daemon"]
+```
+
+```bash
+docker build -t cobordum-sandbox:local .
+
+# Colima: $HOME/.colima/default/docker.sock. Other installations: docker context ls
+export COBORDUM_DOCKER_POOLS_ENABLED=1
+export COBORDUM_DOCKER_SOCKET="$HOME/.colima/default/docker.sock"
+cobordum serve --public-url http://host.docker.internal:8000
+```
+
+Create the pool with `"provider": "docker"`, `"default_machine_provider_options": {"image": "cobordum-sandbox:local"}` and no endpoint. The API still requires a `provider_auth_secret_id`. Any generic secret will do, because the socket does not use it. Cobordum does not pull images.
+
+Containers reach the server at its public URL. Colima and Docker Desktop provide `host.docker.internal` for this. Docker Engine on Linux does not, so use an address of the host that the server listens on and containers can reach.
+
+A Docker socket gives full control of its host, and everyone who may manage machine pools can run any image there. Set it only on a server whose organization administrators you trust. Containers get no host folders and no extra privileges, but they can reach the network, including services on the host.
 
 **Other providers:** the image or template must start `cobordum-daemon` itself. Superserve documents that it sets the variables for commands and terminal sessions, and Novita offers E2B's API, so check with both that a process of the template can read them. Neither has been tested with a live account.
 
