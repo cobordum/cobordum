@@ -269,6 +269,13 @@ async fn maintenance_closes_a_turn_whose_worker_died() {
         let report = app.platform.run_maintenance_cycle().await.unwrap();
         assert_eq!(report["closed_abandoned_turns"], closed);
         assert_eq!(activity().await, AgentActivityState::Idle);
+        let agent = app
+            .agent_runtime
+            .get_agent_internal(agent.id)
+            .await
+            .unwrap();
+        let failure = agent.last_turn_failure.unwrap();
+        assert_eq!(failure.code, ErrorCode::ServiceUnavailable);
     }
     let row = app
         .deps
@@ -293,4 +300,65 @@ async fn maintenance_closes_a_turn_whose_worker_died() {
         .wait_for_agents_settled(&[agent.id], None, org, project, Duration::from_secs(2))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn an_agent_says_why_its_latest_turn_failed_until_the_next_one_starts() {
+    let long = "é".repeat(400);
+    let details = long.clone();
+    let app = build_app_with_async_mock_configured(
+        SandboxIsolationMode::Direct,
+        move |req| {
+            let asked = json!(req.messages.last()).to_string();
+            let details = details.clone();
+            async move {
+                if asked.contains("rejected") {
+                    Err(DomainError::new(ErrorCode::UpstreamUnavailable, details))
+                } else if asked.contains("broken") {
+                    Err(DomainError::internal("table agents is locked"))
+                } else {
+                    Ok(text_resp("done"))
+                }
+            }
+        },
+        |_| {},
+    )
+    .await;
+    let (ctx, _, org, project) = setup_user_org_project(&app).await;
+    let (agent, _) = launch(&app, &ctx, org, project, CUSTOM, None).await;
+    let shown = async |message: &str| {
+        let result = app
+            .agent_runtime
+            .send_input(
+                &ctx,
+                org,
+                project,
+                agent.id,
+                new_msg(message),
+                AgentInputDeliveryMode::Queued,
+                None,
+                true,
+            )
+            .await;
+        let agent = app
+            .agent_runtime
+            .get_agent(&ctx, org, project, agent.id)
+            .await
+            .unwrap();
+        assert_eq!(agent.activity_state, AgentActivityState::Idle);
+        assert_eq!(result.is_err(), agent.last_turn_failure.is_some());
+        (agent.turn_counter, agent.last_turn_failure)
+    };
+    let (turn, failure) = shown("rejected").await;
+    let failure = failure.unwrap();
+    assert_eq!(failure.turn_sequence, turn);
+    assert_eq!(failure.code, ErrorCode::UpstreamUnavailable);
+    assert_eq!(failure.message, long[..500]);
+
+    let (next, failure) = shown("broken").await;
+    let failure = failure.unwrap();
+    assert_eq!((next, failure.turn_sequence), (turn + 1, turn + 1));
+    assert_eq!(failure.message, "internal error");
+
+    assert!(shown("fine").await.1.is_none());
 }

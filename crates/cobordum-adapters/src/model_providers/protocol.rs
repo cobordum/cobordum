@@ -575,6 +575,7 @@ pub(super) fn responses_usage(raw: &Value) -> ModelUsage {
         output_tokens_total: u["output_tokens"].as_u64().unwrap_or_default(),
         reasoning_output_tokens: u["output_tokens_details"]["reasoning_tokens"].as_u64(),
         cache_read_input_tokens: u["input_tokens_details"]["cached_tokens"].as_u64(),
+        reported_usd: super::reported_usd(u),
         ..Default::default()
     }
 }

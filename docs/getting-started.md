@@ -145,7 +145,7 @@ With `openai-chat-completions`, an output token limit is sent as `max_completion
 
 ### OpenRouter & Amazon Bedrock
 
-- **OpenRouter (CLI or HTTP API)**: Swap `model.name` to an OpenRouter model ID, then use `--provider-url https://openrouter.ai/api/v1`, `--api-format openai-chat-completions`, and `--api-key-env OPENROUTER_API_KEY`. When registering via HTTP API (`POST /api/v1/orgs/{orgID}/model-provider-configs`), you can also set `"api_variant": "openrouter"`.
+- **OpenRouter (CLI or HTTP API)**: Swap `model.name` to an OpenRouter model ID, then use `--provider-url https://openrouter.ai/api/v1`, `--api-format openai-chat-completions`, and `--api-key-env OPENROUTER_API_KEY`. When registering via HTTP API (`POST /api/v1/orgs/{orgID}/model-provider-configs`), you can also set `"api_variant": "openrouter"`. Discovery lists the models that the key can use, so an invalid key shows up there. Usage reports include the cost that OpenRouter reports, and count it for models without their own `pricing`. A budget still needs `pricing`, because it is checked before the call.
 - **Amazon Bedrock (HTTP API)**: `api_variant: "bedrock"` is accepted by `POST /api/v1/orgs/{orgID}/model-provider-configs` and sends standard Bearer or `x-api-key` headers (suitable for Bedrock API-key endpoints or OpenAI-/Anthropic-compatible Bedrock gateways); native AWS SigV4 request signing is not performed by the provider adapter.
 
 ### Useful Local Run Flags

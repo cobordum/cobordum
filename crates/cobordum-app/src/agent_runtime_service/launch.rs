@@ -281,6 +281,7 @@ impl AgentRuntimeService {
             swarm_run_id: limits.map(|l| l.swarm_run_id),
             swarm_max_total_agents: limits.map(|l| l.max_total_agents),
             swarm_max_messages_per_agent: limits.map(|l| l.max_messages_per_agent),
+            last_turn_failure: None,
             created_at: now,
             updated_at: now,
             archived_at: None,

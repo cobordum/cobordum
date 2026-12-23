@@ -543,6 +543,7 @@ impl AgentRuntimeService {
                     "cache_read_input_tokens": norm.cache_read_input_tokens,
                     "cache_write_input_tokens": norm.cache_write_input_tokens,
                     "effective_usd": effective_usd.map(|d| d.to_string()),
+                    "provider_reported_usd": norm.reported_usd.map(|d| d.to_string()),
                     "timestamp": started_at.to_rfc3339(),
                 }),
                 created_at: started_at,

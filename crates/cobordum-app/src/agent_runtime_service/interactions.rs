@@ -95,7 +95,7 @@ const CUSTOM_TIMEOUT: &str = "Custom tool call timed out waiting for a result.";
 
 #[derive(Clone, Copy)]
 enum CancellationScope<'a> {
-    FailedTurn(Uuid),
+    FailedTurn(Uuid, Option<&'a DomainError>),
     Current(&'a AuthContext, Option<&'a ExternalActorParams>),
     /// `paused` if the agent waited for an answer until it was archived.
     All {
@@ -330,7 +330,7 @@ impl AgentRuntimeService {
         }
         // The agent row can still say Running for the old sequence between
         // lease takeover and input admission. Never clean up the new owner.
-        if let CancellationScope::FailedTurn(lock_id) = scope
+        if let CancellationScope::FailedTurn(lock_id, _) = scope
             && tx.lock_runtime_lease(agent.id, lock_id).await? == RuntimeLeaseStatus::Lost
         {
             return Err(state_conflict(
@@ -393,7 +393,7 @@ impl AgentRuntimeService {
         // Hold the admission lock through signaling and committing the
         // cancellation so a local drain cannot pick up discarded steering.
         let discard_all = matches!(scope, CancellationScope::All { .. });
-        let explicit = !matches!(scope, CancellationScope::FailedTurn(_));
+        let explicit = !matches!(scope, CancellationScope::FailedTurn(..));
         let mut running_commands = BTreeSet::new();
         if let CancellationScope::Current(ctx, _) = scope {
             // Validate live membership before signaling a remote turn owner.
@@ -492,6 +492,13 @@ impl AgentRuntimeService {
                     latest.taint_level = latest.taint_level.join(agent.taint_level);
                 }
                 latest.updated_at = latest.updated_at.max(self.deps.clock.now());
+                if let CancellationScope::FailedTurn(_, Some(error)) = scope {
+                    latest.last_turn_failure = Some(TurnFailure::new(
+                        latest.turn_counter,
+                        error,
+                        latest.updated_at,
+                    ));
+                }
                 next.payload = Self::agent_resource(&latest)?.payload;
                 next.updated_at = latest.updated_at;
             }
@@ -528,12 +535,14 @@ impl AgentRuntimeService {
     }
 
     /// Close controls and release Running together under the owner's lease.
+    /// There is no `error` if the turn was canceled.
     pub(super) async fn close_failed_turn(
         &self,
         agent: &AgentRecord,
         lock_id: Uuid,
+        error: Option<&DomainError>,
     ) -> DomainResult<()> {
-        self.cancel_batch(agent, CancellationScope::FailedTurn(lock_id))
+        self.cancel_batch(agent, CancellationScope::FailedTurn(lock_id, error))
             .await?;
         self.export_unfinished_turn(agent).await;
         Ok(())

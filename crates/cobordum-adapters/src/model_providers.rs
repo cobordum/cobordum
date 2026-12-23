@@ -17,6 +17,7 @@ use cobordum_ports::model_provider::{
     ModelConnection, ModelInvokeRequest, ModelInvokeResponse, ModelProviderPort,
     ModelToolCallRequest, ModelTransport,
 };
+use rust_decimal::Decimal;
 use std::time::Duration;
 
 mod protocol;
@@ -551,6 +552,42 @@ fn apply_messages_usage(usage: &mut ModelUsage, wire: &serde_json::Value) {
         .saturating_add(usage.cache_read_input_tokens.unwrap_or_default())
         .saturating_add(usage.cache_write_input_tokens.unwrap_or_default());
     usage.output_tokens_total = count("output_tokens").unwrap_or(usage.output_tokens_total);
+    usage.reported_usd = reported_usd(wire).or(usage.reported_usd);
+}
+
+fn is_openrouter_host(base_url: &str) -> bool {
+    url::Url::parse(base_url).is_ok_and(|url| {
+        url.host_str()
+            .is_some_and(|host| host == "openrouter.ai" || host.ends_with(".openrouter.ai"))
+    })
+}
+
+fn models_path(api_format: ModelApiFormat, base_url: &str) -> &'static str {
+    match api_format {
+        ModelApiFormat::OllamaNative => "/api/tags",
+        // OpenRouter lists its models even for an invalid key. This list
+        // needs a valid one and holds the models that the key can use.
+        _ if is_openrouter_host(base_url) => "/models/user",
+        _ => "/models",
+    }
+}
+
+/// OpenRouter's charge for a call. With the user's own provider key, `cost` is
+/// only OpenRouter's fee and the provider bills the rest.
+/// See https://openrouter.ai/docs/use-cases/usage-accounting
+fn reported_usd(usage: &serde_json::Value) -> Option<Decimal> {
+    let amount = |value: &serde_json::Value| {
+        let text = value.as_number()?.to_string();
+        text.parse()
+            .or_else(|_| Decimal::from_scientific(&text))
+            .ok()
+            .filter(|usd: &Decimal| !usd.is_sign_negative())
+    };
+    let cost = amount(&usage["cost"])?;
+    if usage["is_byok"] == true {
+        return cost.checked_add(amount(&usage["cost_details"]["upstream_inference_cost"])?);
+    }
+    Some(cost)
 }
 
 fn parse_openai_chat_usage(usage_obj: Option<&serde_json::Value>) -> ModelUsage {
@@ -573,6 +610,7 @@ fn parse_openai_chat_usage(usage_obj: Option<&serde_json::Value>) -> ModelUsage 
             .and_then(|d| d.get("cached_tokens"))
             .and_then(serde_json::Value::as_u64),
         cache_write_input_tokens: None,
+        reported_usd: usage_obj.and_then(reported_usd),
     }
     .normalize()
 }
@@ -627,7 +665,7 @@ impl ModelProviderPort for ReqwestModelProvider {
             label,
         )
         .await?;
-        if req.stream_deltas {
+        let mut result = if req.stream_deltas {
             let response = Self::ensure_success(response, label)?;
             match req.api_format {
                 OllamaNative => parse_ollama_ndjson_stream(response, &req).await,
@@ -643,7 +681,19 @@ impl ModelProviderPort for ReqwestModelProvider {
                 AnthropicMessages => parse_anthropic_json(&raw, &req),
                 OpenaiResponses => parse_openai_responses_json(&raw, &req),
             }
+        };
+        // Other servers may report a `cost` in another unit.
+        if req.api_variant != ModelApiVariant::Openrouter && !is_openrouter_host(&req.base_url) {
+            match &mut result {
+                Ok(response) => response.usage.reported_usd = None,
+                Err(error) => {
+                    if let Some(usage) = &mut error.billed_usage {
+                        usage.reported_usd = None;
+                    }
+                }
+            }
         }
+        result
     }
 
     async fn list_models(
@@ -669,10 +719,7 @@ impl ModelProviderPort for ReqwestModelProvider {
         connection: &ModelConnection,
     ) -> DomainResult<Vec<DiscoveredModel>> {
         let api_format = connection.api_format;
-        let path = match api_format {
-            ModelApiFormat::OllamaNative => "/api/tags",
-            _ => "/models",
-        };
+        let path = models_path(api_format, &connection.base_url);
         let url = self.build_url(&connection.base_url, path, None)?;
         let client = self.client_for_url(&url, &connection.transport)?;
         let mut req = client.get(url);

@@ -1298,6 +1298,7 @@ async fn c6_h1_h2_h7_m1_l2_l3_handlers_webhooks_grants_typed_patches_and_otlp() 
                     reasoning_output_tokens: None,
                     cache_read_input_tokens: Some(20),
                     cache_write_input_tokens: None,
+                    reported_usd: None,
                 }),
                 provider_metadata: None,
             },

@@ -183,6 +183,7 @@ fn text_resp(text: &str) -> ModelInvokeResponse {
             cache_read_input_tokens: Some(0),
             cache_write_input_tokens: Some(0),
             reasoning_output_tokens: None,
+            reported_usd: None,
         },
         served_model: "mock-model".to_owned(),
         provider_metadata: None,
@@ -207,6 +208,7 @@ fn tool_call_resp(call_id: &str, name: &str, args: serde_json::Value) -> ModelIn
             cache_read_input_tokens: Some(0),
             cache_write_input_tokens: Some(0),
             reasoning_output_tokens: None,
+            reported_usd: None,
         },
         served_model: "mock-model".to_owned(),
         provider_metadata: None,
@@ -3055,6 +3057,7 @@ model:
         cancel_start.elapsed()
     );
     assert_eq!(settled.len(), 1);
+    assert!(settled[0].last_turn_failure.is_none());
     assert_eq!(
         app.agent_runtime
             .get_agent_latest_response(agent.id)

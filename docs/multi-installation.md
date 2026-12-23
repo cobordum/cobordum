@@ -393,7 +393,25 @@ Cobordum creates machines through the REST APIs of these sandbox providers. The 
 
 `arker`, `boxd`, `createos`, `freestyle`, `modal` and `tenki` have no default endpoint. Their public APIs are gRPC only, or cannot give a new sandbox the variables of its daemon. Creating such a pool fails unless `api_base_url` in `provider_config` names your own gateway that accepts the adapter's requests.
 
-The image or template must start `cobordum-daemon` itself. The adapter passes `COBORDUM_API_URL` and `COBORDUM_MACHINE_TOKEN` as variables. Superserve documents that it sets them for commands and terminal sessions, so check there, and with E2B and Novita, that a process of the template can read them.
+The adapter passes `COBORDUM_API_URL` and `COBORDUM_MACHINE_TOKEN` as variables, and the machine must be able to reach that URL.
+
+**E2B:** the template needs `cobordum-daemon` in its `PATH` and no start command. E2B gives the variables only to commands started through its API, so Cobordum starts the daemon that way once the sandbox exists. It runs as the template's default user and logs to `/tmp/cobordum-daemon.log`. A sandbox where it cannot start is deleted. E2B's `base` template does not contain the daemon. Build your own with the `e2b` Python package, next to a file `cobordum-daemon` made from the `cobordum-daemon-linux-amd64` download:
+
+```python
+from e2b import Template
+
+Template.build(
+    Template().from_debian_image("bookworm-slim")
+    .copy("cobordum-daemon", "/usr/local/bin/cobordum-daemon", mode=0o755, user="root"),
+    "cobordum-sandbox",
+    cpu_count=2,
+    memory_mb=2048,
+)
+```
+
+The template sets the CPU and memory of the sandbox, so give the pool the same values.
+
+**Other providers:** the image or template must start `cobordum-daemon` itself. Superserve documents that it sets the variables for commands and terminal sessions, and Novita offers E2B's API, so check with both that a process of the template can read them. Neither has been tested with a live account.
 
 **Creating, testing, and granting a machine pool:**
 
@@ -410,7 +428,7 @@ curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/machine-pools/chec
   -H "Content-Type: application/json" \
   -d '{
     "provider": "e2b",
-    "default_machine_provider_options": {"template_id": "base"},
+    "default_machine_provider_options": {"template_id": "cobordum-sandbox"},
     "provider_auth_secret_id": "sec_..."
   }'
 
@@ -421,7 +439,7 @@ curl -sS -X POST "${COBORDUM_URL}/api/v1/orgs/${COBORDUM_ORG}/machine-pools" \
   -d '{
     "name": "e2b-prod-pool",
     "provider": "e2b",
-    "default_machine_provider_options": {"template_id": "base"},
+    "default_machine_provider_options": {"template_id": "cobordum-sandbox"},
     "provider_auth_secret_id": "sec_...",
     "default_machine_cpu": 2,
     "default_machine_memory_mb": 2048,
@@ -460,7 +478,7 @@ machine_sources:
     description: On-demand E2B sandboxes
 ```
 
-**Launch and cleanup.** Each pool source requests one machine by default, unless `max_machines` is zero. Set `initial_num_machines: 0` for on-demand use. Launch records the requests with the agent and rejects impossible counts or a missing grant. Ordinary launches try up to eight allocations per source immediately. Maintenance processes the remainder, cron requests and requests waiting for capacity. Once fulfilled, a request stays complete even after a machine is deleted. A failed or interrupted provider attempt is never resubmitted automatically. For Docker, maintenance removes a container whose creation was interrupted or never confirmed. For other providers, check the provider for an unreported resource if a worker fails during provisioning. A reservation whose worker stopped keeps its quota, and maintenance logs a warning with the machine name.
+**Launch and cleanup.** Each pool source requests one machine by default, unless `max_machines` is zero. Set `initial_num_machines: 0` for on-demand use. Launch records the requests with the agent and rejects impossible counts or a missing grant. Ordinary launches try up to eight allocations per source immediately. Maintenance processes the remainder, cron requests and requests waiting for capacity. Once fulfilled, a request stays complete even after a machine is deleted. A failed or interrupted provider attempt is never resubmitted automatically. `GET .../agents/{agentID}` lists failed attempts with their reason in `failed_machine_requests`. For Docker, maintenance removes a container whose creation was interrupted or never confirmed. For other providers, check the provider for an unreported resource if a worker fails during provisioning. A reservation whose worker stopped keeps its quota, and maintenance logs a warning with the machine name.
 
 For new machines the idle timeout comes from the source, then the grant, then the pool. Use zero on a source or grant to disable the timer. A pool can leave it unset. An enabled timer requires at least five minutes. The timer measures time since provisioning or the latest process activity. Heartbeats alone do not keep machines busy. With `runtime_protection_enabled`, maintenance can also delete a previously connected machine after five minutes offline when the provider explicitly reports it running. Both paths skip queued, starting or running work.
 

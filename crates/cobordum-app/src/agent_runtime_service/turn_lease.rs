@@ -159,6 +159,14 @@ fn busy() -> DomainError {
     DomainError::conflict("agent is currently locked by another worker")
 }
 
+/// Nobody saw how this turn ended. Its worker stopped or lost the lease.
+fn interrupted_turn() -> DomainError {
+    DomainError::new(
+        ErrorCode::ServiceUnavailable,
+        "the turn was interrupted before it finished",
+    )
+}
+
 impl AgentRuntimeService {
     async fn release_lease(
         &self,
@@ -182,7 +190,9 @@ impl AgentRuntimeService {
             )
             && let Ok(agent) = self.get_agent_internal(agent_id).await
             && agent.activity_state == AgentActivityState::Running
-            && let Err(error) = self.close_failed_turn(&agent, lock_id).await
+            && let Err(error) = self
+                .close_failed_turn(&agent, lock_id, Some(&interrupted_turn()))
+                .await
         {
             tracing::warn!(%agent_id, %error, "could not close interrupted turn");
         }
@@ -252,7 +262,8 @@ impl AgentRuntimeService {
         let abandoned = agent.state == AgentState::Active
             && agent.activity_state == AgentActivityState::Running;
         if abandoned {
-            self.close_failed_turn(&agent, lease.lock_id).await?;
+            self.close_failed_turn(&agent, lease.lock_id, Some(&interrupted_turn()))
+                .await?;
         }
         lease.release().await;
         // Input queued behind the dead turn needs no further message to run.
@@ -394,7 +405,8 @@ impl AgentRuntimeService {
             if previous.state == AgentState::Active
                 && previous.activity_state == AgentActivityState::Running
             {
-                self.close_failed_turn(&previous, lock_id).await?;
+                self.close_failed_turn(&previous, lock_id, Some(&interrupted_turn()))
+                    .await?;
             }
         }
         let (agent, opening_input) = self
@@ -458,8 +470,10 @@ impl AgentRuntimeService {
             cancel_rx,
         ))
         .await;
-        if (result.is_err() || *cancel_rx.borrow())
-            && let Err(error) = self.close_failed_turn(&agent, lock_id).await
+        let canceled = *cancel_rx.borrow();
+        let failure = result.as_ref().err().filter(|_| !canceled);
+        if (result.is_err() || canceled)
+            && let Err(error) = self.close_failed_turn(&agent, lock_id, failure).await
         {
             tracing::warn!(agent_id=%agent.id, %error, "could not close failed turn");
         }
@@ -469,6 +483,7 @@ impl AgentRuntimeService {
     pub(super) fn begin_turn(&self, agent: &mut AgentRecord) -> DomainResult<()> {
         agent.turn_counter = cobordum_domain::events::next_agent_sequence(agent.turn_counter)?;
         agent.activity_state = AgentActivityState::Running;
+        agent.last_turn_failure = None;
         agent.updated_at = self.deps.clock.now();
         Ok(())
     }
