@@ -1333,9 +1333,7 @@ mod tests {
     use super::*;
     use cobordum_domain::public_id::{IdKind, PublicId};
     use uuid::Uuid;
-    use wiremock::matchers::{
-        any, body_partial_json, header, method, path, path_regex, query_param,
-    };
+    use wiremock::matchers::{body_partial_json, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn loopback_ssrf() -> SsrfPolicy {
@@ -1524,6 +1522,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn docker_pools_without_an_endpoint_use_the_socket_of_the_operator() {
+        use wiremock::matchers::{any, path_regex};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("docker.sock");
         let engine = MockServer::start().await;
