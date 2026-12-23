@@ -19,6 +19,7 @@ from evidence_lib import (  # noqa: E402
     ISO_UTC_RE,
     SCHEMA_VERSION,
     SHA256_RE,
+    UNEXECUTED_TARGETS,
     compute_manifest_fingerprint,
     container_spdx_name,
     container_spdx_sha256,
@@ -44,6 +45,7 @@ BINARY_CHECKS = [
     "binary_digests", "cli_version_help", "validate_examples", "sqlite_migrate",
     "ephemeral_serve_smoke", "audit_verify_sqlite", "daemon_install_status_uninstall",
 ]
+UNEXECUTED_BINARY_CHECKS = ["binary_digests", "macos_arm64_static"]
 RUNTIME_CHECKS = [
     "image_metadata_and_oci_labels", "distroless_no_shell", "container_binaries_version",
     "container_validate_manifest_ro", "container_postgres_e2e_and_nonroot",
@@ -73,12 +75,17 @@ REQUIRED_CHECK_IDS: Dict[str, List[str]] = {
 }
 
 
+def not_run(suite: str, metrics: Dict[str, Any]) -> bool:
+    """Only targets that their build machine cannot run may skip the smoke test, and only by saying so."""
+    return suite.removeprefix("binary-") in UNEXECUTED_TARGETS and metrics.get("executed") is False
+
+
 def required_checks(suite: str, mode: str, metrics: Dict[str, Any]) -> List[str]:
     """The CD index delegates runtime checks to the two native suites."""
     cd = mode in ("main", "release")
     checks = list(REQUIRED_CHECK_IDS.get(suite, []))
     if suite.startswith("binary-"):
-        checks.extend(BINARY_CHECKS)
+        checks.extend(UNEXECUTED_BINARY_CHECKS if not_run(suite, metrics) else BINARY_CHECKS)
         if suite.endswith("-musl"):
             checks.append("static_musl_linkage")
         if cd or metrics.get("archive_sha256"):
@@ -312,15 +319,17 @@ def verify_suite_domain_invariants(
             errors.append(f"[{suite_name}] invalid daemon_sha256")
         if counter(metrics, "cobordum_size_bytes") <= 0 or counter(metrics, "daemon_size_bytes") <= 0:
             errors.append(f"[{suite_name}] binary size_bytes must be > 0")
-        if not str(metrics.get("cobordum_version", "")).startswith("cobordum "):
-            errors.append(f"[{suite_name}] missing cobordum_version")
-        if not str(metrics.get("daemon_version", "")).startswith("cobordum-daemon "):
-            errors.append(f"[{suite_name}] missing daemon_version")
         if expected_target.endswith("-musl") and metrics.get("static_musl_verified") is not True:
             errors.append(f"[{suite_name}] static_musl_verified must be true for musl target")
         if mode in ("main", "release"):
             if not SHA256_RE.match(str(metrics.get("archive_sha256", ""))) or counter(metrics, "archive_size_bytes") <= 0:
                 errors.append(f"[{suite_name}] archive_sha256 and archive_size_bytes required in {mode} mode")
+        if not_run(suite_name, metrics):
+            return
+        if not str(metrics.get("cobordum_version", "")).startswith("cobordum "):
+            errors.append(f"[{suite_name}] missing cobordum_version")
+        if not str(metrics.get("daemon_version", "")).startswith("cobordum-daemon "):
+            errors.append(f"[{suite_name}] missing daemon_version")
         if metrics.get("http_checks_passed") is not True:
             errors.append(f"[{suite_name}] http_checks_passed must be true")
         if metrics.get("public_metrics_isolated_404") is not True:

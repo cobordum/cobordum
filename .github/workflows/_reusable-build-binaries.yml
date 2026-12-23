@@ -201,92 +201,85 @@ jobs:
           path: dist/${{ matrix.target }}/*
           retention-days: 14
 
+  # Both on Intel, because arm64 macOS runners can be unavailable. Intel cannot run the arm64 binaries, so
+  # their evidence says so and records static checks instead.
   build-macos:
-    name: "Binary (macos arm64 + x86_64)"
-    runs-on: macos-15
-    timeout-minutes: 45
+    name: "Binary (${{ matrix.target }})"
+    runs-on: macos-15-intel
+    timeout-minutes: 60
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            deployment-target: "11.0"
+            smoke-args: "--not-run"
+          - target: x86_64-apple-darwin
+            deployment-target: "10.15"
+            smoke-args: ""
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Ensure Rosetta 2 is available for x86_64-apple-darwin smoke verification
-        run: |
-          if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
-            sudo softwareupdate --install-rosetta --agree-to-license
-          fi
-
       - uses: ./.github/actions/setup-rust
         with:
-          targets: "aarch64-apple-darwin,x86_64-apple-darwin"
-          cache-key: "release-macos-universal"
+          targets: ${{ matrix.target }}
+          cache-key: "release-${{ matrix.target }}"
 
-      - name: Build, package & smoke-test aarch64-apple-darwin and x86_64-apple-darwin
+      - name: Build release binaries
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deployment-target }}
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src"
+          cargo build --release --locked --target "${TARGET_TRIPLE}" \
+            --bin cobordum --bin cobordum-daemon
+
+      - name: Package release archive & raw daemon installer binary
         env:
           RELEASE_VERSION: ${{ inputs.version }}
+          TARGET_TRIPLE: ${{ matrix.target }}
         run: |
-          set -euo pipefail
-          for TARGET_TRIPLE in aarch64-apple-darwin x86_64-apple-darwin; do
-            if [[ "${TARGET_TRIPLE}" == "aarch64-apple-darwin" ]]; then
-              export MACOSX_DEPLOYMENT_TARGET="11.0"
-            else
-              export MACOSX_DEPLOYMENT_TARGET="10.15"
-            fi
-            export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src"
-            cargo build --release --locked --target "${TARGET_TRIPLE}" \
-              --bin cobordum --bin cobordum-daemon
+          python3 scripts/ci/package_release.py package \
+            --target "${TARGET_TRIPLE}" \
+            --version "${RELEASE_VERSION}" \
+            --cobordum-bin "target/${TARGET_TRIPLE}/release/cobordum" \
+            --daemon-bin "target/${TARGET_TRIPLE}/release/cobordum-daemon" \
+            --out-dir "dist/${TARGET_TRIPLE}"
 
-            python3 scripts/ci/package_release.py package \
-              --target "${TARGET_TRIPLE}" \
-              --version "${RELEASE_VERSION}" \
-              --cobordum-bin "target/${TARGET_TRIPLE}/release/cobordum" \
-              --daemon-bin "target/${TARGET_TRIPLE}/release/cobordum-daemon" \
-              --out-dir "dist/${TARGET_TRIPLE}"
+      - name: Run binary smoke or static checks on extracted archive
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          TARGET_TRIPLE: ${{ matrix.target }}
+          SMOKE_ARGS: ${{ matrix.smoke-args }}
+        run: |
+          # shellcheck disable=SC2086 # empty or one flag
+          python3 scripts/ci/collect_binary_smoke.py ${SMOKE_ARGS} \
+            --output "target/evidence/suites/binary-${TARGET_TRIPLE}.json" \
+            --target "${TARGET_TRIPLE}" \
+            --archive "dist/${TARGET_TRIPLE}/cobordum-${RELEASE_VERSION}-${TARGET_TRIPLE}.tar.gz" \
+            --git-sha "${GITHUB_SHA}" \
+            --git-ref "${GITHUB_REF}" \
+            --workflow-run-id "${GITHUB_RUN_ID}"
 
-            python3 scripts/ci/collect_binary_smoke.py \
-              --output "target/evidence/suites/binary-${TARGET_TRIPLE}.json" \
-              --target "${TARGET_TRIPLE}" \
-              --archive "dist/${TARGET_TRIPLE}/cobordum-${RELEASE_VERSION}-${TARGET_TRIPLE}.tar.gz" \
-              --git-sha "${GITHUB_SHA}" \
-              --git-ref "${GITHUB_REF}" \
-              --workflow-run-id "${GITHUB_RUN_ID}"
-          done
-
-      - name: Upload macOS arm64 binary evidence
+      - name: Upload binary evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ inputs.artifact-prefix }}-suite-binary-aarch64-apple-darwin
-          path: target/evidence/suites/binary-aarch64-apple-darwin.json
+          name: ${{ inputs.artifact-prefix }}-suite-binary-${{ matrix.target }}
+          path: target/evidence/suites/binary-${{ matrix.target }}.json
           if-no-files-found: warn
           retention-days: 30
 
-      - name: Upload macOS x86_64 binary evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ inputs.artifact-prefix }}-suite-binary-x86_64-apple-darwin
-          path: target/evidence/suites/binary-x86_64-apple-darwin.json
-          if-no-files-found: warn
-          retention-days: 30
-
-      # Upload each macOS target from its own single directory so download-artifact --merge-multiple lands flat!
-      - name: Upload macOS arm64 release assets (flat)
+      - name: Upload release assets
         if: inputs.upload-release-assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-assets-aarch64-apple-darwin
-          path: dist/aarch64-apple-darwin/*
-          retention-days: 14
-
-      - name: Upload macOS x86_64 release assets (flat)
-        if: inputs.upload-release-assets
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-assets-x86_64-apple-darwin
-          path: dist/x86_64-apple-darwin/*
+          name: release-assets-${{ matrix.target }}
+          path: dist/${{ matrix.target }}/*
           retention-days: 14
 
   build-windows:

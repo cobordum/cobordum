@@ -17,12 +17,14 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from evidence_lib import (  # noqa: E402
     EXPECTED_EXAMPLES,
+    UNEXECUTED_TARGETS,
     build_suite_envelope,
+    check_macos_arm64_binary,
     detect_git_metadata,
     generate_ci_prod_env,
     http_get,
@@ -125,6 +127,18 @@ def smoke_daemon_installer(script: str, daemon_bin: Path, work: Path, api_url: s
         raise ValueError("Installer binary, configured API URL or cleanup did not match expectations")
 
 
+def check_unexecuted_binary(binary: Path) -> Tuple[bool, str]:
+    """Check a macOS arm64 binary, signature included, on a Mac that cannot run it."""
+    ok, reason = check_macos_arm64_binary(binary)
+    if not ok:
+        return False, reason
+    try:
+        rc, _, err, _ = run_cmd(["/usr/bin/codesign", "--verify", "--strict", str(binary)], timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"codesign could not check the signature: {exc}"
+    return (True, f"{reason}, valid signature") if rc == 0 else (False, f"invalid signature: {err.strip()[:200]}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Collect multi-OS binary smoke & digest evidence")
     parser.add_argument("--output", required=True, help="Path to output binary-<target>.json")
@@ -132,10 +146,16 @@ def main() -> int:
     parser.add_argument("--archive", default=None, help="Optional packaged .tar.gz or .zip archive to extract and test")
     parser.add_argument("--cobordum-bin", default=None, help="Path to cobordum binary (when --archive omitted)")
     parser.add_argument("--daemon-bin", default=None, help="Path to cobordum-daemon binary (when --archive omitted)")
+    parser.add_argument(
+        "--not-run", action="store_true",
+        help=f"Check the binaries without running them (only for {', '.join(UNEXECUTED_TARGETS)})",
+    )
     parser.add_argument("--git-sha", default=None)
     parser.add_argument("--git-ref", default=None)
     parser.add_argument("--workflow-run-id", default=os.environ.get("GITHUB_RUN_ID", "local"))
     args = parser.parse_args()
+    if args.not_run and args.target not in UNEXECUTED_TARGETS:
+        parser.error(f"--not-run is not allowed for {args.target}")
 
     root = repo_root()
     git_sha, git_ref = detect_git_metadata(root, args.git_sha, args.git_ref)
@@ -148,6 +168,7 @@ def main() -> int:
 
     metrics: Dict[str, Any] = {
         "target": args.target,
+        "executed": not args.not_run,
         "cobordum_sha256": "",
         "cobordum_size_bytes": 0,
         "cobordum_version": "",
@@ -253,7 +274,20 @@ def main() -> int:
             }
         )
 
-        if bins_ok and cobordum_bin and daemon_bin:
+        if bins_ok and cobordum_bin and daemon_bin and args.not_run:
+            t0 = time.perf_counter()
+            results = {"cli": check_unexecuted_binary(cobordum_bin), "daemon": check_unexecuted_binary(daemon_bin)}
+            static_ok = all(ok for ok, _ in results.values())
+            checks.append(
+                {
+                    "id": "macos_arm64_static",
+                    "status": "PASS" if static_ok else "FAIL",
+                    "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "details": {name: reason for name, (_, reason) in results.items()},
+                }
+            )
+            errors.extend(f"{name} static check failed: {reason}" for name, (ok, reason) in results.items() if not ok)
+        elif bins_ok and cobordum_bin and daemon_bin:
             # 1b. Fail-closed static ELF verification for *-musl targets (authoritative ELF PT_INTERP + DT_NEEDED check)
             if args.target.endswith("-musl"):
                 t0 = time.perf_counter()
@@ -547,7 +581,7 @@ def main() -> int:
     )
     write_json(Path(args.output), envelope)
     print(
-        f"[binary-{args.target}] status={envelope['status']} "
+        f"[binary-{args.target}] status={envelope['status']} executed={metrics['executed']} "
         f"cli={metrics['cobordum_version']} daemon={metrics['daemon_version']}"
     )
     return 0 if envelope["status"] == "PASS" else 1
